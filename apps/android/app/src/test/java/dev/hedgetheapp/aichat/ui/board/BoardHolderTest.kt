@@ -695,12 +695,163 @@ class BoardHolderTest {
         next.recheckApproval()
         assertEquals(1, f.approveCalls.size)
         assertTrue(f.store.load("j") is PendingApprovalLoad.Present)
-        // State reconciliation can still end the record on terminal evidence.
+        // Mandatory 8 (corrected expectation): a detail GET alone — even one
+        // showing a terminal status — is NOT termination evidence for a
+        // state-check-only record. §5 (c)/(d) require a corresponding 409
+        // for the same operation_id plus the detail evidence, and
+        // fingerprint_mismatch is neither. The record is kept.
         f.status = "completed"
         next.recheckApproval()
         assertEquals(1, f.approveCalls.size)
+        assertTrue(f.store.load("j") is PendingApprovalLoad.Present)
+        assertTrue(next.flow.value.approvalPending)
+    }
+
+    // ---- Review follow-up 2: state-check-only GET termination (mandatory 8) ----
+
+    @Test fun stateCheckOnlyRecordSurvivesTerminalAndTargetExpiredGets() {
+        val f = ApproveFixture()
+        f.approveResponse = { conflict("fingerprint_mismatch") }
+        val h = f.holder(); h.approve()
+        assertEquals(1, f.approveCalls.size)
+        // Terminal status via GET only: kept.
+        f.status = "completed"
+        h.recheckApproval()
+        assertTrue(f.store.load("j") is PendingApprovalLoad.Present)
+        assertTrue(h.flow.value.approvalPending)
+        // Explicit-null target via GET only: also kept (no 409 (c) was
+        // received for this operation_id).
+        f.status = "waiting_approval"
+        f.targetField = ApprovalTargetField.ExplicitNull
+        h.recheckApproval()
+        assertTrue(f.store.load("j") is PendingApprovalLoad.Present)
+        assertTrue(h.flow.value.approvalPending)
+        assertEquals(1, f.approveCalls.size) // approve was never resent
+    }
+
+    // ---- Review follow-up 2: restriction save failure (mandatory 6) ----
+
+    @Test fun fingerprintRestrictionSaveFailureKeepsRestrictionAndRecord() {
+        // A store that fails ONLY the stateCheckOnly save (the restriction
+        // update), delegating everything else to a working memory store.
+        val backing = MemoryApprovalPendingStore()
+        val selective = object : ApprovalPendingStore {
+            override fun load(jobId: String) = backing.load(jobId)
+            override fun save(record: PendingApproval) =
+                if (record.stateCheckOnly) false else backing.save(record)
+            override fun clear(jobId: String, operationId: String) =
+                backing.clear(jobId, operationId)
+        }
+        val f = ApproveFixture(selective)
+        f.approveResponse = { conflict("fingerprint_mismatch") }
+        val h = f.holder(); h.approve()
+        assertEquals(1, f.approveCalls.size)
+        // The sent record itself is NOT lost…
+        val stored = (f.store.load("j") as PendingApprovalLoad.Present).record
+        assertFalse(stored.stateCheckOnly) // …the restriction just never persisted
+        assertTrue(h.flow.value.approvalPending)
+        // The internal refetch after the 409 already reloaded the original
+        // record; the in-memory restriction must survive it. Manual
+        // re-check and reopening on the same holder must not resend.
+        h.recheckApproval()
+        assertEquals(1, f.approveCalls.size)
+        h.open("j")
+        assertEquals(1, f.approveCalls.size)
+        assertTrue(f.store.load("j") is PendingApprovalLoad.Present)
+        assertTrue(h.flow.value.approvalPending)
+    }
+
+    // ---- Review follow-up 2: same-job generation sync (mandatory 7) ----
+
+    @Test fun rereadDuringApprovalThenLateSuccessSettlesCurrentGeneration() {
+        val f = ApproveFixture()
+        val reply = CompletableDeferred<ApiResult<ApproveReceipt>>()
+        f.approveResponse = { reply.await() }
+        val h = f.holder(); h.approve()
+        assertTrue(h.flow.value.approving)
+        h.reread() // advances the detail generation while the POST is in flight
+        assertTrue(h.flow.value.approving) // still in flight, not stranded
+        reply.complete(ApiResult.Ok(ApproveReceipt("completed", "j", "succ"), 200))
+        assertFalse(h.flow.value.approving)
+        assertFalse(h.flow.value.approvalPending)
+        assertTrue(h.flow.value.approved)
         assertEquals(PendingApprovalLoad.None, f.store.load("j"))
-        assertFalse(next.flow.value.approvalPending)
+    }
+
+    @Test fun rereadDuringApprovalThenLateFailureReleasesApprovingAndRecheckWorks() {
+        val f = ApproveFixture()
+        val reply = CompletableDeferred<ApiResult<ApproveReceipt>>()
+        f.approveResponse = { reply.await() }
+        val h = f.holder(); h.approve()
+        h.reread()
+        reply.complete(ApiResult.Err(HttpKind.UNKNOWN, 0, null))
+        // Not stranded in "approving": the failure is reflected in the
+        // current generation and the record stays pending.
+        assertFalse(h.flow.value.approving)
+        assertTrue(h.flow.value.approvalPending)
+        assertTrue(f.store.load("j") is PendingApprovalLoad.Present)
+        // Manual re-check is usable again and resends the SAME id.
+        f.approveResponse = { ApiResult.Ok(ApproveReceipt("completed", "j", "succ"), 200) }
+        h.recheckApproval()
+        assertEquals(2, f.approveCalls.size)
+        assertEquals(f.approveCalls[0], f.approveCalls[1])
+        assertTrue(h.flow.value.approved)
+        assertEquals(PendingApprovalLoad.None, f.store.load("j"))
+    }
+
+    @Test fun reopenSameJobDuringApprovalThenLateSuccessClearsPending() {
+        val f = ApproveFixture()
+        val reply = CompletableDeferred<ApiResult<ApproveReceipt>>()
+        f.approveResponse = { reply.await() }
+        val h = f.holder(); h.approve()
+        h.open("j") // close + reopen the same job while the POST is in flight
+        assertTrue(h.flow.value.approvalPending)
+        assertTrue(h.flow.value.approving) // the in-flight send owns this sheet
+        assertEquals(1, f.approveCalls.size) // no duplicate POST
+        reply.complete(ApiResult.Ok(ApproveReceipt("completed", "j", "succ"), 200))
+        // The success must reach the reopened sheet: pending is cleared in
+        // the UI too, not only in the store (no dead re-check button).
+        assertFalse(h.flow.value.approving)
+        assertFalse(h.flow.value.approvalPending)
+        assertTrue(h.flow.value.approved)
+        assertEquals(PendingApprovalLoad.None, f.store.load("j"))
+    }
+
+    @Test fun reopenSameJobDuringApprovalThenLateFailureKeepsRecheckUsable() {
+        val f = ApproveFixture()
+        val reply = CompletableDeferred<ApiResult<ApproveReceipt>>()
+        f.approveResponse = { reply.await() }
+        val h = f.holder(); h.approve()
+        h.open("j")
+        reply.complete(ApiResult.Err(HttpKind.UNKNOWN, 0, null))
+        assertFalse(h.flow.value.approving)
+        assertTrue(h.flow.value.approvalPending)
+        assertTrue(f.store.load("j") is PendingApprovalLoad.Present)
+        f.approveResponse = { ApiResult.Ok(ApproveReceipt("completed", "j", "succ"), 200) }
+        h.recheckApproval()
+        assertEquals(2, f.approveCalls.size)
+        assertEquals(f.approveCalls[0], f.approveCalls[1])
+        assertTrue(h.flow.value.approved)
+    }
+
+    // ---- Review follow-up 2: conversation recovery driver (mandatory 4) ----
+
+    @Test fun recoveryDriverRetriesBindingAfterFailureAndResumesOnSyncSuccess() {
+        val f = ApproveFixture()
+        assertTrue(f.store.save(PendingApproval("j", "op-driver", "doc1", 3)))
+        var binding: String? = null // first binding GET fails
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val driver = ApprovalRecoveryDriver(scope,
+            fetchProjectId = { binding },
+            holderFor = { f.bareHolder(scope) })
+        driver.onSyncSuccess(listOf("j"))
+        assertTrue(f.approveCalls.isEmpty()) // binding failed: nothing sent, request stays armed
+        binding = "project" // connectivity is back; the next sync success retries
+        driver.onSyncSuccess(listOf("j"))
+        assertEquals(listOf("op-driver"), f.approveCalls)
+        assertEquals(PendingApprovalLoad.None, f.store.load("j"))
+        driver.onSyncSuccess(listOf("j")) // settled: nothing more
+        assertEquals(1, f.approveCalls.size)
     }
 
     // ---- Review follow-up: file-store restored record end to end ----

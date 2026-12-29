@@ -164,6 +164,25 @@ class ThreadRulesTest {
     }
 
 
+    @Test fun syncCarriesJobSnapshotThroughToThreadState() = runBlocking {
+        // Mandatory 4 (thread route): the sync envelope's job_snapshot —
+        // previously dropped by ThreadApi — must reach the thread state so
+        // approval recovery can resume a job that lives in this thread.
+        val job = dev.hedgetheapp.aichat.core.model.JobSnapshot(
+            job_id = "job-thread", message_id = "m1", turn_seq = 1,
+            status = "waiting_approval", cancel_requested = false,
+            baton_source_type = "member", baton_source_member_id = null,
+            baton_source_job_id = null, result_message_id = null,
+            error_code = null, error_message = null, started_at = null,
+            ended_at = null, updated_at = "t")
+        val state = MutableStateFlow(loadedHistory().copy(paging = false))
+        syncThreadHistory(state, "thread", after = { cursor ->
+            assertEquals(89L, cursor)
+            ThreadDelta(false, listOf(m("addition", 92)), null, false, jobs = listOf(job))
+        }, latest = { throw AssertionError("unexpected reset page") })
+        assertEquals(listOf("job-thread"), state.value.jobs.map { it.job_id })
+    }
+
     @Test fun rootGatesExplicitSelectionAndReopenResetsToRoot() {
         val opened = ThreadState(root = root(), threadId = "thread", ready = true, draft = "keep",
             members = members, recipient = ThreadRules.recipient("a", members))

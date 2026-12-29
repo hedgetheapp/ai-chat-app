@@ -77,7 +77,12 @@ class ApprovalPendingStoreTest {
             FileApprovalPendingStore(dir, "scope").load("job1"))
     }
 
-    @Test fun readBackFailureAfterRenameLeavesNoSendableRecord() {
+    @Test fun readBackFailureAfterRenameIsCommittedAtTheRename() {
+        // Mandatory 5 (review follow-up): the rename of the verified temp
+        // file is the commit point. A transient read-back failure after the
+        // rename does NOT un-commit the save — the previous shape (report
+        // failure + delete the main file) left a sendable record behind
+        // whenever the delete itself failed.
         val dir = tmp.newFolder()
         var failMainRead = false
         val s = FileApprovalPendingStore(dir, "scope", readOp = { f ->
@@ -86,10 +91,32 @@ class ApprovalPendingStoreTest {
         })
         assertTrue(s.save(PendingApproval("job1", "op1", "doc1", 3)))
         failMainRead = true
-        // Rename succeeds but the verification read fails: save reports
-        // failure, so the record must not survive as a later Present.
-        assertFalse(s.save(PendingApproval("job1", "op2", "doc1", 4)))
-        assertEquals(PendingApprovalLoad.None, FileApprovalPendingStore(dir, "scope").load("job1"))
+        assertTrue(s.save(PendingApproval("job1", "op2", "doc1", 4)))
+        // The save reported success, and what loads later is exactly the
+        // record that was saved — never a stale or phantom one.
+        assertEquals(PendingApprovalLoad.Present(PendingApproval("job1", "op2", "doc1", 4)),
+            FileApprovalPendingStore(dir, "scope").load("job1"))
+    }
+
+    @Test fun readBackAndDeleteFailureAfterRenameCannotResurrectAFailedSave() {
+        // Mandatory 5's exact failing combination: rename succeeds, the
+        // read-back fails AND a delete would fail too. Because the rename
+        // is the commit point, the save is a success and the record that
+        // later loads as Present is precisely the one whose save succeeded
+        // — a save reported as FAILED never leaves a sendable record.
+        val dir = tmp.newFolder()
+        var failMainRead = false
+        val s = FileApprovalPendingStore(dir, "scope",
+            readOp = { f ->
+                if (failMainRead && !f.path.endsWith(".new")) throw java.io.IOException("read failed")
+                f.readBytes()
+            },
+            deleteOp = { false }) // every delete fails
+        assertTrue(s.save(PendingApproval("job1", "op1", "doc1", 3)))
+        failMainRead = true
+        assertTrue(s.save(PendingApproval("job1", "op2", "doc1", 4)))
+        assertEquals(PendingApprovalLoad.Present(PendingApproval("job1", "op2", "doc1", 4)),
+            FileApprovalPendingStore(dir, "scope").load("job1"))
     }
 
     @Test fun corruptTempContentFailsTheSaveWithoutTouchingTheMainFile() {

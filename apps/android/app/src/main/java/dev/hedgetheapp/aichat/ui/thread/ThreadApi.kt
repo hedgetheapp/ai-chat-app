@@ -93,7 +93,11 @@ internal class ThreadApi(private val client: ApiClient) {
             val result = F3Wire.json.decodeFromJsonElement<Sync>(wire).publicView()
             require(result.conversation_id == id && result.boundary_seq >= 0)
             ThreadDelta(result.reset_required, result.messages, result.applied_last_seq, result.has_more,
-                replyRelations((wire as? JsonObject)?.get("messages")))
+                replyRelations((wire as? JsonObject)?.get("messages")),
+                // U-28 §5 (mandatory 4): carry the sync envelope's
+                // job_snapshot through instead of dropping it, so jobs in
+                // this thread can resume an unconfirmed approve.
+                result.job_snapshot)
         }
 
     suspend fun page(id: String, before: Long? = null): ApiResult<ThreadPage> {

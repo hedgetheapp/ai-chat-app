@@ -1,5 +1,6 @@
 package dev.hedgetheapp.aichat.ui.thread
 
+import dev.hedgetheapp.aichat.core.model.JobSnapshot
 import dev.hedgetheapp.aichat.core.model.Message
 import dev.hedgetheapp.aichat.core.network.ApiResult
 import dev.hedgetheapp.aichat.core.network.HttpKind
@@ -60,6 +61,9 @@ internal data class ThreadState(
     // Presentation only; never use these records as eligible send recipients.
     val displayMembers: Map<String, Member> = emptyMap(),
     val replyRelations: Map<String, ReplyRelation> = emptyMap(),
+    // U-28 §5 (mandatory 4): the latest sync's job snapshot, so the thread
+    // route can resume an unconfirmed approve for a job in this thread.
+    val jobs: List<JobSnapshot> = emptyList(),
 ) {
     // A retry may re-open the same thread. Its reset obligation survives lifecycle restarts.
     fun emptyHistory(reset: String?) = copy(replies = emptyList(), replyRelations = emptyMap(), syncCursor = 0L,
@@ -128,6 +132,9 @@ internal suspend fun ThreadState.enqueueDraft(
 internal data class ThreadDelta(
     val reset: Boolean, val rows: List<Message>, val applied: Long?, val hasMore: Boolean,
     val relations: Map<String, ReplyRelation> = emptyMap(),
+    // U-28 §5 (mandatory 4): the sync envelope's job_snapshot, previously
+    // dropped by ThreadApi, carried through for approval recovery.
+    val jobs: List<JobSnapshot> = emptyList(),
 )
 
 // Called under the holder's read mutex on main. A pending replacement is private until the
@@ -174,11 +181,12 @@ internal suspend fun syncThreadHistory(
         if (firstBatch && !rebuilding) more = (rows.firstOrNull()?.server_seq ?: 0L) > 1
         if (!delta.hasMore) {
             state.value = state.value.copy(replies = rows, replyRelations = relations, syncCursor = cursor, more = more,
-                resetFor = null, ready = true, busy = false)
+                resetFor = null, ready = true, busy = false, jobs = delta.jobs)
             return
         }
         // Preserve the existing incremental display for ordinary (non-reset) sync.
-        if (!rebuilding) state.value = state.value.copy(replies = rows, replyRelations = relations, syncCursor = cursor, more = more)
+        if (!rebuilding) state.value = state.value.copy(replies = rows, replyRelations = relations, syncCursor = cursor, more = more,
+            jobs = delta.jobs)
     }
 }
 
@@ -196,6 +204,9 @@ private suspend fun <T> ApiResult<T>.need(label: String): T {
 internal class ThreadHolder(
     private val services: AppServices, private val parentId: String, private val rootId: String,
     private val screenScope: CoroutineScope, private val onAuthExpired: () -> Unit,
+    // U-28 §5 (mandatory 4): fired with the job snapshot after a thread sync
+    // completes successfully (syncThreadHistory returned without throwing).
+    private val onSyncSuccess: ((List<JobSnapshot>) -> Unit)? = null,
 ) {
     private val api = ThreadApi(services.apiClient)
     private val displayApi = MembersApi(services.apiClient)
@@ -322,10 +333,15 @@ internal class ThreadHolder(
 
     fun retry() { if (!authLost) { stop(); start() } }
 
-    private suspend fun sync(id: String) = syncThreadHistory(mutable, id,
-        after = { cursor -> api.sync(id, cursor).need("返信を同期できません") },
-        latest = { api.page(id).need("返信を取り直せません") },
-    )
+    private suspend fun sync(id: String) {
+        syncThreadHistory(mutable, id,
+            after = { cursor -> api.sync(id, cursor).need("返信を同期できません") },
+            latest = { api.page(id).need("返信を取り直せません") },
+        )
+        // Only a completed sync reaches here; a failed one throws out of
+        // syncThreadHistory and must not fire approval recovery.
+        onSyncSuccess?.invoke(s.jobs)
+    }
 
     fun older() {
         val active = run ?: return

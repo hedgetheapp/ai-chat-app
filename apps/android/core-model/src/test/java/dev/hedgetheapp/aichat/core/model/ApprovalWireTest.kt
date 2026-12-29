@@ -106,8 +106,12 @@ class ApprovalWireTest {
         assertNull(checkedRevisionComparison(wrongBase, target, "p"))
         assertNull(checkedRevisionComparison(JsonNull, target, "p"))
         // Revisions beyond the JS safe-integer range are not trustworthy.
+        // Optional follow-up: the proposal's base_document_revision carries
+        // the SAME unsafe value as the base row, so the version-mismatch
+        // check alone would pass — only the safe-integer cap can reject it.
         val unsafeBase = buildJsonObject {
-            put("proposal", row("doc1", 3, "proposal", "p", "after", baseId = "base1", baseRevision = 2))
+            put("proposal", row("doc1", 3, "proposal", "p", "after", baseId = "base1",
+                baseRevision = 9007199254740992L))
             put("base", row("base1", 9007199254740992L, "canonical", "p", "before"))
         }
         assertNull(checkedRevisionComparison(unsafeBase, target, "p"))

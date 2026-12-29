@@ -77,6 +77,31 @@ class ConversationHolderTest {
         assertFalse(h.state.value.timeline.canLoadOlder)
         assertEquals(5L, h.state.value.timeline.applied)
     }
+    @Test fun syncSuccessCallbackFiresOnlyAfterAFullySuccessfulSync() = runBlocking {
+        // Mandatory 4 (conversation route): the approval-recovery callback
+        // must not fire on a failed sync, and must fire — with that sync's
+        // job snapshot — when a retry succeeds.
+        val job = JobSnapshot(job_id = "job1", message_id = "m1", turn_seq = 1,
+            status = "waiting_approval", cancel_requested = false,
+            baton_source_type = "member", baton_source_member_id = null,
+            baton_source_job_id = null, result_message_id = null,
+            error_code = null, error_message = null, started_at = null,
+            ended_at = null, updated_at = "t")
+        val withJob = Sync("c", 20, 5, false, false, listOf(message("x", 5)),
+            listOf(job), SyncSummary(false, false), emptyList())
+        val p = Fake()
+        p.queue.add(ApiResult.Err(HttpKind.SERVER_ERROR, 503, null))
+        p.queue.add(ok(withJob))
+        val calls = mutableListOf<List<String>>()
+        val h = ConversationHolder("c", p, {}, onSyncSuccess = { jobs ->
+            calls += jobs.map { it.job_id }
+        })
+        h.refresh() // fails: no recovery firing
+        assertTrue(calls.isEmpty())
+        assertTrue(Operation.SYNC in h.state.value.failures)
+        h.retry(Operation.SYNC) // the retry the user taps after reconnecting
+        assertEquals(listOf(listOf("job1")), calls)
+    }
     @Test fun threadEntryForMissingZeroAndExistingCountHandsOffOnlyTheTouchedRoot() {
         val counts = mapOf("zero" to 0L, "existing" to 4L)
         for ((root, label) in listOf("missing" to "返信する", "zero" to "返信する", "existing" to "返信 4件")) {

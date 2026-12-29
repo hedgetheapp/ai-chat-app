@@ -115,7 +115,36 @@ internal fun ConversationScreenActions(
     onQuoteReply: (messageId: String) -> Unit
 ) = key(services, conversationId) {
     val auth by rememberUpdatedState(onAuthExpired)
-    val holder = remember { ConversationHolder(conversationId, ConversationServices(services, conversationId)) { auth() } }
+    // U-28 §5 (mandatory 4): reopening this conversation is a recovery
+    // trigger for an unconfirmed approve. The driver keeps the request
+    // armed when the project-binding GET fails and retries it on every
+    // successful conversation sync; a headless board holder (no sheet
+    // shown) then resumes any outstanding record for the conversation's
+    // jobs with the SAME operation_id, settling only persistent records.
+    // Its auth expiry goes to the real session handler (optional 2).
+    val recoveryScope = rememberCoroutineScope()
+    val recoveryDriver = remember(services, conversationId) {
+        dev.hedgetheapp.aichat.ui.board.ApprovalRecoveryDriver(
+            scope = recoveryScope,
+            fetchProjectId = {
+                val segment = java.net.URLEncoder.encode(conversationId, "UTF-8").replace("+", "%20")
+                when (val r = services.apiClient.getJson("/api/v1/conversations/" + segment)) {
+                    is ApiResult.Ok -> confirmationBinding(conversationId, r.value)?.projectId
+                    is ApiResult.Err -> null
+                }
+            },
+            holderFor = { pid ->
+                BoardHolder(BoardIo(services.boardJobsApi), pid, services.boardWriteGuard,
+                    recoveryScope, pendingStore = DeviceApprovals.store(services)) { auth() }
+            },
+        )
+    }
+    LaunchedEffect(recoveryDriver) { recoveryDriver.onSyncSuccess(emptyList()) }
+    val holder = remember {
+        ConversationHolder(conversationId, ConversationServices(services, conversationId),
+            { auth() },
+            onSyncSuccess = { jobs -> recoveryDriver.onSyncSuccess(jobs.map { it.job_id }) })
+    }
     val s by holder.state.collectAsState()
     // Single Quote route. The existing onQuoteReply hook stays an observer of the action;
     // the production wrapper supplies a no-op and only this keyed holder writes the quote state.
@@ -124,29 +153,6 @@ internal fun ConversationScreenActions(
         onQuoteReply(messageId)
     }
     var panel by remember { mutableStateOf<ActionPanel?>(null) }
-    // U-28 §5: reopening this conversation is also a recovery trigger for an
-    // unconfirmed approve. A headless board holder (no sheet shown) resumes
-    // any outstanding record for the conversation's jobs with the SAME
-    // operation_id; its responses settle only the persistent records.
-    var recoveryProjectId by remember(conversationId) { mutableStateOf<String?>(null) }
-    LaunchedEffect(conversationId) {
-        val segment = java.net.URLEncoder.encode(conversationId, "UTF-8").replace("+", "%20")
-        val pid = when (val r = services.apiClient.getJson("/api/v1/conversations/" + segment)) {
-            is ApiResult.Ok -> confirmationBinding(conversationId, r.value)?.projectId
-            is ApiResult.Err -> null
-        }
-        if (pid != null) recoveryProjectId = pid
-    }
-    val recoveryScope = rememberCoroutineScope()
-    val recoveryHolder = remember(services, recoveryProjectId) {
-        recoveryProjectId?.let { pid ->
-            BoardHolder(BoardIo(services.boardJobsApi), pid, services.boardWriteGuard,
-                recoveryScope, pendingStore = DeviceApprovals.store(services)) {}
-        }
-    }
-    LaunchedEffect(recoveryHolder, s.timeline.jobs.map { it.job_id }) {
-        recoveryHolder?.resumePendingForJobs(s.timeline.jobs.map { it.job_id })
-    }
     val selected = findTarget(s.timeline.messages, panel?.id) { it.id }
     LaunchedEffect(panel, selected?.id) {
         if (selected == null) panel = null

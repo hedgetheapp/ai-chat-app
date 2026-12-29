@@ -126,6 +126,7 @@ internal class FileApprovalPendingStore(
     // Test seams for the failure stages of save(); production uses java.io.
     private val renameOp: (File, File) -> Boolean = { from, to -> from.renameTo(to) },
     private val readOp: (File) -> ByteArray = { it.readBytes() },
+    private val deleteOp: (File) -> Boolean = { it.delete() },
 ) : ApprovalPendingStore {
     override fun load(jobId: String): PendingApprovalLoad {
         val path = fileFor(jobId)
@@ -157,22 +158,29 @@ internal class FileApprovalPendingStore(
             // Verify the temp file before committing: a short/corrupt write
             // must never become the stored record.
             if (!readOp(temp).contentEquals(bytes)) {
-                temp.delete()
+                deleteOp(temp)
                 return false
             }
             // rename is the atomic commit point. If it fails, any existing
             // record stays exactly as it was: never delete it to retry.
             if (!renameOp(temp, path)) {
-                temp.delete()
+                deleteOp(temp)
                 return false
             }
-            // The rename committed, so a read-back failure must not leave a
-            // record behind that a later load would treat as Present even
-            // though this save reported failure (§4-2: a failed save sends
-            // nothing, now or later). Remove the unverified file instead.
+            // The rename of the VERIFIED temp file is the commit point
+            // (review follow-up, mandatory 5): the bytes on disk are exactly
+            // the bytes that were verified in temp, so a transient read-back
+            // failure right after the rename does not un-commit the save.
+            // The previous shape — delete the main file and report failure —
+            // left a sendable record behind whenever that delete itself
+            // failed, so a save reported as failed could later load as
+            // Present and be auto-sent. A read-back that succeeds but shows
+            // DIFFERENT bytes is not a transient failure: the file is not
+            // the verified record, so the save fails and the file is
+            // removed (best effort) instead of being treated as committed.
             val stored = try { readOp(path) } catch (_: Exception) { null }
-            if (stored == null || !stored.contentEquals(bytes)) {
-                path.delete()
+            if (stored != null && !stored.contentEquals(bytes)) {
+                deleteOp(path)
                 return false
             }
             true
@@ -186,7 +194,7 @@ internal class FileApprovalPendingStore(
         // stale screen must never clear a newer attempt's suppression.
         val current = load(jobId) as? PendingApprovalLoad.Present ?: return
         if (current.record.operationId != operationId) return
-        fileFor(jobId).delete()
+        deleteOp(fileFor(jobId))
     }
 
     internal fun fileFor(jobId: String): File {

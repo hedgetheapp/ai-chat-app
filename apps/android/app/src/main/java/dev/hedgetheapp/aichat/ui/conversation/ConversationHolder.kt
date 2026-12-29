@@ -365,7 +365,11 @@ internal data class ConversationState(
     val quote: Message? = null,
 )
 internal class ConversationHolder(
-    private val conversationId: String, private val port: ConversationPort, private val authExpired: () -> Unit
+    private val conversationId: String, private val port: ConversationPort, private val authExpired: () -> Unit,
+    // U-28 §5 (mandatory 4): fired with the job snapshot of every fully
+    // successful sync — and only on success — so conversation-route
+    // approval recovery can (re)fire after a failed first attempt.
+    private val onSyncSuccess: ((List<JobSnapshot>) -> Unit)? = null,
 ) {
     private val drafts = port.drafts
     private val initial = drafts?.version?.data ?: DraftData()
@@ -527,7 +531,10 @@ internal class ConversationHolder(
         catch (_: Exception) { failed(Operation.SYNC) }
         finally {
             mutable.update { it.copy(syncing = false) }
-            if (reachedEnd && !expired) confirmationRequests?.trySend(confirmationEpoch)
+            if (reachedEnd && !expired) {
+                confirmationRequests?.trySend(confirmationEpoch)
+                onSyncSuccess?.invoke(mutable.value.timeline.jobs)
+            }
             else invalidateConfirmation()
         }
     }

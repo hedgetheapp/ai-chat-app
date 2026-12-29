@@ -30,6 +30,10 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.findViewTreeLifecycleOwner
 import dev.hedgetheapp.aichat.core.model.Message
 import dev.hedgetheapp.aichat.core.network.ApiResult
+import dev.hedgetheapp.aichat.ui.board.ApprovalRecoveryDriver
+import dev.hedgetheapp.aichat.ui.board.BoardHolder
+import dev.hedgetheapp.aichat.ui.board.BoardIo
+import dev.hedgetheapp.aichat.ui.board.DeviceApprovals
 import dev.hedgetheapp.aichat.ui.composer.Composer
 import dev.hedgetheapp.aichat.ui.composer.ComposerRecipient
 import dev.hedgetheapp.aichat.ui.conversation.Member
@@ -70,8 +74,33 @@ fun ThreadScreen(
         ThreadSystemBack(onBack)
         val scope = rememberCoroutineScope()
         val expired by rememberUpdatedState(onAuthExpired)
+        // U-28 §5 (mandatory 4): opening a thread is also a recovery route
+        // for an unconfirmed approve on a job in this thread. Same driver as
+        // the conversation route: a failed project-binding GET stays armed
+        // and is retried on every successful thread sync (which now carries
+        // job_snapshot through ThreadApi/ThreadDelta).
+        val recoveryDriver = remember(services, parentConversationId) {
+            ApprovalRecoveryDriver(
+                scope = scope,
+                fetchProjectId = {
+                    val segment = java.net.URLEncoder.encode(parentConversationId, "UTF-8")
+                        .replace("+", "%20")
+                    when (val r = services.apiClient.getJson("/api/v1/conversations/" + segment)) {
+                        is ApiResult.Ok -> confirmationBinding(parentConversationId, r.value)?.projectId
+                        is ApiResult.Err -> null
+                    }
+                },
+                holderFor = { pid ->
+                    BoardHolder(BoardIo(services.boardJobsApi), pid, services.boardWriteGuard,
+                        scope, pendingStore = DeviceApprovals.store(services)) { expired() }
+                },
+            )
+        }
+        LaunchedEffect(recoveryDriver) { recoveryDriver.onSyncSuccess(emptyList()) }
         val holder = remember {
-            ThreadHolder(services, parentConversationId, rootMessageId, scope) { expired() }
+            ThreadHolder(services, parentConversationId, rootMessageId, scope,
+                { expired() },
+                onSyncSuccess = { jobs -> recoveryDriver.onSyncSuccess(jobs.map { it.job_id }) })
         }
         val owner = checkNotNull(LocalView.current.findViewTreeLifecycleOwner())
         DisposableEffect(holder, owner) {
