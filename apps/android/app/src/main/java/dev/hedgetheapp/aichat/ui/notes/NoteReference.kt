@@ -193,6 +193,23 @@ private fun findInlineCodeRanges(
     }
     if (runs.isEmpty()) return
 
+    var openIndex = 0
+    while (openIndex < runs.size) {
+        val open = runs[openIndex]
+        val runLen = open.second - open.first
+        var closeIndex = openIndex + 1
+        while (closeIndex < runs.size && runs[closeIndex].second - runs[closeIndex].first != runLen) {
+            closeIndex++
+        }
+        if (closeIndex < runs.size) {
+            out.add(Pair(open.first, runs[closeIndex].second))
+            openIndex = closeIndex + 1
+        } else {
+            openIndex++
+        }
+    }
+}
+
 internal fun parseNoteReferences(text: String): List<NoteRefRun> {
     val codeRanges = ArrayList<Pair<Int, Int>>()
     codeRanges.addAll(computeCodeRanges(text))
