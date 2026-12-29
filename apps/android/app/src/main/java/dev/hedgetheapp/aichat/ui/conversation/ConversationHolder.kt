@@ -134,10 +134,19 @@ internal data class AgentRow(
         else -> "作業中"
     }
 }
+// This is the actual RunningAgentBar heading; the standalone state label is not its title.
+internal fun runningBarHeading(row: AgentRow, name: String, syncUnknown: Boolean): String = when {
+    syncUnknown -> "$name 状態を確認できません"
+    row.cancelRequested -> "$name 停止要求中"
+    row.status == "handoff" -> "$name AI 間連携中"
+    else -> "$name が対応中"
+}
+
 internal data class AgentArrival(val messageId: String, val retiring: AgentRow?, val atMillis: Long)
 internal data class AgentVisuals(
     val active: List<AgentRow> = emptyList(), val arrivals: List<AgentArrival> = emptyList(),
 )
+internal const val AGENT_ENTER_MILLIS = 180
 internal fun monotonicMillis(): Long = System.nanoTime() / 1_000_000L
 
 private val agentWire = Json { encodeDefaults = true }
@@ -172,62 +181,106 @@ internal fun resultBelongsTo(body: ConfirmedAgentBody, job: AgentRow): Boolean =
     else if (job.resultId != null) job.resultId == body.messageId
     else body.jobId == job.id
 
-/** Presentation-only state, fed exclusively by validated forward sync pages, never history pages.
- *  Keep preceding pending identity for a later body even when terminal status precedes the body.
+/** A completed body is owned by one execution until the conversation resets.
+ * Snapshot status and the later enrichment of result_message_id are not execution identities.
+ * Only validated forward pages enter here; older() never creates an appearance.
  */
 private class AgentArrivals {
+    private data class Attempt(val jobId: String, val startedAt: String?)
+    private fun AgentRow.attempt() = Attempt(id, startedAt)
+    private data class Observed(val body: ConfirmedAgentBody, val createdAt: java.time.Instant?)
+    private fun stamp(text: String?) = try { text?.let { java.time.Instant.parse(it) } }
+        catch (_: java.time.DateTimeException) { null }
+
     private var ready = false
     private val awaiting = linkedMapOf<String, AgentRow>()
-    private data class ActiveVersion(val status: String, val startedAt: String?, val resultId: String?)
-    private fun AgentRow.version() = ActiveVersion(status, startedAt, resultId)
-    private val resolved = mutableMapOf<String, ActiveVersion>()
-    fun reset() { ready = false; awaiting.clear(); resolved.clear() }
+    private val settled = mutableMapOf<Attempt, String>()
+    private val owner = mutableMapOf<String, Attempt>()
+    // Unbound confirmed forward bodies may precede their snapshot (or its exact result ID).
+    // Index by ID / job rather than decoding all accumulated message text on every empty sync.
+    private val unbound = mutableMapOf<String, Observed>()
+    private val byJob = mutableMapOf<String, MutableSet<String>>()
+
+    private fun take(id: String): Observed? {
+        val found = unbound.remove(id) ?: return null
+        found.body.jobId?.let { job ->
+            byJob[job]?.let { ids -> ids.remove(id); if (ids.isEmpty()) byJob.remove(job) }
+        }
+        return found
+    }
+    fun reset() {
+        ready = false
+        awaiting.clear(); settled.clear(); owner.clear(); unbound.clear(); byJob.clear()
+    }
 
     fun apply(old: ConversationState, newMessages: List<Message>, jobs: List<JobSnapshot>,
               cursor: Long, completePage: Boolean): AgentVisuals {
         val snapshots = jobs.mapNotNull(::agentRowFromSnapshot).distinctBy { it.id }
-        val byId = snapshots.associateBy { it.id }
         val before = old.agents.active.associateBy { it.id }
-        // Do not keep a suppression across a visible new execution or a disappeared status.
-        resolved.entries.removeAll { (id, version) ->
-            byId[id]?.version() != version
-        }
         val at = monotonicMillis()
-        val arrivals = old.agents.arrivals.filter { at - it.atMillis < 600L }.toMutableList()
-        if (ready) {
-            val existingIds = old.timeline.messages.mapTo(hashSetOf()) { it.id }
-            for (m in newMessages) {
-                if (m.server_seq <= cursor || !existingIds.add(m.id)) continue
-                val body = confirmedAgentBody(m) ?: continue
-                val matches = awaiting.values.filter { prev ->
-                    val current = byId[prev.id]
-                    // Current adverse/attention status is not a success. A terminal success
-                    // can supply the result ID before the body, even if it was not in the old row.
-                    val status = current?.status
-                    (status == null || status == "completed" || agentKind(status) != AgentKind.Hidden) &&
-                        resultBelongsTo(body, current ?: prev)
+        val arrivals = old.agents.arrivals.filter { at - it.atMillis < AGENT_ENTER_MILLIS }.toMutableList()
+        val fresh = hashSetOf<String>()
+        val priorIds = if (newMessages.isEmpty()) emptySet<String>() else
+            old.timeline.messages.mapTo(hashSetOf()) { it.id }
+        for (m in newMessages) {
+            if (m.id in owner) continue // replay, not another attempt's result
+            take(m.id)
+            val body = confirmedAgentBody(m) ?: continue
+            unbound[m.id] = Observed(body, stamp(m.created_at))
+            body.jobId?.let { byJob.getOrPut(it) { mutableSetOf() }.add(m.id) }
+            if (ready && m.server_seq > cursor && m.id !in priorIds) fresh.add(m.id)
+        }
+
+        val pendingBeforePage = awaiting.toMap()
+        // Preserve pending identity when a terminal success (or a missing snapshot) precedes
+        // its body, but don't infer a successful result from failure/attention states.
+        for (row in snapshots) {
+            when {
+                row.kind != AgentKind.Hidden -> awaiting[row.id] = row
+                row.status == "completed" -> {
+                    val prev = awaiting[row.id]
+                    awaiting[row.id] = if (row.startedAt == null && prev != null)
+                        row.copy(startedAt = prev.startedAt) else row
                 }
-                val matched = matches.singleOrNull() ?: continue
-                arrivals.add(AgentArrival(m.id, before[matched.id], at))
-                byId[matched.id]?.takeIf { it.kind != AgentKind.Hidden }?.let {
-                    resolved[matched.id] = it.version()
-                }
-                awaiting.remove(matched.id)
+                else -> awaiting.remove(row.id)
             }
         }
-        for (job in snapshots) {
-            if (job.kind == AgentKind.Hidden) {
-                resolved.remove(job.id)
-                if (job.status == "completed" && job.id in awaiting &&
-                    (job.resultId == null || old.timeline.messages.none { it.id == job.resultId })) {
-                    awaiting[job.id] = job // keep exact result link for late arrival
-                } else awaiting.remove(job.id)
-            } else if (job.id !in resolved) {
-                awaiting[job.id] = job
+        // Resolve unambiguous links only. An exact result ID wins within a job; a contradictory
+        // job ID is never accepted. Without an exact link, an older dated body cannot finish
+        // a later run. Once claimed, its ID is not available to any subsequent attempt.
+        val claims = mutableMapOf<String, MutableList<AgentRow>>()
+        for (row in awaiting.values) {
+            if (row.attempt() in settled) continue
+            val candidates: Collection<String> = row.resultId?.let { listOf(it) }
+                ?: byJob[row.id].orEmpty()
+            val start = stamp(row.startedAt)
+            val id = candidates.singleOrNull { candidate ->
+                val item = unbound[candidate] ?: return@singleOrNull false
+                resultBelongsTo(item.body, row) && (row.resultId != null || start == null ||
+                    item.createdAt == null || !item.createdAt.isBefore(start))
+            } ?: continue
+            claims.getOrPut(id) { mutableListOf() }.add(row)
+        }
+        for ((id, rows) in claims) {
+            val row = rows.singleOrNull() ?: continue
+            val attempt = row.attempt()
+            owner[id] = attempt
+            settled[attempt] = id
+            take(id)
+            if (id in fresh) {
+                val retiring = before[row.id]?.takeIf { it.attempt() == attempt }
+                // Do not animate a past job that was already terminal and never displayed.
+                if (retiring != null || row.kind != AgentKind.Hidden || pendingBeforePage[row.id]?.attempt() == attempt) {
+                    arrivals.add(AgentArrival(id, retiring, at))
+                }
             }
         }
-        if (completePage) ready = true // initial backfill itself is never a promotion
-        val currentRows = snapshots.filter { it.kind != AgentKind.Hidden && it.id !in resolved }
+        awaiting.entries.removeAll { (id, row) ->
+            row.attempt() in settled || (row.kind == AgentKind.Hidden &&
+                pendingBeforePage[id]?.attempt() != row.attempt())
+        }
+        if (completePage) ready = true
+        val currentRows = snapshots.filter { it.kind != AgentKind.Hidden && it.attempt() !in settled }
         return AgentVisuals(currentRows, arrivals)
     }
 }

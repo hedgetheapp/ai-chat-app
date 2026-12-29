@@ -29,7 +29,6 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -81,22 +80,10 @@ fun ConversationScreen(
 fun ConversationScreen(
     services: AppServices, conversationId: String, onAuthExpired: () -> Unit,
     onOpenThread: (rootMessageId: String) -> Unit, onOpenBoard: ((String) -> Unit)?
-) = ConversationScreenActions(services, conversationId, onAuthExpired, onOpenThread, onOpenBoard) { _ -> }
-
-@Composable
-internal fun ConversationScreenActions(
-    services: AppServices, conversationId: String, onAuthExpired: () -> Unit,
-    onOpenThread: (String) -> Unit, onOpenBoard: ((String) -> Unit)?,
-    onQuoteReply: (messageId: String) -> Unit
 ) = key(services, conversationId) {
     val auth by rememberUpdatedState(onAuthExpired)
     val holder = remember { ConversationHolder(conversationId, ConversationServices(services, conversationId)) { auth() } }
     val s by holder.state.collectAsState()
-    var panel by remember { mutableStateOf<ActionPanel?>(null) }
-    val selected = findTarget(s.timeline.messages, panel?.id) { it.id }
-    LaunchedEffect(panel, selected?.id) {
-        if (selected == null) panel = null
-    }
     val scope = rememberCoroutineScope()
     val owner = LocalView.current.findViewTreeLifecycleOwner()
     LaunchedEffect(holder, owner, onOpenBoard != null) {
@@ -158,8 +145,7 @@ internal fun ConversationScreenActions(
                         Spacer(Modifier.height(if (continuation) 6.dp else 12.dp))
                     }
                     BubbleRow(message, here, here.memberId?.let(members::get), continuation,
-                        highlightOwnRow(panel, message.id, here.self),
-                        { panel = ActionPanel(message.id) },
+                        ThreadEntry(message.id, s.timeline.replies[message.id]), onOpenThread,
                         arrivals[message.id], reduced)
                 }
             }
@@ -181,27 +167,6 @@ internal fun ConversationScreenActions(
             sending = s.sending, onSend = { scope.launch { holder.send() } },
             modifier = Modifier.padding(horizontal = 12.dp),
         )
-    }
-    val shown = panel
-    if (shown != null && selected != null) {
-        val context = androidx.compose.ui.platform.LocalContext.current
-        key(shown.id, shown.selecting) {
-            MessageActionSheet(shown.selecting, selected.content_md,
-                dismiss = { if (panel == shown) panel = null },
-                choose = choose@{ action ->
-                    if (panel != shown) return@choose
-                    val current = findTarget(holder.state.value.timeline.messages, shown.id) { it.id }
-                    if (current == null) { panel = null; return@choose }
-                    panel = nextPanel(shown, action)
-                    when (action) {
-                        MessageAction.Quote -> onQuoteReply(current.id)
-                        MessageAction.Thread -> ThreadEntry(current.id, holder.state.value.timeline.replies[current.id])
-                            .open(onOpenThread)
-                        MessageAction.Copy -> copyWholeMessage(context, current.content_md)
-                        MessageAction.Select -> Unit
-                    }
-                })
-        }
     }
 }
 
@@ -356,8 +321,7 @@ private fun RunningAgentBar(row: AgentRow, name: String, syncUnknown: Boolean) {
             Spacer(Modifier.width(6.dp))
             Column(Modifier.weight(1f)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    val status = if (syncUnknown) "状態を確認できません" else row.label
-                    Text("$name  $status", Modifier.weight(1f), fontSize = 12.5.sp,
+                    Text(runningBarHeading(row, name, syncUnknown), Modifier.weight(1f), fontSize = 12.5.sp,
                         color = ChatColor.StateWorkingForeground, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     if (start != null && !syncUnknown && (row.endedAt == null || end != null) &&
                         (end ?: now) >= start) {
@@ -386,11 +350,11 @@ private fun RunningAgentBar(row: AgentRow, name: String, syncUnknown: Boolean) {
 private fun arrivalProgress(arrival: AgentArrival?, reduced: Boolean): Float {
     if (arrival == null || reduced) return 1f
     val initial = remember(arrival) {
-        ((monotonicMillis() - arrival.atMillis).toFloat() / ChatMotion.HighlightMillis).coerceIn(0f, 1f)
+        ((monotonicMillis() - arrival.atMillis).toFloat() / AGENT_ENTER_MILLIS).coerceIn(0f, 1f)
     }
     val progress = remember(arrival) { Animatable(initial) }
     LaunchedEffect(arrival, progress) {
-        val duration = ((1f - progress.value) * ChatMotion.HighlightMillis).toInt()
+        val duration = ((1f - progress.value) * AGENT_ENTER_MILLIS).toInt()
         if (duration > 0) progress.animateTo(1f, tween(duration, easing = LinearEasing))
         else progress.snapTo(1f)
     }
@@ -450,11 +414,15 @@ private val memberShape = RoundedCornerShape(topStart = 4.dp, topEnd = 16.dp, bo
 
 @Composable
 private fun BubbleRow(message: Message, meta: RowMeta, member: Member?, continuation: Boolean,
-    highlighted: Boolean, openActions: () -> Unit,
+    entry: ThreadEntry, onOpenThread: (String) -> Unit,
     arrival: AgentArrival? = null, reduced: Boolean = true) {
     val ink = palette(member?.theme_color)
     val name = member?.name?.takeIf { it.isNotBlank() }
-    BoxWithConstraints(Modifier.fillMaxWidth().background(if (highlighted) Color(0xFFE8F0FE) else Color.Transparent)) {
+    val appear = ChatMotion.Easing.transform(arrivalProgress(if (meta.self) null else arrival, reduced))
+    // The date pill and its spacer belong to the parent; avatar, label, clock and bubble move together.
+    val entrance = if (arrival == null || reduced || meta.self || appear >= 1f) Modifier else
+        Modifier.graphicsLayer { alpha = appear; translationY = (4f * (1f - appear)).dp.toPx() }
+    BoxWithConstraints(Modifier.fillMaxWidth().then(entrance)) {
         val cap = maxWidth * 0.82f
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top) {
             if (!meta.self) {
@@ -480,7 +448,7 @@ private fun BubbleRow(message: Message, meta: RowMeta, member: Member?, continua
                     }
                     // Non-weighted clock and gaps are measured first; never sacrifice them for wide code.
                     Box(Modifier.weight(1f, fill = false)) {
-                        BubbleSurface(message.id, message.content_md, meta.self, ink, cap, openActions, arrival, reduced)
+                        BubbleSurface(message.content_md, meta.self, ink, cap, entry, onOpenThread)
                     }
                     if (!meta.self && meta.time != null) {
                         Spacer(Modifier.width(7.dp))
@@ -514,20 +482,14 @@ private fun ClockLabel(time: String) {
 }
 
 @Composable
-private fun BubbleSurface(id: String, body: String, self: Boolean, ink: Ink, cap: Dp,
-    openActions: () -> Unit, arrival: AgentArrival?, reduced: Boolean) {
-    val progress = arrivalProgress(if (self) null else arrival, reduced)
-    val appear = ChatMotion.Easing.transform((progress * ChatMotion.HighlightMillis /
-        ChatMotion.OpenMillis).coerceIn(0f, 1f))
-    val bubble = if (self) ChatColor.SelfMessageBg
-        else lerp(ink.avatar, ink.bubble, ChatMotion.Easing.transform(progress))
-    Surface(modifier = Modifier.widthIn(max = cap).bubbleHold(id, openActions).graphicsLayer {
-        alpha = appear
-        translationY = (4f * (1f - appear)).dp.toPx()
-    }, shape = if (self) selfShape else memberShape,
-        color = bubble, contentColor = ChatColor.Foreground) {
+private fun BubbleSurface(body: String, self: Boolean, ink: Ink, cap: Dp, entry: ThreadEntry,
+    onOpenThread: (String) -> Unit) {
+    // No existing conversation highlight is available here: keep the ordinary surface color.
+    Surface(modifier = Modifier.widthIn(max = cap), shape = if (self) selfShape else memberShape,
+        color = if (self) ChatColor.SelfMessageBg else ink.bubble, contentColor = ChatColor.Foreground) {
         Column(Modifier.padding(horizontal = 13.dp, vertical = 9.dp)) {
             MessageBody(body)
+            TextButton(onClick = { entry.open(onOpenThread) }) { Text(entry.label) }
         }
     }
 }
