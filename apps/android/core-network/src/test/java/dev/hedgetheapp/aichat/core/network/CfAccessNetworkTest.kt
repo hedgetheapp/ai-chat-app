@@ -112,6 +112,26 @@ class CfAccessNetworkTest {
         }
     }
 
+    @Test fun invalidHeaderValueBecomesFixedMessageWithoutCauseAndSendsNothing() {
+        MockWebServer().use { server ->
+            server.start()
+            val url = server.url("/")
+            val bad = CfAccessCredentials("fixture-id", "bad\nsecret")
+            val api = ApiClient(url.toString(), Cookies(), Access(bad))
+            try {
+                api.okHttpClient.newCall(Request.Builder().url(url).build()).execute().close()
+                fail("unexpected success")
+            } catch (e: java.io.IOException) {
+                // Fixed wording only: no chained cause, and the rejected value never leaks
+                // through the exception (OkHttp's own message would embed it).
+                assertEquals("Invalid Access credential header", e.message)
+                assertNull(e.cause)
+                assertFalse(e.toString().contains("bad"))
+            }
+            assertEquals(0, server.requestCount)
+        }
+    }
+
     @Test fun externalOriginRejectedBeforeAccessLookup() {
         MockWebServer().use { here -> MockWebServer().use { other ->
             here.start(); other.start()
