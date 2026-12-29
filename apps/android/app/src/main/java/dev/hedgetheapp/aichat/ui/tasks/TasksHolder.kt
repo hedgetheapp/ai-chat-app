@@ -30,7 +30,41 @@ internal data class TasksState(
     val savingEdit: Boolean = false,
     val editError: String? = null,
     val projects: List<ProjectSummary> = emptyList(),
+    // Quick-add draft is held here (not in the composable) so an in-flight or
+    // failed add never loses the typed text.
+    val quickAddText: String = "",
+    // An add whose outcome is unknown (request may have reached the Worker).
+    // Retrying must reuse the same title/day/operation_id.
+    val pendingQuickAdd: PendingQuickAdd? = null,
+    // After an edit conflict, the fields the user actually changed, to be
+    // re-applied on top of the latest server values in the sheet.
+    val editReapply: PendingEditReapply? = null,
 )
+
+internal data class PendingQuickAdd(
+    val title: String,
+    val day: LocalDate?,
+    val operationId: String,
+)
+
+internal enum class TaskEditField { TITLE, DESCRIPTION, PROJECT, DAY, DEFERRED }
+
+internal data class PendingEditReapply(
+    val taskId: String,
+    val edit: TaskEdit,
+    val dirtyFields: Set<TaskEditField>,
+)
+
+/** Fields of [edit] whose values differ from [base] (what the user changed). */
+internal fun dirtyEditFields(base: TaskDto, edit: TaskEdit): Set<TaskEditField> {
+    val fields = mutableSetOf<TaskEditField>()
+    if (edit.title != base.title) fields += TaskEditField.TITLE
+    if (edit.descriptionMd != base.description_md) fields += TaskEditField.DESCRIPTION
+    if (edit.projectId != base.project_id) fields += TaskEditField.PROJECT
+    if (edit.day?.toString() != base.scheduled_date) fields += TaskEditField.DAY
+    if (edit.deferred != (base.status == "deferred")) fields += TaskEditField.DEFERRED
+    return fields
+}
 
 internal data class TaskEdit(
     val title: String,
@@ -213,36 +247,95 @@ internal class TasksHolder(
         }
     }
 
-    private suspend fun rereadForEdit(taskId: String, fallback: TaskDto) {
+    /**
+     * After a 409, reload the list and point the editor at the latest task.
+     * Only the fields the user actually edited ([reapply]) are carried over;
+     * untouched fields take the latest server values, so a re-save cannot
+     * overwrite changes made elsewhere. If the latest task cannot be found
+     * in the reloaded list, the sheet is NOT claimed to be up to date.
+     */
+    private suspend fun rereadForEdit(
+        taskId: String,
+        fallback: TaskDto,
+        reapply: PendingEditReapply? = null,
+    ) {
         readCurrent()
         if (authExpired) return
-        val latest = now.tasks.find { it.id == taskId } ?: fallback
+        val latest = now.tasks.find { it.id == taskId }
+        if (latest == null) {
+            change {
+                it.copy(
+                    editing = fallback,
+                    editReapply = null,
+                    editError = "他の変更と競合しました。最新の内容を取得できなかったため、表示は更新されていません。シートを閉じて開き直してください",
+                )
+            }
+            return
+        }
         change {
             it.copy(
                 editing = latest,
-                editError = "他の変更と競合しました。最新の内容に更新しました。内容を確認して保存し直してください",
+                editReapply = reapply,
+                editError = "他の変更と競合しました。最新の内容に更新し、変更した項目だけを残しました。内容を確認して保存し直してください",
             )
         }
+    }
+
+    fun setQuickAddText(text: String) {
+        change { it.copy(quickAddText = text) }
     }
 
     fun quickAdd(title: String) {
         val trimmed = title.trim()
         if (trimmed.isEmpty() || now.writing || authExpired) return
-        val operationId = UUID.randomUUID().toString()
         val day = now.day
-        change { it.copy(writing = true, notice = null, error = null) }
+        val operationId = quickAddOperationId(now.pendingQuickAdd, trimmed, day) {
+            UUID.randomUUID().toString()
+        }
+        launchQuickAdd(PendingQuickAdd(trimmed, day, operationId))
+    }
+
+    /** Re-issues the exact stored request (same title, day, operation_id). */
+    fun retryPendingQuickAdd() {
+        val pending = now.pendingQuickAdd ?: return
+        if (now.writing || authExpired) return
+        launchQuickAdd(pending)
+    }
+
+    private fun launchQuickAdd(pending: PendingQuickAdd) {
+        change {
+            it.copy(
+                writing = true,
+                notice = null,
+                error = null,
+                pendingQuickAdd = pending,
+            )
+        }
         scope.launch {
             try {
-                val r = call { io.tasks.create(operationId, trimmed, day?.toString()) }
+                val r = call {
+                    io.tasks.create(pending.operationId, pending.title, pending.day?.toString())
+                }
                 if (auth(r)) return@launch
                 when (r) {
-                    is ApiResult.Ok -> readCurrent()
+                    is ApiResult.Ok -> {
+                        change {
+                            it.copy(
+                                pendingQuickAdd = null,
+                                quickAddText = if (it.quickAddText.trim() == pending.title) "" else it.quickAddText,
+                            )
+                        }
+                        readCurrent()
+                    }
                     is ApiResult.Err -> {
                         if (r.kind == HttpKind.CONFLICT) {
+                            change { it.copy(pendingQuickAdd = null) }
                             rereadWithNotice()
                         } else {
+                            // Outcome unknown: keep the pending request and
+                            // the typed text so the user can retry as-is.
                             change {
-                                it.copy(error = "通信に失敗しました。もう一度お試しください")
+                                it.copy(error = "通信に失敗しました。入力内容は保持されています。「再試行」で同じ追加を再送信できます")
                             }
                         }
                     }
@@ -294,18 +387,21 @@ internal class TasksHolder(
 
     fun openEditor(task: TaskDto) {
         if (now.writing || authExpired) return
-        change { it.copy(editing = task, editError = null) }
+        change { it.copy(editing = task, editError = null, editReapply = null) }
     }
 
     fun closeEditor() {
         if (now.savingEdit) return
-        change { it.copy(editing = null, editError = null) }
+        change { it.copy(editing = null, editError = null, editReapply = null) }
     }
 
     fun saveEdit(edit: TaskEdit) {
         val original = now.editing ?: return
         if (now.savingEdit || now.writing || authExpired) return
-        change { it.copy(savingEdit = true, writing = true, editError = null) }
+        // Fields the user actually changed relative to the current baseline.
+        // On a conflict only these are re-applied over the latest values.
+        val dirty = dirtyEditFields(original, edit)
+        change { it.copy(savingEdit = true, writing = true, editError = null, editReapply = null) }
         scope.launch {
             try {
                 var base = original
@@ -357,10 +453,22 @@ internal class TasksHolder(
                     }
                     if (auth(mr)) return@launch
                     when (mr) {
-                        is ApiResult.Ok -> base = mr.value.task
+                        is ApiResult.Ok -> {
+                            base = mr.value.task
+                            // The move is committed on the server. Make it the
+                            // editing baseline immediately, so a later failure
+                            // in this same save (or a re-save) retries from the
+                            // new date/revision instead of re-requesting the
+                            // already-done move and hitting a 409.
+                            change { it.copy(editing = base) }
+                        }
                         is ApiResult.Err -> {
                             if (mr.kind == HttpKind.CONFLICT) {
-                                rereadForEdit(original.id, base)
+                                rereadForEdit(
+                                    original.id,
+                                    base,
+                                    PendingEditReapply(original.id, edit, dirty),
+                                )
                             } else {
                                 change {
                                     it.copy(editError = "保存に失敗しました。もう一度お試しください")
@@ -397,10 +505,26 @@ internal class TasksHolder(
                         is ApiResult.Ok -> base = pr.value.task
                         is ApiResult.Err -> {
                             if (pr.kind == HttpKind.CONFLICT) {
-                                rereadForEdit(original.id, base)
+                                // Dirty fields are recomputed against the
+                                // post-move baseline so the reapply carries
+                                // only what still differs.
+                                val reapply = PendingEditReapply(
+                                    original.id,
+                                    edit,
+                                    dirtyEditFields(base, edit),
+                                )
+                                rereadForEdit(original.id, base, reapply)
                             } else {
                                 change {
-                                    it.copy(editError = "保存に失敗しました。もう一度お試しください")
+                                    it.copy(
+                                        editError = if (base != original) {
+                                            // The date move already succeeded and
+                                            // the baseline above points at it.
+                                            "日付の変更は保存されました。その他の変更の保存に失敗しました。内容を確認して保存し直してください"
+                                        } else {
+                                            "保存に失敗しました。もう一度お試しください"
+                                        },
+                                    )
                                 }
                             }
                             return@launch
@@ -408,7 +532,7 @@ internal class TasksHolder(
                     }
                 }
 
-                change { it.copy(editing = null, editError = null) }
+                change { it.copy(editing = null, editError = null, editReapply = null) }
                 readCurrent()
             } finally {
                 if (!authExpired) {
@@ -428,7 +552,7 @@ internal class TasksHolder(
                 if (auth(r)) return@launch
                 when (r) {
                     is ApiResult.Ok -> {
-                        change { it.copy(editing = null, editError = null) }
+                        change { it.copy(editing = null, editError = null, editReapply = null) }
                         readCurrent()
                     }
                     is ApiResult.Err -> {
@@ -484,6 +608,56 @@ internal class TasksHolder(
     }
 }
 
+/**
+ * Same title on the same day as an outcome-unknown add reuses its
+ * operation_id, so the Worker can deduplicate instead of creating a
+ * second copy. Anything else is a new operation.
+ */
+internal fun quickAddOperationId(
+    pending: PendingQuickAdd?,
+    title: String,
+    day: LocalDate?,
+    newId: () -> String,
+): String =
+    if (pending != null && pending.title == title && pending.day == day) {
+        pending.operationId
+    } else {
+        newId()
+    }
+
+internal val TokyoZoneId: ZoneId = ZoneId.of("Asia/Tokyo")
+
+/** "Today" in Tokyo time for a given instant (re-evaluated on resume). */
+internal fun todayInTokyo(now: java.time.Instant): LocalDate =
+    LocalDate.ofInstant(now, TokyoZoneId)
+
+internal data class RowPlacement(
+    val id: String,
+    val topPx: Int,
+    val heightPx: Int,
+)
+
+/**
+ * Drop target index (within the displayed group, in display order) for a
+ * drag, derived from the ACTUAL placed position of every row — rows have
+ * varying heights (multi-line titles, linked notes), so dividing the drag
+ * distance by the moving row's own height lands on the wrong row.
+ * The target is the number of other rows whose centre is above the
+ * dragged row's centre, which is the moving row's final index.
+ */
+internal fun dragTargetIndex(
+    placements: List<RowPlacement>,
+    movingId: String,
+    dragOffsetPx: Float,
+): Int? {
+    val moving = placements.firstOrNull { it.id == movingId } ?: return null
+    if (moving.heightPx <= 0) return null
+    val draggedCenter = moving.topPx + dragOffsetPx + moving.heightPx / 2f
+    return placements.count { row ->
+        row.id != movingId && row.topPx + row.heightPx / 2f < draggedCenter
+    }.coerceIn(0, (placements.size - 1).coerceAtLeast(0))
+}
+
 internal fun nextStatus(status: String): String? = when (status) {
     "todo" -> "in_progress"
     "in_progress" -> "done"
@@ -496,6 +670,14 @@ internal fun nextStatus(status: String): String? = when (status) {
 internal fun visibleTasks(tasks: List<TaskDto>): List<TaskDto> =
     tasks.filter { it.status != "cancelled" }
 
+/**
+ * Adjacent ids for a reorder. [all] must be the FULL list for the day,
+ * including `cancelled` tasks: the Worker computes neighbours over the
+ * full order, so a cancelled task sitting at the head is the real
+ * neighbour even though it is never displayed. [targetIndexInGroup] is
+ * the index within the displayed (non-cancelled) group of the moving
+ * task's done-ness.
+ */
 internal fun reorderAdjacent(
     all: List<TaskDto>,
     movingId: String,
@@ -503,7 +685,7 @@ internal fun reorderAdjacent(
 ): Pair<String?, String?>? {
     val moving = all.firstOrNull { it.id == movingId } ?: return null
     val movingDone = moving.status == "done"
-    val group = all.filter { (it.status == "done") == movingDone }
+    val group = all.filter { it.status != "cancelled" && (it.status == "done") == movingDone }
     val currentIndex = group.indexOfFirst { it.id == movingId }
     if (currentIndex < 0) return null
     if (targetIndexInGroup !in group.indices) return null

@@ -37,20 +37,37 @@ internal fun TaskEditSheet(
     projects: List<ProjectSummary>,
     saving: Boolean,
     error: String?,
+    reapply: PendingEditReapply? = null,
     onDismiss: () -> Unit,
     onSave: (TaskEdit) -> Unit,
     onDelete: () -> Unit,
 ) {
-    var title by remember(task.id) { mutableStateOf(task.title) }
-    var description by remember(task.id) { mutableStateOf(task.description_md) }
-    var projectId by remember(task.id) { mutableStateOf(task.project_id) }
-    var day by remember(task.id) {
+    // Fields are keyed by revision as well as id: when the baseline task is
+    // replaced (409 reread, or a committed date move), the inputs restart
+    // from the LATEST values instead of keeping stale ones that a re-save
+    // would send back over newer server data.
+    var title by remember(task.id, task.revision) { mutableStateOf(task.title) }
+    var description by remember(task.id, task.revision) { mutableStateOf(task.description_md) }
+    var projectId by remember(task.id, task.revision) { mutableStateOf(task.project_id) }
+    var day by remember(task.id, task.revision) {
         mutableStateOf(task.scheduled_date?.let { runCatching { LocalDate.parse(it) }.getOrNull() })
     }
-    var deferred by remember(task.id) { mutableStateOf(task.status == "deferred") }
+    var deferred by remember(task.id, task.revision) { mutableStateOf(task.status == "deferred") }
     var calendarOpen by remember(task.id) { mutableStateOf(false) }
     var projectMenuOpen by remember(task.id) { mutableStateOf(false) }
     var confirmDelete by remember(task.id) { mutableStateOf(false) }
+
+    // After a conflict, re-apply ONLY the fields the user actually edited
+    // on top of the latest values shown above.
+    LaunchedEffect(task.id, task.revision, reapply) {
+        val pending = reapply ?: return@LaunchedEffect
+        if (pending.taskId != task.id) return@LaunchedEffect
+        if (TaskEditField.TITLE in pending.dirtyFields) title = pending.edit.title
+        if (TaskEditField.DESCRIPTION in pending.dirtyFields) description = pending.edit.descriptionMd
+        if (TaskEditField.PROJECT in pending.dirtyFields) projectId = pending.edit.projectId
+        if (TaskEditField.DAY in pending.dirtyFields) day = pending.edit.day
+        if (TaskEditField.DEFERRED in pending.dirtyFields) deferred = pending.edit.deferred
+    }
 
     val sheet = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     ModalBottomSheet(
