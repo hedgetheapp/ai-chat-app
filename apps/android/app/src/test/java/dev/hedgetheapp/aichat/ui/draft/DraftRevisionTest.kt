@@ -12,6 +12,8 @@ import dev.hedgetheapp.aichat.ui.thread.ThreadState
 import dev.hedgetheapp.aichat.ui.thread.adoptAcceptedDraft
 import dev.hedgetheapp.aichat.ui.thread.localDraftData
 import dev.hedgetheapp.aichat.ui.thread.enqueueDraft
+import dev.hedgetheapp.aichat.ui.thread.ThreadDraftEdits
+import dev.hedgetheapp.aichat.ui.thread.pickDraftRecipient
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.launch
@@ -340,5 +342,209 @@ class DraftRevisionTest {
         assertFalse(editor.failure.value)
         assertEquals(saved, editor.version.data)
         assertEquals(oldShape, Json.parseToJsonElement(DraftRecord.encode(saved).decodeToString()))
+    }
+
+    @Test fun equalDraftDoesNotAdvanceUuidOrEscapeReservationButRealAbaDoes() = runBlocking {
+        val a = DraftData("old", "B")
+        val writes = mutableListOf<DraftData>()
+        val cell = DraftCell(a, true, immediate) { writes += it }
+        val x = DraftEditor(cell) { true }
+        val y = DraftEditor(cell) { true }
+        val v = x.version
+        assertTrue(x.beginSend(v))
+        assertTrue(y.change(a.copy()))
+        assertSame(v, y.version)
+        assertSame(v, cell.current)
+        assertTrue(writes.isEmpty())
+        assertFalse(y.beginSend(y.version))
+        assertTrue(checkNotNull(x.clearAccepted(v)).written.await())
+        x.endSend(v)
+        assertTrue(y.adoptAcceptedClear())
+        assertEquals(DraftData(), y.version.data)
+        assertEquals(listOf(DraftData()), writes)
+
+        // Comparison is to the current generation, not an earlier equal value.
+        assertTrue(y.change(a))
+        val a1 = y.version
+        val stale = DraftEditor(cell) { true }
+        assertTrue(y.change(a.copy(text = "different")))
+        assertTrue(y.change(a))
+        val a2 = y.version
+        assertNotEquals(a1.id, a2.id)
+        assertFalse(stale.change(a)) // equal contents do not grant stale editor ownership
+        assertNull(stale.clearAccepted(a1))
+        assertSame(a2, cell.current)
+    }
+
+    @Test fun equalPendingWriteIsNotDuplicatedAndEqualFailedWriteRetriesSameIdentity() = runBlocking {
+        var disk = DraftData("old", "B")
+        var fail = true
+        val pending = mutableListOf<Runnable>()
+        var writes = 0
+        val cell = DraftCell(disk, true, Executor { pending.add(it) }) {
+            writes++
+            if (fail) throw IOException("local write rejected")
+            disk = it
+        }
+        val x = DraftEditor(cell) { true }
+        val target = DraftData("new", "B")
+        assertTrue(x.change(target))
+        val v = x.version
+        assertTrue(x.change(target))
+        assertSame(v, x.version)
+        assertEquals(1, pending.size)
+        pending.removeAt(0).run()
+        assertFalse(v.written.await())
+        assertTrue(x.failure.value)
+        assertEquals("old", disk.text)
+
+        val y = DraftEditor(cell) { true }
+        val clock = ThreadDraftEdits()
+        val selected = ThreadState(draft = "new", recipient = "B")
+        assertTrue(x.beginSend(v))
+        fail = false
+        assertTrue(clock.change(selected, selected, y))
+        assertEquals(0L, clock.count)
+        val retry = y.version
+        assertEquals(v.id, retry.id)
+        assertNotSame(v.written, retry.written)
+        assertNull(retry.acceptedFrom)
+        assertFalse(y.beginSend(retry))
+        assertEquals(1, pending.size)
+        pending.removeAt(0).run()
+        assertTrue(retry.written.await())
+        assertFalse(y.failure.value)
+        assertEquals(target, disk)
+        assertEquals(2, writes)
+
+        // A failed acceptance deletion is also retryable at the same empty
+        // successor and retains the direct acceptedFrom link.
+        fail = true
+        val cleared = checkNotNull(x.clearAccepted(v))
+        x.endSend(v)
+        pending.removeAt(0).run()
+        assertFalse(cleared.written.await())
+        assertTrue(y.adoptAcceptedClear())
+        assertEquals(v.id, y.version.acceptedFrom)
+        fail = false
+        assertTrue(y.change(DraftData()))
+        val deleteRetry = y.version
+        assertEquals(cleared.id, deleteRetry.id)
+        assertEquals(v.id, deleteRetry.acceptedFrom)
+        pending.removeAt(0).run()
+        assertTrue(deleteRetry.written.await())
+        assertEquals(DraftData(), disk)
+    }
+
+    @Test fun equalChooseThroughLiveThreadEditPathDoesNotAdvanceCountOrRequeueOldDraft() = runBlocking {
+        val initial = DraftData("old", "B")
+        var disk = initial
+        val cell = DraftCell(disk, true, immediate) { disk = it }
+        val x = DraftEditor(cell) { true }
+        val y = DraftEditor(cell) { true }
+        val xEdits = ThreadDraftEdits()
+        val yEdits = ThreadDraftEdits()
+        val root = Message("root", "parent", null, 1L, 1L, "ai_member", "B",
+            "origin", "completed", null, created_at = "", updated_at = "", quote_message_id = null)
+        val ready = ThreadState(root = root, threadId = "thread", members = listOf(
+            ThreadMember("B", "B", false), ThreadMember("C", "C", false)),
+            draft = initial.text, recipient = initial.recipient, ready = true)
+        val v = x.version
+        val atSend = xEdits.count
+        val permit = CompletableDeferred<Unit>()
+        val enqueues = mutableListOf<DraftData>()
+        val first = launch(start = CoroutineStart.UNDISPATCHED) {
+            val outcome = checkNotNull(ready.enqueueDraft(x, v, { xEdits.count == atSend }) { text, target ->
+                enqueues += DraftData(text, target)
+                permit.await()
+            })
+            assertTrue(outcome.sameEdit)
+            assertTrue(checkNotNull(outcome.cleared).written.await())
+        }
+        assertEquals(listOf(initial), enqueues)
+        // Both the original in-flight screen and a separately opened one use
+        // the exact pick + edit-clock operations invoked by ThreadHolder.choose.
+        val sending = ready.copy(sending = true)
+        val sameX = checkNotNull(sending.pickDraftRecipient("B"))
+        assertTrue(xEdits.change(sending, sameX, x))
+        val sameY = checkNotNull(ready.pickDraftRecipient("B"))
+        assertTrue(yEdits.change(ready, sameY, y))
+        assertEquals(0L, xEdits.count)
+        assertEquals(0L, yEdits.count)
+        assertEquals(v.id, x.version.id)
+        assertEquals(v.id, y.version.id)
+        assertNull(sameY.enqueueDraft(y, y.version, { true }) { _, _ -> error("duplicate enqueue") })
+        permit.complete(Unit)
+        first.join()
+        val blank = checkNotNull(sameY.adoptAcceptedDraft(y))
+        assertFalse(blank.canSend)
+        assertEquals("", blank.draft)
+        assertEquals(DraftData(), disk)
+        assertEquals(listOf(initial), enqueues)
+
+        // Real explicit recipient and body operations after acceptance still work.
+        val chosen = checkNotNull(blank.pickDraftRecipient("C"))
+        assertTrue(yEdits.change(blank, chosen, y))
+        assertEquals(1L, yEdits.count)
+        assertEquals(DraftData(recipient = "C"), disk)
+        val newScreen = chosen.copy(draft = "new")
+        assertTrue(yEdits.change(chosen, newScreen, y))
+        assertEquals(2L, yEdits.count)
+        val reopen = DraftEditor(cell) { true }
+        assertEquals(DraftData("new", "C"), reopen.version.data)
+        val nextAcceptance = checkNotNull(newScreen.enqueueDraft(reopen, reopen.version, { true }) { text, target ->
+            enqueues += DraftData(text, target)
+        })
+        assertTrue(checkNotNull(nextAcceptance.cleared).written.await())
+        assertEquals(listOf(initial, DraftData("new", "C")), enqueues)
+        assertEquals(DraftData(), disk)
+    }
+
+    @Test fun threadEditClockTracksInitialExplicitTargetAndRealAbaEvenWithoutStore() {
+        val view = ThreadState(draft = "body", recipient = "B")
+        // The UI may display a default target that was never written to disk.
+        // Choosing it explicitly then changes the saved value; it is not a no-op.
+        var disk = DraftData("body")
+        val cell = DraftCell(disk, true, immediate) { disk = it }
+        val editor = DraftEditor(cell) { true }
+        val clock = ThreadDraftEdits()
+        val before = editor.version.id
+        assertTrue(clock.change(view, view, editor))
+        assertNotEquals(before, editor.version.id)
+        assertEquals(1L, clock.count)
+        assertEquals(DraftData("body", "B"), disk)
+        assertTrue(clock.change(view, view, editor))
+        assertEquals(1L, clock.count)
+        val atA = editor.version.id
+        val b = view.copy(draft = "B")
+        assertTrue(clock.change(view, b, editor))
+        assertTrue(clock.change(b, view, editor))
+        assertEquals(3L, clock.count)
+        assertNotEquals(atA, editor.version.id)
+
+        val memoryOnly = ThreadDraftEdits()
+        assertTrue(memoryOnly.change(view, view, null))
+        assertEquals(0L, memoryOnly.count)
+        assertTrue(memoryOnly.change(view, b, null))
+        assertTrue(memoryOnly.change(b, view, null))
+        assertEquals(2L, memoryOnly.count)
+    }
+
+    @Test fun rejectedOtherScreenCasStillCountsActualLocalEditButNotAnEqualCallback() {
+        val old = DraftData("old", "B")
+        val cell = DraftCell(old, true, immediate) {}
+        val stale = DraftEditor(cell) { true }
+        val other = DraftEditor(cell) { true }
+        assertTrue(other.change(DraftData("other screen", "B")))
+        val clock = ThreadDraftEdits()
+        val shown = ThreadState(draft = "old", recipient = "B")
+        assertFalse(clock.change(shown, shown, stale))
+        assertEquals(0L, clock.count)
+        val changed = shown.copy(draft = "local new text")
+        assertFalse(clock.change(shown, changed, stale))
+        assertEquals(1L, clock.count)
+        assertFalse(clock.change(changed, changed, stale))
+        assertEquals(1L, clock.count)
+        assertEquals(DraftData("other screen", "B"), cell.current.data)
     }
 }

@@ -62,8 +62,22 @@ internal class DraftCell(
         sending.remove(expected)
     }
 
-    @Synchronized fun replace(expected: String, data: DraftData): DraftVersion? =
-        publish(expected, data, acceptedFrom = null)
+    @Synchronized fun replace(expected: String, data: DraftData): DraftVersion? {
+        val previous = current
+        // Check ownership before value equality. A stale editor is never allowed
+        // to join another generation simply because its values match (ABA).
+        if (!readable || previous.id != expected) return null
+        if (previous.data != data) return publish(expected, data, acceptedFrom = null)
+
+        // A fully equal operation is not an edit. In particular, it cannot
+        // escape an in-flight send reservation or cause its accepted clear to fail.
+        // If this exact version's previous disk operation failed, retry that
+        // write with the SAME identity and predecessor, not a new draft generation.
+        if (previous.written.isCompleted && mutableFailure.value) {
+            return queueWrite(previous.copy(written = CompletableDeferred()))
+        }
+        return previous
+    }
 
     @Synchronized fun clearAccepted(expected: String): DraftVersion? =
         publish(expected, DraftData(), acceptedFrom = expected)
@@ -71,6 +85,10 @@ internal class DraftCell(
     private fun publish(expected: String, data: DraftData, acceptedFrom: String?): DraftVersion? {
         if (!readable || current.id != expected) return null
         val next = DraftVersion(UUID.randomUUID().toString(), data, CompletableDeferred(), acceptedFrom)
+        return queueWrite(next)
+    }
+
+    private fun queueWrite(next: DraftVersion): DraftVersion {
         mutableCurrent.value = next
         // A reentrant observer may have already advanced the generation. The executor
         // checks current at execution, so an older queued value cannot win.
@@ -78,7 +96,7 @@ internal class DraftCell(
             if (current !== next) {
                 next.written.complete(false)
             } else {
-                val ok = try { persist(data); true } catch (_: Exception) { false }
+                val ok = try { persist(next.data); true } catch (_: Exception) { false }
                 synchronized(this) { if (current === next) mutableFailure.value = !ok }
                 next.written.complete(ok)
             }

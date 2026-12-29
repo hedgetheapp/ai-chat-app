@@ -174,4 +174,107 @@ class ConversationDraftRestoreTest {
         assertNull(ThreadRules.draftRecipient("root-member", "archived", active))
         assertNull(ThreadRules.draftRecipient(null, "previous", active))
     }
+
+    @Test fun reselectAndAlreadyClearQuoteWhileOldAcceptanceWaitsCannotCreateAnotherGeneration() = runBlocking {
+        val initial = DraftData("old", "B")
+        val f = Fixture(initial)
+        val x = f.holder(); x.loadMembers()
+        val permit = CompletableDeferred<Unit>()
+        f.onEnqueue = { permit.await() }
+        val first = launch(start = CoroutineStart.UNDISPATCHED) { x.send() }
+        assertEquals(listOf(Triple("old", "B", null)), f.enqueues)
+        val y = f.holder(); y.loadMembers()
+        val v = f.cell.current
+        assertEquals("B", y.state.value.recipientId)
+        y.select("B")
+        y.clearQuote() // already null
+        assertEquals(v.id, f.cell.current.id)
+        assertEquals(initial, f.disk)
+        y.send()
+        assertEquals(1, f.enqueues.size)
+        permit.complete(Unit)
+        first.join()
+        y.send() // direct accepted successor has cleared the old text
+        assertEquals("", y.state.value.text)
+        assertNull(y.state.value.quote)
+        assertEquals(1, f.enqueues.size)
+        assertEquals(DraftData(), f.disk)
+        y.select("B") // real persistence of a recipient on the new empty generation
+        assertEquals(DraftData(recipient = "B"), f.disk)
+        y.edit("new")
+        y.send()
+        assertEquals(listOf(Triple("old", "B", null), Triple("new", "B", null)), f.enqueues)
+    }
+
+    @Test fun equalLoadedQuoteAndRecipientReselectionWhileOldAcceptanceWaitsCannotRequeue() = runBlocking {
+        val source = Message("q", "conversation", null, 1L, 1L, "ai_member", "B", "source",
+            "completed", null, created_at = "", updated_at = "", quote_message_id = null)
+        val initial = DraftData("reply", "B", source)
+        val f = Fixture(initial)
+        f.rows = listOf(source.copy())
+        val old = f.holder(); old.loadMembers(); old.refresh()
+        val permit = CompletableDeferred<Unit>()
+        f.onEnqueue = { permit.await() }
+        val first = launch(start = CoroutineStart.UNDISPATCHED) { old.send() }
+        assertEquals(listOf(Triple("reply", "B", "q")), f.enqueues)
+        val y = f.holder(); y.loadMembers(); y.refresh()
+        val v = f.cell.current
+        y.selectQuote("q") // same complete Message value, a separately loaded instance
+        y.select("B")
+        assertEquals(v.id, f.cell.current.id)
+        assertEquals(initial, f.disk)
+        y.send()
+        assertEquals(1, f.enqueues.size)
+        permit.complete(Unit)
+        first.join()
+        y.send()
+        assertEquals("", y.state.value.text)
+        assertNull(y.state.value.quote)
+        assertEquals(DraftData(), f.disk)
+        assertEquals(1, f.enqueues.size)
+    }
+
+    @Test fun actualDifferentQuoteAndClearAdvanceOnlyFromImmediatePredecessor() = runBlocking {
+        val a = Message("a", "conversation", null, 1L, 1L, "ai_member", "B", "source a",
+            "completed", null, created_at = "", updated_at = "", quote_message_id = null)
+        val b = a.copy(id = "b", server_seq = 2L, turn_seq = 2L, content_md = "source b")
+        val f = Fixture(DraftData("reply", "B", a))
+        f.rows = listOf(a, b)
+        val h = f.holder(); h.loadMembers(); h.refresh()
+        val a1 = f.cell.current.id
+        h.selectQuote("a")
+        assertEquals(a1, f.cell.current.id)
+        h.selectQuote("b")
+        val b1 = f.cell.current.id
+        assertNotEquals(a1, b1)
+        h.selectQuote("a")
+        val a2 = f.cell.current.id
+        assertNotEquals(a1, a2)
+        assertNotEquals(b1, a2)
+        assertEquals(a, f.disk.quote)
+        h.clearQuote()
+        val blank = f.cell.current.id
+        assertNotEquals(a2, blank)
+        h.clearQuote()
+        assertEquals(blank, f.cell.current.id)
+        assertNull(f.disk.quote)
+    }
+
+    @Test fun oldAcceptanceThenNewHolderSendMustNotQueueTheSameReselectedBodyAgain() = runBlocking {
+        val f = Fixture(DraftData("old", "B"))
+        val x = f.holder(); x.loadMembers()
+        val permit = CompletableDeferred<Unit>()
+        f.onEnqueue = { permit.await() }
+        val first = launch(start = CoroutineStart.UNDISPATCHED) { x.send() }
+        val y = f.holder(); y.loadMembers()
+        y.select("B")
+        // Let the first acceptance finish before trying the second send. Do not
+        // stop early merely on a UUID difference: directly fix the duplicate.
+        permit.complete(Unit)
+        first.join()
+        y.send()
+        assertEquals(listOf(Triple("old", "B", null)), f.enqueues)
+        assertEquals("", y.state.value.text)
+        assertEquals(DraftData(), f.disk)
+    }
 }

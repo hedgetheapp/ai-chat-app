@@ -82,6 +82,27 @@ internal fun ThreadState.adoptAcceptedDraft(editor: DraftEditor?): ThreadState? 
 internal fun ThreadState.localDraftData(editor: DraftEditor?): DraftData =
     DraftData(draft, recipient ?: editor?.version?.data?.recipient)
 
+internal fun ThreadState.pickDraftRecipient(id: String): ThreadState? =
+    if (canPick && members.any { it.id == id && !it.archived }) copy(recipient = id) else null
+
+// Used by the live holder and the local submission regression. Use the real
+// saved version identity for successful edits, not merely a UI callback count.
+// With no store (or after a rejected CAS) preserve real local edits too.
+internal class ThreadDraftEdits {
+    var count = 0L
+        private set
+
+    fun change(previous: ThreadState, next: ThreadState, editor: DraftEditor?): Boolean {
+        val oldData = previous.localDraftData(editor)
+        val newData = next.localDraftData(editor)
+        val oldId = editor?.version?.id
+        val ok = editor?.change(newData) != false
+        val advanced = if (editor != null && ok) editor.version.id != oldId else newData != oldData
+        if (advanced) count++
+        return ok
+    }
+}
+
 internal data class ThreadDraftAcceptance(val sameEdit: Boolean, val cleared: DraftVersion?)
 
 // The local submission boundary, shared with the JVM regression. The caller's existing
@@ -179,7 +200,7 @@ internal class ThreadHolder(
     private val api = ThreadApi(services.apiClient)
     private val displayApi = MembersApi(services.apiClient)
     private val drafts = DeviceDrafts.thread(services, parentId, rootId)
-    private var edited = 0L
+    private val draftEdits = ThreadDraftEdits()
     private var conflict = false
     private val mutable = MutableStateFlow(ThreadState(draft = drafts?.version?.data?.text.orEmpty()))
     val state = mutable.asStateFlow()
@@ -336,8 +357,7 @@ internal class ThreadHolder(
 
     private fun editDraft(next: ThreadState) {
         if (authLost) return
-        edited++
-        conflict = drafts?.change(next.localDraftData(drafts)) == false
+        conflict = !draftEdits.change(s, next, drafts)
         mutable.value = next.copy(sendNotice = if (conflict) "下書きを保存できません。画面を開き直してください" else null)
     }
     fun edit(text: String) {
@@ -347,9 +367,7 @@ internal class ThreadHolder(
     }
     fun choose(id: String) {
         acceptOtherScreenClear()
-        if (run != null && s.canPick && s.members.any { it.id == id && !it.archived }) {
-            editDraft(s.copy(recipient = id))
-        }
+        if (run != null) s.pickDraftRecipient(id)?.let(::editDraft)
     }
 
     fun send() {
@@ -359,7 +377,7 @@ internal class ThreadHolder(
         val id = snap.threadId ?: return
         if (snap.recipient == null) return
         val version = drafts?.version
-        val atSend = edited
+        val atSend = draftEdits.count
         if (conflict || (version != null && drafts?.currentForSend(version) != true)) {
             mutable.value = s.copy(sendNotice = "下書きを確認できません。画面を開き直してください")
             return
@@ -373,7 +391,7 @@ internal class ThreadHolder(
                     mutable.value = s.copy(sending = false)
                     return@launch
                 }
-                val outcome = snap.enqueueDraft(drafts, version, unchanged = { edited == atSend }) { text, target ->
+                val outcome = snap.enqueueDraft(drafts, version, unchanged = { draftEdits.count == atSend }) { text, target ->
                     services.outboxEngine.enqueue(id, NewMessageDraft(contentMd = text, recipientMemberId = target))
                     accepted = true
                 }
