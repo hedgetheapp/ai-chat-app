@@ -294,6 +294,52 @@ function Workspace({ pathname }: { pathname: string }) {
   const close = () => setOverlay(null);
   const status = useFrameStatus(pathname);
   const mobile = !view.desktop;
+  const menuOpen = mobile && overlay === "menu";
+  // Logical close releases the existing modal immediately; its visual layer may still exit.
+  const [retainMenu, setRetainMenu] = useState(false);
+  const menuScrim = useRef<HTMLButtonElement>(null);
+  useLayoutEffect(() => {
+    const panel = menu.current;
+    const scrim = menuScrim.current;
+    if (!mobile || !panel || !scrim) {
+      if (retainMenu) setRetainMenu(false);
+      return;
+    }
+    if (menuOpen) {
+      if (!retainMenu) {
+        // Commit the off-screen transform and transparent scrim before changing the target.
+        panel.getBoundingClientRect();
+        setRetainMenu(true);
+      }
+      return;
+    }
+    if (!retainMenu) return;
+    // Flush both exit styles before collecting the two actual CSS transitions.
+    panel.getBoundingClientRect();
+    if (typeof panel.getAnimations === "function") {
+      const exits = [...panel.getAnimations(), ...scrim.getAnimations()];
+      if (!exits.length) {
+        setRetainMenu(false); // reduced motion, or already at the closed position
+        return;
+      }
+      let current = true;
+      void Promise.allSettled(exits.map((exit) => exit.finished)).then(() => {
+        if (current) setRetainMenu(false);
+      });
+      return () => {
+        current = false; // reopen, resize or unmount: a stale exit must not remove a new menu
+      };
+    }
+    // No animation API: the drawer has one CSS duration, with zero under reduced motion.
+    const duration = getComputedStyle(panel).transitionDuration;
+    const ms = (Number.parseFloat(duration) || 0) * (duration.endsWith("ms") ? 1 : 1000);
+    if (ms <= 0) {
+      setRetainMenu(false);
+      return;
+    }
+    const timer = window.setTimeout(() => setRetainMenu(false), ms);
+    return () => window.clearTimeout(timer);
+  }, [menuOpen, mobile, retainMenu]);
   const inProject = !!projectId;
   const isProjectStack = inProject;
   const isMainConversation = pathname === "/";
@@ -342,6 +388,7 @@ function Workspace({ pathname }: { pathname: string }) {
     if (priorPath.current !== pathname) {
       priorPath.current = pathname;
       setSheet(false);
+      setOverlay((previous) => (previous === "menu" ? null : previous));
     }
   }, [pathname]);
   // Keep only confirmed note IDs across switches; listing and document contents never enter this map.
@@ -619,7 +666,7 @@ function Workspace({ pathname }: { pathname: string }) {
     if (!mobile) setOverlay(null);
   }, [mobile]);
 
-  useModalDialog({ open: mobile && overlay === "menu", containerRef: menu, onClose: close });
+  useModalDialog({ open: menuOpen, containerRef: menu, onClose: close });
 
   function projectPicker(tab?: "board" | "documents") {
     setProjectTab(tab);
@@ -1177,12 +1224,29 @@ function Workspace({ pathname }: { pathname: string }) {
           {((mobile && (sheet || !!focusTarget)) || (!mobile && !view.right && !!focusTarget)) && (
             <ThreadPanels mobile project={currentProjectKey} onExit={() => setSheet(false)} />
           )}
-          {mobile && overlay === "menu" && (
-            <div className="fixed inset-0 z-50 bg-foreground/40">
+          {mobile && (menuOpen || retainMenu) && (
+            <div
+              className="v2-menu-layer fixed inset-0 z-50"
+              data-shown={menuOpen && retainMenu}
+              data-open={menuOpen}
+              inert={!menuOpen}
+              aria-hidden={menuOpen ? undefined : true}
+            >
+              <button
+                type="button"
+                className="v2-menu-scrim"
+                ref={menuScrim}
+                tabIndex={-1}
+                aria-label="背景を押してメニューを閉じる"
+                disabled={!menuOpen}
+                onClick={close}
+              />
+              {/* biome-ignore lint/a11y/useAriaPropsSupportedByRole: role="dialog" と aria-modal は menuOpen の時だけ同時に付く（閉時は inert で対話要素ではない） */}
               <div
                 ref={menu}
-                role="dialog"
-                aria-modal="true"
+                inert={!menuOpen}
+                role={menuOpen ? "dialog" : undefined}
+                aria-modal={menuOpen ? true : undefined}
                 aria-label="メニュー"
                 className="v2-drawer h-full w-[260px] max-w-[74vw] bg-chrome"
               >
@@ -1201,6 +1265,7 @@ function Workspace({ pathname }: { pathname: string }) {
               </div>
             </div>
           )}
+
           {mobile && overlay === "projects" && (
             <div className="v2-sheet">
               <ProjectSwitcherSheet
