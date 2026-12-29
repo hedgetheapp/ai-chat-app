@@ -14,7 +14,7 @@ import kotlinx.coroutines.flow.asStateFlow
  * overwrites an older one, and each keeps its own title / target day /
  * operation_id for an exact re-send.
  */
-class QuickAddStore {
+internal class QuickAddStore {
     private val _pendings = MutableStateFlow<List<PendingQuickAdd>>(emptyList())
     val pendings: StateFlow<List<PendingQuickAdd>> = _pendings.asStateFlow()
 
