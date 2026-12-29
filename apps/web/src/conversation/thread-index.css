@@ -42,8 +42,9 @@
 }
 .g3-panel button[aria-pressed="true"],
 .g3-head button[aria-pressed="true"] {
-  font-weight: 700;
-  text-decoration: underline;
+  background: #d3e3fd;
+  color: #041e49;
+  border-radius: 9999px;
 }
 .g3-last {
   margin-left: auto;
@@ -55,11 +56,15 @@
   overscroll-behavior: contain;
 }
 .g3-items ul {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
   list-style: none;
-  padding: 0;
+  padding: 8px 12px;
   margin: 0;
 }
 .g3-card {
+  box-sizing: border-box;
   width: 100%;
   display: flex;
   align-items: flex-start;
@@ -67,10 +72,13 @@
   flex-direction: column;
   text-align: left;
   padding: 10px 14px;
-  border-bottom: 1px solid #e3e7ed;
+  background: #fff;
+  border: 0;
+  border-radius: var(--radius-card, 12px);
+  box-shadow: inset 0 0 0 1px #e3e7ed;
 }
 .g3-card:focus-visible {
-  outline: 2px solid currentColor;
+  outline: 2px solid #0b57d0;
   outline-offset: -3px;
 }
 .g3-excerpt {
