@@ -54,8 +54,27 @@ private fun Board.lanes(): Map<Lane, Slice> = buildMap {
 internal data class Choices(val approvalRow: Boolean, val approve: Boolean, val reject: Boolean, val stop: Boolean)
 internal fun choices(status: String, stopRequested: Boolean): Choices {
     val awaiting = status == "waiting_approval"
-    // message_id points to the originating message. It is not evidence of this approval.
-    return Choices(awaiting, false, awaiting, status == "running" && !stopRequested)
+    // Status alone only opens the possibility: the pill is enabled solely when a
+    // verified target is displayed for this exact job (verifiedTarget below),
+    // the detail identity matches, and no unconfirmed approval is outstanding.
+    return Choices(awaiting, awaiting, awaiting, status == "running" && !stopRequested)
+}
+
+/**
+ * The one approval-eligibility judgment shared by the summary card and the
+ * pill (design §3): waiting_approval, a verified target that parses strictly,
+ * and detail/conversation/project identity all matching — mirroring the Web
+ * ApprovalSummary `matched` + target check.
+ */
+internal fun verifiedTarget(detail: JobDetail, projectId: String): VerifiedApprovalTarget? {
+    val job = detail.job
+    if (job.status != "waiting_approval" || job.project_id != projectId) return null
+    val target = (job.verified_approval_target as? ApprovalTargetField.Present)?.target ?: return null
+    val conversation = detail.conversation ?: return null
+    if (conversation.id != job.conversation_id || conversation.project_id != job.project_id) return null
+    val requestId = job.result_message_id
+    if (requestId.isNullOrBlank() || requestId == job.message_id) return null
+    return target
 }
 internal enum class Write { Reject, Cancel }
 internal enum class Disposition { Reconcile, Conflict, Unknown, Auth }
@@ -72,6 +91,11 @@ internal data class Snapshot(
     val boardLoading: Boolean = true, val boardError: String? = null, val loaded: Boolean = false,
     val selected: String? = null, val detail: JobDetail? = null, val detailError: String? = null,
     val writing: Boolean = false, val notice: String? = null, val expired: Boolean = false,
+    // U-28 instant approval state.
+    val approving: Boolean = false, val approvalPending: Boolean = false,
+    val approved: Boolean = false, val approvalNotice: String? = null,
+    val comparison: RevisionComparison? = null, val comparisonLoading: Boolean = false,
+    val comparisonError: String? = null,
 )
 internal data class Target(
     val id: String, val project: String?, val version: String, val status: String,
@@ -86,19 +110,32 @@ internal class BoardIo(
     val detail: suspend (String) -> ApiResult<JobDetail>,
     val reject: suspend (String, String) -> ApiResult<*>,
     val cancel: suspend (String) -> ApiResult<*>,
+    val approve: suspend (String, String) -> ApiResult<ApproveReceipt> =
+        { _, _ -> ApiResult.Err(HttpKind.UNKNOWN, 0, null) },
+    val comparison: suspend (VerifiedApprovalTarget, String) -> ApiResult<RevisionComparison> =
+        { _, _ -> ApiResult.Err(HttpKind.UNKNOWN, 0, null) },
 ) {
     constructor(api: BoardJobsApi) : this(
         { api.board(it) }, { p, m, g, cursor -> api.cards(p, m, g, cursor) },
         { api.detail(it) }, { id, op -> api.reject(id, Rejection(operation_id = op)) },
         { api.cancel(it) },
+        { id, op -> api.approve(id, Approval(operation_id = op, approval_source = "job_detail")) },
+        { target, project -> api.revisionComparison(target, project) },
     )
 }
 
 internal class BoardHolder(
     private val api: BoardIo, private val projectId: String,
     private val guard: BoardWriteGuard,
-    private val scope: CoroutineScope, private val onAuthExpired: () -> Unit,
+    private val scope: CoroutineScope,
+    private val pendingStore: ApprovalPendingStore? = null,
+    private val onAuthExpired: () -> Unit,
 ) {
+    // The unconfirmed approve record for the selected job, mirrored from the
+    // persistent store. Non-null (or unreadable) suppresses new approvals and
+    // same-screen rejection until a §2.6 termination outcome is observed.
+    private var pendingRecord: PendingApproval? = null
+    private var pendingUnreadable = false
     // All entry points and continuations are confined to the rememberCoroutineScope main dispatcher.
     private val state = MutableStateFlow(Snapshot())
     val flow = state.asStateFlow()
@@ -154,8 +191,11 @@ internal class BoardHolder(
     fun open(id: String) {
         if (now.expired || now.writing || !usableId(id)) return
         val token = ++detailGeneration
-        change { it.copy(selected = id, detail = null, detailError = null, notice = null) }
-        scope.launch { readDetail(id, token) }
+        pendingRecord = null; pendingUnreadable = false
+        change { it.copy(selected = id, detail = null, detailError = null, notice = null,
+            approving = false, approvalPending = false, approved = false, approvalNotice = null,
+            comparison = null, comparisonLoading = false, comparisonError = null) }
+        scope.launch { readDetail(id, token, resume = true) }
     }
     fun reread() {
         val id = now.selected ?: return
@@ -164,14 +204,16 @@ internal class BoardHolder(
         change { it.copy(detail = null, detailError = null) }
         scope.launch { readDetail(id, token) }
     }
-    private suspend fun readDetail(id: String, token: Long) {
+    private suspend fun readDetail(id: String, token: Long, resume: Boolean = false) {
         // A GET that began before an unknown outcome cannot settle that outcome.
         val observed = guard.current(BoardWriteGuard.Key(projectId, id))
         val r = call { api.detail(id) }
         if (auth(r) || token != detailGeneration || now.selected != id) return
         if (r is ApiResult.Ok && r.value.job.id == id && r.value.job.project_id == projectId) {
             guard.reconcile(observed, r.value.job.target())
-            change { it.copy(detail = r.value, detailError = null) }
+            change { it.copy(detail = r.value, detailError = null,
+                comparison = null, comparisonLoading = false, comparisonError = null) }
+            syncPending(id, resume)
         } else {
             change { it.copy(detail = null, detailError = "このプロジェクトのジョブ詳細を確認できませんでした") }
         }
@@ -182,8 +224,192 @@ internal class BoardHolder(
         change { it.copy(selected = null, detail = null, detailError = null, notice = null) }
     }
 
+    // §5 recovery: opening the detail with an unconfirmed record outstanding
+    // resends the SAME operation_id automatically. A detail read alone never
+    // settles the record.
+    private fun syncPending(id: String, resume: Boolean) {
+        val store = pendingStore ?: return
+        when (val loaded = store.load(id)) {
+            is PendingApprovalLoad.Present -> {
+                pendingRecord = loaded.record; pendingUnreadable = false
+                change { it.copy(approvalPending = true) }
+                // Auto-resend fires only on a fresh open (§5). Internal refetches
+                // after an error classification must not loop the same send.
+                if (resume) resumeApproval(loaded.record)
+            }
+            PendingApprovalLoad.Unreadable -> {
+                pendingRecord = null; pendingUnreadable = true
+                change { it.copy(approvalPending = true,
+                    approvalNotice = "前の承認の記録を確認できないため、新しい承認と差し戻しはできません。") }
+            }
+            PendingApprovalLoad.None -> {
+                pendingRecord = null; pendingUnreadable = false
+                change { it.copy(approvalPending = false) }
+            }
+        }
+    }
+
+    private fun resumeApproval(record: PendingApproval) {
+        if (now.expired || now.approving || now.writing) return
+        change { it.copy(approving = true, approvalNotice = null) }
+        scope.launch { sendApproval(record) }
+    }
+
+    /** Manual re-check (§5): resends the outstanding operation_id, never a new one. */
+    fun recheckApproval() {
+        val record = pendingRecord ?: return
+        if (now.selected != record.jobId) return
+        resumeApproval(record)
+    }
+
+    /**
+     * §4 order is fixed: generate the operation_id, persist the record, and
+     * only send after the save succeeded. A failed save sends nothing.
+     */
+    fun approve() {
+        val detail = now.detail ?: return
+        val job = detail.job
+        if (now.expired || now.writing || now.approving || now.approvalPending || now.approved) return
+        if (now.selected != job.id) return
+        val target = verifiedTarget(detail, projectId) ?: return
+        val store = pendingStore ?: run {
+            change { it.copy(approvalNotice = "承認の記録を保存できないため、送信していません。") }
+            return
+        }
+        val record = PendingApproval(job.id, java.util.UUID.randomUUID().toString(),
+            target.document_id, target.revision)
+        change { it.copy(approving = true, approvalNotice = null) }
+        scope.launch {
+            // The record is a few hundred bytes via AtomicFile; the save stays
+            // on the holder's confined dispatcher so ordering is deterministic:
+            // generate -> save -> only then send.
+            val saved = store.save(record)
+            if (!saved) {
+                change { it.copy(approving = false,
+                    approvalNotice = "承認の記録を保存できなかったため、送信していません。") }
+                return@launch
+            }
+            pendingRecord = record
+            change { it.copy(approvalPending = true) }
+            sendApproval(record)
+        }
+    }
+
+    fun loadComparison() {
+        val detail = now.detail ?: return
+        val target = verifiedTarget(detail, projectId) ?: return
+        if (now.comparisonLoading || now.comparison != null) return
+        change { it.copy(comparisonLoading = true, comparisonError = null) }
+        scope.launch {
+            val r = call { api.comparison(target, projectId) }
+            if (auth(r)) return@launch
+            when (r) {
+                is ApiResult.Ok -> change { it.copy(comparison = r.value, comparisonLoading = false) }
+                is ApiResult.Err -> change { it.copy(comparisonLoading = false,
+                    comparisonError = "指定された版の差分を確認できません。") }
+            }
+        }
+    }
+
+    private suspend fun sendApproval(record: PendingApproval) {
+        val reply = call { api.approve(record.jobId, record.operationId) }
+        if (auth(reply)) return // The record stays persisted; auth loss settles nothing.
+        when (reply) {
+            is ApiResult.Ok -> {
+                pendingStore?.clear(record.jobId, record.operationId)
+                pendingRecord = null
+                change { it.copy(approving = false, approvalPending = false, approved = true,
+                    approvalNotice = "承認しました") }
+                val token = detailGeneration
+                readDetail(record.jobId, token)
+                if (!now.expired) readBoard()
+            }
+            is ApiResult.Err -> handleApproveError(record, reply)
+        }
+    }
+
+    private suspend fun handleApproveError(record: PendingApproval, reply: ApiResult.Err) {
+        val code = if (reply.status == 409) jobErrorCode(reply.rawBody) else null
+        when {
+            code == "invalid_state" -> {
+                // Termination (d) additionally requires the refetched detail to
+                // show a state that can no longer be approved.
+                val fresh = call { api.detail(record.jobId) }
+                if (auth(fresh)) return
+                if (fresh is ApiResult.Ok && fresh.value.job.id == record.jobId &&
+                    fresh.value.job.project_id == projectId && fresh.value.job.status != "waiting_approval") {
+                    endRecord(record)
+                    change { it.copy(approving = false, detail = fresh.value,
+                        approvalNotice = "状態が変わっていました。最新の状態を表示しています。") }
+                } else if (fresh is ApiResult.Ok && fresh.value.job.id == record.jobId) {
+                    change { it.copy(approving = false, detail = fresh.value,
+                        approvalNotice = "承認結果は未確認です。詳細を開き直すと自動で再確認します。") }
+                } else {
+                    change { it.copy(approving = false,
+                        approvalNotice = "状態が変わっていましたが、最新の状態を取得できませんでした。承認は無効のままです。") }
+                }
+            }
+            code == "approval_target_changed" -> {
+                // Termination (c) additionally requires proof the saved target
+                // expired: an explicit server null, or a different document/revision.
+                // A malformed value proves nothing and keeps the record.
+                val fresh = call { api.detail(record.jobId) }
+                if (auth(fresh)) return
+                val field = (fresh as? ApiResult.Ok)?.value?.job?.verified_approval_target
+                val expired = when (field) {
+                    ApprovalTargetField.ExplicitNull -> true
+                    is ApprovalTargetField.Present ->
+                        record.documentId != null &&
+                            (field.target.document_id != record.documentId ||
+                                field.target.revision != record.revision)
+                    else -> false
+                }
+                if (expired && fresh is ApiResult.Ok && fresh.value.job.id == record.jobId &&
+                    fresh.value.job.project_id == projectId) {
+                    endRecord(record)
+                    val notice = if (field is ApprovalTargetField.Present)
+                        "承認対象が変わりました。最新の対象を確認してください。"
+                    else "承認対象が変わったため承認できませんでした。却下・再依頼は元の会話で行ってください。"
+                    change { it.copy(approving = false, detail = fresh.value, approvalNotice = notice) }
+                } else {
+                    if (fresh is ApiResult.Ok && fresh.value.job.id == record.jobId)
+                        change { it.copy(detail = fresh.value) }
+                    change { it.copy(approving = false,
+                        approvalNotice = "承認結果は未確認です。詳細を開き直すと自動で再確認します。") }
+                }
+            }
+            code in AcceptanceRejectionCodes -> {
+                // §2.6 definitive rejection: the outcome is final for this
+                // operation_id, including any late-arriving first attempt.
+                endRecord(record)
+                change { it.copy(approving = false,
+                    approvalNotice = "条件が変わったため承認できませんでした。元の会話で確認してください。") }
+                val token = detailGeneration
+                readDetail(record.jobId, token)
+            }
+            code == "fingerprint_mismatch" -> {
+                // Never mint a new operation_id automatically; reconcile state only.
+                change { it.copy(approving = false,
+                    approvalNotice = "承認の状態が一致しませんでした。新しい承認は送信していません。最新の状態を確認してください。") }
+                val token = detailGeneration
+                readDetail(record.jobId, token)
+            }
+            else -> change { it.copy(approving = false,
+                approvalNotice = "承認結果は未確認です。詳細を開き直すと自動で再確認します。") }
+        }
+    }
+
+    private fun endRecord(record: PendingApproval) {
+        pendingStore?.clear(record.jobId, record.operationId)
+        if (pendingRecord?.operationId == record.operationId) pendingRecord = null
+        change { it.copy(approvalPending = false) }
+    }
+
     /** Called only by a new explicit dialog confirmation for this exact job/version. */
     fun perform(target: Target, action: Write) {
+        // §5 suppression: while an approve outcome is unconfirmed, the same
+        // screen must not send a competing rejection for this job.
+        if (action == Write.Reject && (pendingRecord != null || pendingUnreadable)) return
         val cached = now.detail?.job ?: return
         val key = BoardWriteGuard.Key(projectId, target.id)
         if (now.expired || now.writing || target.project != projectId ||

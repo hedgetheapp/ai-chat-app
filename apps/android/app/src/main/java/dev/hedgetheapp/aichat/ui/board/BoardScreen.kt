@@ -40,7 +40,8 @@ fun BoardScreen(services: AppServices, projectId: String, onAuthExpired: () -> U
     val auth by rememberUpdatedState(onAuthExpired)
     key(services, projectId) {
         val screenScope = rememberCoroutineScope()
-        val holder = remember { BoardHolder(BoardIo(services.boardJobsApi), projectId, services.boardWriteGuard, screenScope) { auth() } }
+        val holder = remember { BoardHolder(BoardIo(services.boardJobsApi), projectId, services.boardWriteGuard, screenScope,
+            pendingStore = DeviceApprovals.store(services)) { auth() } }
         val state by holder.flow.collectAsState()
         val pending by services.boardWriteGuard.pending.collectAsState()
         var member by rememberSaveable { mutableStateOf<String?>(null) }
@@ -152,7 +153,8 @@ fun BoardScreen(services: AppServices, projectId: String, onAuthExpired: () -> U
         }
         if (state.selected != null) {
             JobDetailSheet(state, state.selected?.let { BoardWriteGuard.Key(projectId, it) in pending } == true,
-                holder::close, holder::reread, holder::perform, navigation)
+                holder::close, holder::reread, holder::perform, navigation,
+                holder::approve, holder::recheckApproval, holder::loadComparison)
         }
     }
 }

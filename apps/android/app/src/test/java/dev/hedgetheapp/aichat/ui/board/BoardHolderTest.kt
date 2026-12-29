@@ -48,7 +48,9 @@ class BoardHolderTest {
     @Test fun onlyApprovalWaitShowsApprovalAndReturnActions() {
         val wait = choices("waiting_approval", false)
         assertTrue(wait.approvalRow); assertTrue(wait.reject)
-        assertFalse(wait.approve) // An origin message alone never authorizes approval.
+        // Status opens the possibility only: actual enablement additionally
+        // requires a verified target + identity match (verifiedTarget tests).
+        assertTrue(wait.approve)
         for (status in listOf("running", "queued", "manual_review", "handoff", "failed", "completed", "unknown")) {
             val other = choices(status, false)
             assertFalse(other.approvalRow); assertFalse(other.approve); assertFalse(other.reject)
@@ -224,6 +226,165 @@ class BoardHolderTest {
         assertTrue(next.agreed().cancelRequested); assertNull(f.guard.current(f.key))
         assertEquals(1, f.writes.size)
     }
+    // ---- U-28 instant approval (§8-3) ----
+
+    private class ApproveFixture {
+        val guard = BoardWriteGuard()
+        val store = MemoryApprovalPendingStore()
+        var targetField: ApprovalTargetField =
+            ApprovalTargetField.Present(VerifiedApprovalTarget("document_revision", "doc1", 3))
+        var status = "waiting_approval"
+        val approveCalls = mutableListOf<String>()
+        val rejectCalls = mutableListOf<String>()
+        var savedAtSend: PendingApprovalLoad? = null
+        var approveResponse: suspend () -> ApiResult<ApproveReceipt> =
+            { ApiResult.Ok(ApproveReceipt("completed", "j", "succ"), 200) }
+        private fun detail() = JobDetail(
+            job = Job(id = "j", project_id = "project", status = status, status_label = status,
+                job_type = "test", created_at = "v0", updated_at = "v1", timing = Timing(),
+                cancel_requested = false, conversation_id = "conv", message_id = "orig",
+                result_message_id = "req", verified_approval_target = targetField),
+            conversation = DetailConversation(id = "conv", scope_type = "main",
+                project_id = "project", title = "t"),
+            related_tasks = emptyList(), related_notes = emptyList(), arrival_history = emptyList(),
+            successor_jobs = emptyList(),
+        )
+        private val io = BoardIo(
+            board = { ApiResult.Ok(Board(BoardProject("project", "p", "active"), "now", 0, columns = emptyList()), 200) },
+            cards = { _, _, _, _ -> error("unexpected pagination") },
+            detail = { ApiResult.Ok(detail(), 200) },
+            reject = { _, op -> rejectCalls.add(op); ApiResult.Ok(Unit, 200) },
+            cancel = { ApiResult.Ok(Unit, 200) },
+            approve = { _, op ->
+                savedAtSend = store.load("j") // §4-2: the record must exist BEFORE the send.
+                approveCalls.add(op); approveResponse()
+            },
+        )
+        fun holder(scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)) =
+            BoardHolder(io, "project", guard, scope, store) {}.also { it.open("j") }
+    }
+
+    private fun conflict(code: String) =
+        ApiResult.Err(HttpKind.CONFLICT, 409, """{"error":"$code"}""")
+
+    @Test fun verifiedTargetRequiresStatusIdentityAndStrictTarget() {
+        val f = ApproveFixture(); val h = f.holder()
+        assertEquals(VerifiedApprovalTarget("document_revision", "doc1", 3),
+            verifiedTarget(h.flow.value.detail!!, "project"))
+        f.targetField = ApprovalTargetField.ExplicitNull
+        assertNull(verifiedTarget(f.holder().flow.value.detail!!, "project"))
+        f.targetField = ApprovalTargetField.Malformed
+        assertNull(verifiedTarget(f.holder().flow.value.detail!!, "project"))
+    }
+
+    @Test fun approveSavesRecordBeforeSendAndClearsOnSuccess() {
+        val f = ApproveFixture(); val h = f.holder()
+        h.approve()
+        assertEquals(1, f.approveCalls.size)
+        val sent = (f.savedAtSend as PendingApprovalLoad.Present).record
+        assertEquals(f.approveCalls.single(), sent.operationId)
+        assertEquals("doc1", sent.documentId); assertEquals(3L, sent.revision)
+        assertEquals(PendingApprovalLoad.None, f.store.load("j"))
+        assertTrue(h.flow.value.approved); assertFalse(h.flow.value.approving)
+        assertFalse(h.flow.value.approvalPending)
+    }
+
+    @Test fun saveFailureSendsNothing() {
+        val f = ApproveFixture()
+        val failing = object : ApprovalPendingStore {
+            override fun load(jobId: String) = f.store.load(jobId)
+            override fun save(record: PendingApproval) = false
+            override fun clear(jobId: String, operationId: String) = f.store.clear(jobId, operationId)
+        }
+        val io = BoardIo(
+            board = { ApiResult.Ok(Board(BoardProject("project", "p", "active"), "now", 0, columns = emptyList()), 200) },
+            cards = { _, _, _, _ -> error("unexpected pagination") },
+            detail = { ApiResult.Ok(f.run {
+                JobDetail(job = Job(id = "j", project_id = "project", status = "waiting_approval",
+                    status_label = "w", job_type = "test", created_at = "v0", updated_at = "v1",
+                    timing = Timing(), cancel_requested = false, conversation_id = "conv",
+                    message_id = "orig", result_message_id = "req",
+                    verified_approval_target = f.targetField),
+                    conversation = DetailConversation(id = "conv", scope_type = "main",
+                        project_id = "project", title = "t"),
+                    related_tasks = emptyList(), related_notes = emptyList(),
+                    arrival_history = emptyList(), successor_jobs = emptyList()) }, 200) },
+            reject = { _, _ -> ApiResult.Ok(Unit, 200) },
+            cancel = { ApiResult.Ok(Unit, 200) },
+            approve = { _, op -> f.approveCalls.add(op); f.approveResponse() },
+        )
+        val h = BoardHolder(io, "project", f.guard,
+            CoroutineScope(SupervisorJob() + Dispatchers.Unconfined), failing) {}.also { it.open("j") }
+        h.approve()
+        assertTrue(f.approveCalls.isEmpty())
+        assertFalse(h.flow.value.approving)
+        assertTrue(h.flow.value.approvalNotice!!.contains("保存できなかった"))
+    }
+
+    @Test fun acceptanceRejectionIsDefinitiveAndClearsRecord() {
+        val f = ApproveFixture()
+        f.approveResponse = { conflict("member_not_nominatable") }
+        val h = f.holder(); h.approve()
+        assertEquals(PendingApprovalLoad.None, f.store.load("j"))
+        assertFalse(h.flow.value.approvalPending)
+        assertTrue(h.flow.value.approvalNotice!!.contains("条件が変わったため承認できませんでした"))
+    }
+
+    @Test fun unknownOutcomeKeepsRecordSuppressesRejectAndResendsSameIdOnReopen() {
+        val f = ApproveFixture()
+        f.approveResponse = { ApiResult.Err(HttpKind.UNKNOWN, 0, null) }
+        val s = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val first = f.holder(s); first.approve()
+        assertEquals(1, f.approveCalls.size)
+        assertTrue(f.store.load("j") is PendingApprovalLoad.Present)
+        assertTrue(first.flow.value.approvalPending)
+        first.perform(first.flow.value.detail!!.job.target(), Write.Reject)
+        assertTrue(f.rejectCalls.isEmpty()) // §5 suppression while unconfirmed
+        s.cancel()
+        f.approveResponse = { ApiResult.Ok(ApproveReceipt("completed", "j", "succ"), 200) }
+        val next = f.holder() // reopening the detail auto-resends the SAME operation_id
+        assertEquals(2, f.approveCalls.size)
+        assertEquals(f.approveCalls[0], f.approveCalls[1])
+        assertEquals(PendingApprovalLoad.None, f.store.load("j"))
+        assertTrue(next.flow.value.approved)
+    }
+
+    @Test fun invalidStateWithTerminalDetailEndsRecord() {
+        val f = ApproveFixture()
+        f.approveResponse = { f.status = "completed"; conflict("invalid_state") }
+        val h = f.holder(); h.approve()
+        assertEquals(PendingApprovalLoad.None, f.store.load("j"))
+        assertFalse(h.flow.value.approvalPending)
+        assertTrue(h.flow.value.approvalNotice!!.contains("状態が変わっていました"))
+    }
+
+    @Test fun targetChangedWithExplicitNullEndsRecordAndGuidesToRejection() {
+        val f = ApproveFixture()
+        f.approveResponse = {
+            f.targetField = ApprovalTargetField.ExplicitNull; conflict("approval_target_changed")
+        }
+        val h = f.holder(); h.approve()
+        assertEquals(PendingApprovalLoad.None, f.store.load("j"))
+        assertTrue(h.flow.value.approvalNotice!!.contains("却下・再依頼"))
+    }
+
+    @Test fun targetChangedWithSameTargetKeepsRecord() {
+        val f = ApproveFixture()
+        f.approveResponse = { conflict("approval_target_changed") }
+        val h = f.holder(); h.approve()
+        assertTrue(f.store.load("j") is PendingApprovalLoad.Present)
+        assertTrue(h.flow.value.approvalPending)
+    }
+
+    @Test fun fingerprintMismatchKeepsRecordAndNeverMintsNewOperationId() {
+        val f = ApproveFixture()
+        f.approveResponse = { conflict("fingerprint_mismatch") }
+        val h = f.holder(); h.approve()
+        assertTrue(f.store.load("j") is PendingApprovalLoad.Present)
+        assertEquals(1, f.approveCalls.size)
+        assertTrue(h.flow.value.approvalPending)
+    }
+
     @Test fun staleReadAndOverlappingPreflightCannotSettleOrSendNewAttempt() {
         val g = BoardWriteGuard(); val k = BoardWriteGuard.Key("p", "j")
         val t = Target("j", "p", "1", "running", false)

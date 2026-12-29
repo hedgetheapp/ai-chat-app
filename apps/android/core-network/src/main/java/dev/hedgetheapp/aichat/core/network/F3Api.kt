@@ -124,8 +124,22 @@ class BoardJobsApi(private val client: ApiClient) {
             d.conversation?.let { c -> require(c.id == d.job.conversation_id && c.project_id == d.job.project_id) }
         }
     }
-    suspend fun approve(id: String, request: Approval): ApiResult<JobActionResponse> =
-        client.postJson(job(id) + "/approve", body(request)).convert { JobActionResponse }
+    // U-28: the success body is evidence, not an acknowledgement. Anything other
+    // than a validated completed receipt is an uninterpretable outcome (UNKNOWN),
+    // never a success and never a definitive rejection.
+    suspend fun approve(id: String, request: Approval): ApiResult<ApproveReceipt> =
+        client.postJsonReadingBody(job(id) + "/approve", body(request)).convert {
+            val receipt = F3Wire.json.decodeFromJsonElement<ApproveReceipt>(it)
+            require(receipt.status == "completed")
+            require(!receipt.successor_job_id.isNullOrBlank())
+            require(receipt.job_id == null || receipt.job_id == id)
+            receipt
+        }
+    suspend fun revisionComparison(target: VerifiedApprovalTarget, projectId: String): ApiResult<RevisionComparison> =
+        client.getJson("/api/v1/documents/" + segment(target.document_id) + "/revision-comparison").convert {
+            checkedRevisionComparison(it, target, projectId)
+                ?: throw IllegalArgumentException("Comparison does not match the verified target")
+        }
     suspend fun reject(id: String, request: Rejection): ApiResult<JobActionResponse> =
         client.postJson(job(id) + "/reject", body(request)).convert { JobActionResponse }
     suspend fun cancel(id: String): ApiResult<CancelReceipt> =

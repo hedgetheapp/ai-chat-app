@@ -69,6 +69,13 @@ class ApiClient(baseUrl: String, private val cookieStore: CookieStore, cfAccessS
         return json("POST", path, body)
     }
 
+    // For endpoints whose success body is evidence the caller must verify
+    // (U-28 approve: status + successor_job_id). Bypasses the legacy
+    // body-discarding job-action contract above; error bodies still surface
+    // through ApiResult.Err.rawBody via send().
+    suspend fun postJsonReadingBody(path: String, body: JsonElement?): ApiResult<JsonElement> =
+        json("POST", path, body)
+
     // Explicit body-discarding contract. Never use this to acknowledge a submitted message.
     internal suspend fun postIgnoringBody(path: String, body: JsonElement?): ApiResult<Unit> =
         send("POST", path, body) { ApiResult.Ok(Unit, it.code) }

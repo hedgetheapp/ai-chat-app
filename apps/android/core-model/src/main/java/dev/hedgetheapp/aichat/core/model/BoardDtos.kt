@@ -269,4 +269,8 @@ data class Job(
     @Serializable(with = BoardFlagSerializer::class) val cancel_requested: Boolean,
     val usage: Usage? = null,
     val result_message_id: String? = null,
+    // U-28 instant approval: the parse outcome is kept, not collapsed to null,
+    // because §2.6/§5 termination depends on explicit-null vs malformed.
+    @Serializable(with = ApprovalTargetFieldSerializer::class)
+    val verified_approval_target: ApprovalTargetField = ApprovalTargetField.Absent,
 )

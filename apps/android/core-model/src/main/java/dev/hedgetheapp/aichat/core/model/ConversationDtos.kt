@@ -160,7 +160,10 @@ data class SessionView(
 @Serializable
 data class Approval(
     val operation_id: String,
-    val approval_message_id: String,
+    val approval_message_id: String? = null,
+    // "job_detail" is the only source that may omit approval_message_id (design §2.1).
+    // The two are mutually exclusive; the server rejects a request carrying both.
+    val approval_source: String? = null,
 )
 
 @Serializable

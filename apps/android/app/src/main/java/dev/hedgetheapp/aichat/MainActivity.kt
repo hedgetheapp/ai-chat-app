@@ -12,6 +12,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         DeviceDrafts.install(applicationContext.noBackupFilesDir)
+        dev.hedgetheapp.aichat.ui.board.DeviceApprovals.install(applicationContext.noBackupFilesDir)
         val services = ProcessServices.get(applicationContext)
         services.outboxEngine.start()
         setContent { AppRoot(services) }

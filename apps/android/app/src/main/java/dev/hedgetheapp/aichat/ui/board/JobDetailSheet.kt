@@ -30,10 +30,16 @@ import java.util.Locale
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable internal fun JobDetailSheet(s: Snapshot, unconfirmed: Boolean, close: () -> Unit, refresh: () -> Unit,
-                                       perform: (Target, Write) -> Unit, navigate: (String) -> Unit) {
+                                       perform: (Target, Write) -> Unit, navigate: (String) -> Unit,
+                                       approve: () -> Unit = {}, recheck: () -> Unit = {},
+                                       loadComparison: () -> Unit = {}) {
     val detail = s.detail
     val job = detail?.job
     val target = job?.target()
+    // Same judgment as the holder's send path (§3): pill and card never disagree.
+    val verified = detail?.let { verifiedTarget(it, it.job.project_id ?: "") }
+    val approveEnabled = !s.approved && !s.approving && !s.approvalPending && !s.writing &&
+        !unconfirmed && verified != null
     var dialog by remember(target) { mutableStateOf<Write?>(null) }
     val writeReady = !s.writing && !unconfirmed && !target?.version.isNullOrBlank()
     val opts = job?.let { choices(it.status, it.cancel_requested) }
@@ -65,15 +71,36 @@ import java.util.Locale
                 .padding(horizontal = 12.dp, vertical = 6.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 s.notice?.let { Text(it) }
+                s.approvalNotice?.let { Text(it) }
                 if (job != null && job.updated_at.isBlank()) Text("対象の版を確認できません。最新の状態を再取得してください。")
                 if (unconfirmed) Text("前の操作が確定していません。再送はできません。元の会話または最新の状態を確認してください。")
+                if (s.approvalPending && !s.approving) {
+                    Text("前の承認の結果が確定していません。新しい承認と差し戻しはできません。")
+                    TextButtonLite("承認結果を再確認", !s.writing, recheck)
+                }
                 s.detailError?.let { Text(it, color = ChatColor.StateFailedForeground) }
-                if (s.writing || (detail == null && s.detailError == null)) LinearProgressIndicator()
+                if (s.writing || s.approving || (detail == null && s.detailError == null)) LinearProgressIndicator()
                 if (detail != null) {
                     if (opts?.approvalRow == true) {
                         InfoCard("確認してほしい内容") {
-                            Text("承認対象の本文・差分は元の会話で確認してください。")
-                            Text("この画面では今回の承認を示す利用者メッセージを特定できないため、即承認はできません。")
+                            Text("確認内容：この依頼に対する後続作業の承認")
+                            Text("承認が成立すると、このジョブは完了し、同じ担当の後続ジョブが受け付けられます。")
+                            if (verified != null) {
+                                Text("承認する操作：文書改訂（対象：${verified.document_id}、改訂番号：${verified.revision}）")
+                                Text("保証されるのは、指定された改訂案と元の正本の対応関係と、その版の有効性までです。改訂案を正本へ反映する操作は別です。")
+                                if (s.comparison == null && !s.comparisonLoading)
+                                    TextButtonLite("差分を見る", true, loadComparison)
+                                if (s.comparisonLoading) Text("差分を読み込んでいます…")
+                                s.comparisonError?.let { Text(it, color = ChatColor.StateFailedForeground) }
+                                s.comparison?.let { diff ->
+                                    Text("変更前", style = MaterialTheme.typography.labelLarge)
+                                    Text(diff.base)
+                                    Text("変更案", style = MaterialTheme.typography.labelLarge)
+                                    Text(diff.proposal)
+                                }
+                            } else {
+                                Text("承認する操作・変更対象：未確認のため、この画面では承認できません。依頼内容の確認と、必要な却下・再依頼は元の会話で行ってください。")
+                            }
                         }
                     }
                     DetailFields(detail)
@@ -84,27 +111,34 @@ import java.util.Locale
             }
             Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
                 verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                if (opts?.approvalRow == true) {
+                if (s.approved) {
+                    // §4-3: settled in place. The sheet does not close itself.
+                    Text("承認しました", style = MaterialTheme.typography.titleSmall)
+                } else if (opts?.approvalRow == true) {
+                    // §6: the target stays identifiable at the fixed bar even
+                    // after the summary card scrolls out of view.
+                    if (verified != null)
+                        Text("対象：${verified.document_id}（改訂 ${verified.revision}）",
+                            style = MaterialTheme.typography.labelSmall, color = ChatColor.SubtleForeground)
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         SecondaryPillButton(
                             label = "会話で返信・調整",
                             onClick = { convId?.let(navigate) },
                             modifier = Modifier.weight(1f),
-                            enabled = convId != null && !s.writing,
+                            enabled = convId != null && !s.writing && !s.approving,
                         )
-                        // A blue pill does not grant approval: no approved user-message reference exists.
                         PrimaryPillButton(
-                            label = "✓ 承認する",
-                            onClick = {},
+                            label = if (s.approving) "承認しています…" else "✓ 承認する",
+                            onClick = approve,
                             modifier = Modifier.weight(1f),
-                            enabled = false,
+                            enabled = approveEnabled,
                         )
                     }
                     SecondaryPillButton(
                         label = "差し戻し",
                         onClick = { dialog = Write.Reject },
                         modifier = Modifier.fillMaxWidth(),
-                        enabled = writeReady && opts.reject,
+                        enabled = writeReady && opts.reject && !s.approvalPending,
                     )
                 } else {
                     if (job?.cancel_requested == true) Text("停止を要求済み")
