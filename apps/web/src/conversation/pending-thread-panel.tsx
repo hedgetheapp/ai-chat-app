@@ -336,7 +336,9 @@ export function PendingThreadPanel(props: Props) {
         recipientIntentScope={state.sessionId}
         pendingQuoteProjection={{
           quote: state.quote,
-          clear: () => { slot.clearQuote(state); },
+          clear: () => {
+            slot.clearQuote(state);
+          },
         }}
         knownPendingThread={
           state.real

@@ -7,9 +7,9 @@ export interface EveryoneSelection {
 }
 
 export function sameRecipientSet(a: readonly string[], b: readonly string[]): boolean {
-  return a.length === b.length &&
-    a.every((id) => b.includes(id)) &&
-    b.every((id) => a.includes(id));
+  return (
+    a.length === b.length && a.every((id) => b.includes(id)) && b.every((id) => a.includes(id))
+  );
 }
 
 export function isExplicitEveryone(

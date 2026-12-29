@@ -28,7 +28,9 @@ function createTestEngine(suffix: string): OutboxEngine {
 }
 afterEach(() => {
   cleanup();
-  engines.splice(0).forEach((engine) => engine.stop());
+  engines.splice(0).forEach((engine) => {
+    engine.stop();
+  });
   store.resetForTest();
   vi.restoreAllMocks();
 });

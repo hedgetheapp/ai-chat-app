@@ -21,8 +21,8 @@ import {
 } from "./composer-controller";
 import {
   displaysAllRecipients,
-  isExplicitEveryone,
   type EveryoneSelection,
+  isExplicitEveryone,
 } from "./recipient-selection-display";
 import { ReferenceTextArea } from "./reference-textarea";
 import { conversationSessionStore, selectedRecipientIds } from "./store";
@@ -187,8 +187,7 @@ export function ComposerSurface({
   const ids = draft.recipientMemberIds;
   const [everyone, setEveryone] = useState<EveryoneSelection | null>(null);
   useLayoutEffect(() => {
-    if (everyone && !isExplicitEveryone(everyone, recipientIntentScope, ids))
-      setEveryone(null);
+    if (everyone && !isExplicitEveryone(everyone, recipientIntentScope, ids)) setEveryone(null);
   }, [everyone, recipientIntentScope, ids]);
   const selectedMember =
     ids.length === 1 ? (activeCandidates.find((m) => m.id === ids[0]) ?? null) : null;
@@ -661,6 +660,7 @@ function RecipientPicker({
           options[(next + options.length) % options.length]?.focus();
         }}
       >
+        {/* biome-ignore lint/a11y/noStaticElementInteractions: summary は details の開閉トリガーで仕様上の対話的要素。開閉を制御都合で onClick で横取りしているが、キーボードの開閉は summary 本来の挙動が担い、Escape・矢印は親 details 側で処理するため */}
         <summary
           ref={trigger}
           aria-label="宛先の選択"
@@ -715,7 +715,10 @@ function RecipientPicker({
             aria-label="宛先：全員 ▾"
             aria-describedby={description}
             onClick={() => {
-              change(active.map((m) => m.id), true);
+              change(
+                active.map((m) => m.id),
+                true,
+              );
               close(true);
             }}
           >
@@ -989,7 +992,8 @@ function LegacyPendingComposer({
     replaceDraftText: () => false,
     submit: submitDraft,
   };
-  const pendingEntry = conversationSessionStore.getViewState(pendingParentId).expandedThreads[pendingRootId];
+  const pendingEntry =
+    conversationSessionStore.getViewState(pendingParentId).expandedThreads[pendingRootId];
   return (
     <ComposerSurface
       controller={controller}

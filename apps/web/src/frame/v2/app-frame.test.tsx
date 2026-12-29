@@ -404,7 +404,12 @@ describe("通常ルートのフレーム", () => {
       dispatchEvent: () => false,
     }));
     const pid = "p-tab-test";
-    conversationSessionStore.updateWorkspaceState(pid, (prev) => ({ ...prev, layoutMode: "tabs" }));
+    // D-08 以後はビュー切替の手動選択が無く、作業領域の実測幅でペイン構成を自動判定する。
+    // jsdom では幅が測れず（0）初期値＝ペイン閾値のままになるため、実機 390px と同じ
+    // 単独表示の条件にするには実測幅 390 を返す必要がある。
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(
+      new DOMRect(0, 0, 390, 844),
+    );
     conversationSessionStore.setActiveTab(pid, "replies");
     try {
       mount(`/projects/${pid}`);
@@ -429,7 +434,6 @@ describe("通常ルートのフレーム", () => {
       });
       expect(main).toHaveClass("max-[959px]:px-0", "max-[959px]:pb-0");
     } finally {
-      conversationSessionStore.updateWorkspaceState(pid, (prev) => ({ ...prev, layoutMode: "auto" }));
       conversationSessionStore.setActiveTab(pid, "conversation");
     }
   });
