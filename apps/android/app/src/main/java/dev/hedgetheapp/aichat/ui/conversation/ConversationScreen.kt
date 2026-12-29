@@ -54,6 +54,9 @@ import androidx.lifecycle.findViewTreeLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import dev.hedgetheapp.aichat.core.model.Message
 import dev.hedgetheapp.aichat.core.network.ApiResult
+import dev.hedgetheapp.aichat.ui.board.BoardHolder
+import dev.hedgetheapp.aichat.ui.board.BoardIo
+import dev.hedgetheapp.aichat.ui.board.DeviceApprovals
 import dev.hedgetheapp.aichat.ui.composer.Composer
 import dev.hedgetheapp.aichat.ui.composer.ComposerRecipient
 import dev.hedgetheapp.aichat.ui.notes.NoteCandidate
@@ -121,6 +124,29 @@ internal fun ConversationScreenActions(
         onQuoteReply(messageId)
     }
     var panel by remember { mutableStateOf<ActionPanel?>(null) }
+    // U-28 §5: reopening this conversation is also a recovery trigger for an
+    // unconfirmed approve. A headless board holder (no sheet shown) resumes
+    // any outstanding record for the conversation's jobs with the SAME
+    // operation_id; its responses settle only the persistent records.
+    var recoveryProjectId by remember(conversationId) { mutableStateOf<String?>(null) }
+    LaunchedEffect(conversationId) {
+        val segment = java.net.URLEncoder.encode(conversationId, "UTF-8").replace("+", "%20")
+        val pid = when (val r = services.apiClient.getJson("/api/v1/conversations/" + segment)) {
+            is ApiResult.Ok -> confirmationBinding(conversationId, r.value)?.projectId
+            is ApiResult.Err -> null
+        }
+        if (pid != null) recoveryProjectId = pid
+    }
+    val recoveryScope = rememberCoroutineScope()
+    val recoveryHolder = remember(services, recoveryProjectId) {
+        recoveryProjectId?.let { pid ->
+            BoardHolder(BoardIo(services.boardJobsApi), pid, services.boardWriteGuard,
+                recoveryScope, pendingStore = DeviceApprovals.store(services)) {}
+        }
+    }
+    LaunchedEffect(recoveryHolder, s.timeline.jobs.map { it.job_id }) {
+        recoveryHolder?.resumePendingForJobs(s.timeline.jobs.map { it.job_id })
+    }
     val selected = findTarget(s.timeline.messages, panel?.id) { it.id }
     LaunchedEffect(panel, selected?.id) {
         if (selected == null) panel = null

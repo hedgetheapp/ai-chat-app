@@ -52,6 +52,19 @@ class ApprovalWireTest {
             json.encodeToJsonElement(Approval("op", "m")).jsonObject.keys)
     }
 
+    @Test fun approvalInputModesAreExclusiveByConstruction() {
+        // §2.1: exactly one of approval_message_id / approval_source.
+        assertThrows(IllegalArgumentException::class.java) { Approval("op") }
+        assertThrows(IllegalArgumentException::class.java) {
+            Approval(operation_id = "op", approval_message_id = "m", approval_source = "job_detail")
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            Approval(operation_id = "op", approval_source = "somewhere_else")
+        }
+        assertEquals("job_detail", Approval.jobDetail("op").approval_source)
+        assertNull(Approval.jobDetail("op").approval_message_id)
+    }
+
     @Test fun errorCodeComesFromTheErrorFieldOnly() {
         assertEquals("invalid_state", jobErrorCode("""{"error":"invalid_state","current":{"status":"completed"}}"""))
         assertEquals("fingerprint_mismatch", jobErrorCode("""{"error":"fingerprint_mismatch"}"""))
@@ -92,5 +105,11 @@ class ApprovalWireTest {
         }
         assertNull(checkedRevisionComparison(wrongBase, target, "p"))
         assertNull(checkedRevisionComparison(JsonNull, target, "p"))
+        // Revisions beyond the JS safe-integer range are not trustworthy.
+        val unsafeBase = buildJsonObject {
+            put("proposal", row("doc1", 3, "proposal", "p", "after", baseId = "base1", baseRevision = 2))
+            put("base", row("base1", 9007199254740992L, "canonical", "p", "before"))
+        }
+        assertNull(checkedRevisionComparison(unsafeBase, target, "p"))
     }
 }

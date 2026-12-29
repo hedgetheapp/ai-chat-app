@@ -76,7 +76,9 @@ import java.util.Locale
                 if (unconfirmed) Text("前の操作が確定していません。再送はできません。元の会話または最新の状態を確認してください。")
                 if (s.approvalPending && !s.approving) {
                     Text("前の承認の結果が確定していません。新しい承認と差し戻しはできません。")
-                    TextButtonLite("承認結果を再確認", !s.writing, recheck)
+                    // An unreadable record cannot be re-checked (there is no
+                    // operation_id to resend); do not offer a dead button.
+                    TextButtonLite("承認結果を再確認", !s.writing && !s.approvalUnreadable, recheck)
                 }
                 s.detailError?.let { Text(it, color = ChatColor.StateFailedForeground) }
                 if (s.writing || s.approving || (detail == null && s.detailError == null)) LinearProgressIndicator()
@@ -99,7 +101,7 @@ import java.util.Locale
                                     Text(diff.proposal)
                                 }
                             } else {
-                                Text("承認する操作・変更対象：未確認のため、この画面では承認できません。依頼内容の確認と、必要な却下・再依頼は元の会話で行ってください。")
+                                Text("承認する操作・変更対象：未確認のため、この画面では承認できません。依頼内容の確認と再依頼は元の会話で行ってください。却下はこの画面の「差し戻し」から行えます。")
                             }
                         }
                     }

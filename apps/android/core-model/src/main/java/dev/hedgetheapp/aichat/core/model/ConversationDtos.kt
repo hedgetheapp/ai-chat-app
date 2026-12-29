@@ -164,7 +164,23 @@ data class Approval(
     // "job_detail" is the only source that may omit approval_message_id (design §2.1).
     // The two are mutually exclusive; the server rejects a request carrying both.
     val approval_source: String? = null,
-)
+) {
+    init {
+        // §2.1 input modes are exclusive by construction, not by convention:
+        // exactly one of a message id (legacy mode) or the job_detail source.
+        require(approval_source == null || approval_source == "job_detail") {
+            "unknown approval_source"
+        }
+        require((approval_message_id == null) != (approval_source == null)) {
+            "approval_message_id and approval_source are mutually exclusive"
+        }
+    }
+
+    companion object {
+        fun jobDetail(operationId: String): Approval =
+            Approval(operation_id = operationId, approval_source = "job_detail")
+    }
+}
 
 @Serializable
 data class Rejection(

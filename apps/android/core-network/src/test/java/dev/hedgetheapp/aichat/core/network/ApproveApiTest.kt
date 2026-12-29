@@ -47,9 +47,12 @@ class ApproveApiTest {
             val api = api(server)
             for (body in listOf(
                 """{"status":"completed","job_id":"j1"}""", // no successor
+                """{"status":"completed","job_id":"j1","successor_job_id":""}""", // blank successor
+                """{"status":"completed","job_id":"j1","successor_job_id":"  "}""",
                 """{"status":"queued","job_id":"j1","successor_job_id":"j2"}""",
                 """{"status":"completed","job_id":"other","successor_job_id":"j2"}""",
                 """{}""",
+                """not json""", // uninterpretable body
             )) {
                 server.enqueue(MockResponse().setBody(body))
                 val result = runBlocking {
@@ -58,6 +61,19 @@ class ApproveApiTest {
                 assertTrue("body=$body", result is ApiResult.Err &&
                     (result as ApiResult.Err).kind == HttpKind.UNKNOWN)
             }
+        }
+    }
+
+    @Test fun serverErrorIsAnErrorNeverASuccess() {
+        MockWebServer().use { server ->
+            server.start()
+            server.enqueue(MockResponse().setResponseCode(500).setBody("""{"error":"boom"}"""))
+            val result = runBlocking {
+                api(server).approve("j1", Approval(operation_id = "op", approval_source = "job_detail"))
+            }
+            // A 5xx settles nothing: the caller keeps the unconfirmed record.
+            assertTrue(result is ApiResult.Err)
+            assertEquals(HttpKind.SERVER_ERROR, (result as ApiResult.Err).kind)
         }
     }
 

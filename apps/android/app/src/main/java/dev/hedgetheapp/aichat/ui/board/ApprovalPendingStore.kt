@@ -26,6 +26,13 @@ internal data class PendingApproval(
     val operationId: String,
     val documentId: String? = null,
     val revision: Long? = null,
+    /**
+     * True after a `fingerprint_mismatch` (§5): this record may only be used
+     * for state reconciliation, never for resending approve with the same ID.
+     * Persisted so the restriction survives reopening the detail (§6 of the
+     * U-28 review follow-up).
+     */
+    val stateCheckOnly: Boolean = false,
 )
 
 internal sealed interface PendingApprovalLoad {
@@ -60,7 +67,8 @@ internal class MemoryApprovalPendingStore : ApprovalPendingStore {
 /** Strict v1 codec: unknown keys or wrong types are unreadable, never defaults. */
 internal object PendingApprovalRecord {
     private val json = Json { ignoreUnknownKeys = false }
-    private val keys = setOf("job_id", "operation_id", "source", "document_id", "revision")
+    private val keys = setOf("job_id", "operation_id", "source", "document_id", "revision",
+        "state_check_only")
     const val SOURCE = "job_detail"
 
     fun encode(record: PendingApproval): ByteArray {
@@ -70,6 +78,7 @@ internal object PendingApprovalRecord {
             put("source", SOURCE)
             record.documentId?.let { put("document_id", it) }
             record.revision?.let { put("revision", it) }
+            if (record.stateCheckOnly) put("state_check_only", true)
         }
         return json.encodeToString(JsonObject.serializer(), obj).toByteArray(Charsets.UTF_8)
     }
@@ -95,17 +104,29 @@ internal object PendingApprovalRecord {
                 ?: throw SerializationException("revision must be a number")
         }
         if ((documentId == null) != (revision == null)) throw SerializationException("target pair incomplete")
+        val stateCheckOnly = when (val raw = obj["state_check_only"]) {
+            null, JsonNull -> false
+            else -> when ((raw as? JsonPrimitive)?.takeIf { !it.isString }?.content) {
+                "true" -> true
+                "false" -> false
+                else -> throw SerializationException("state_check_only must be a boolean")
+            }
+        }
         val operationId = string("operation_id")
         if (operationId.isBlank()) throw SerializationException("operation_id blank")
-        return PendingApproval(jobId, operationId, documentId, revision)
+        return PendingApproval(jobId, operationId, documentId, revision, stateCheckOnly)
     }
 }
 
 // Plain java.io write-to-temp + rename instead of android.util.AtomicFile:
 // the same atomic-replace semantics on device, and the store stays usable
 // from JVM unit tests where the Android stub jar cannot run AtomicFile.
-internal class FileApprovalPendingStore(private val dir: File, private val scope: String) :
-    ApprovalPendingStore {
+internal class FileApprovalPendingStore(
+    private val dir: File, private val scope: String,
+    // Test seams for the failure stages of save(); production uses java.io.
+    private val renameOp: (File, File) -> Boolean = { from, to -> from.renameTo(to) },
+    private val readOp: (File) -> ByteArray = { it.readBytes() },
+) : ApprovalPendingStore {
     override fun load(jobId: String): PendingApprovalLoad {
         val path = fileFor(jobId)
         if (!path.exists()) {
@@ -115,7 +136,7 @@ internal class FileApprovalPendingStore(private val dir: File, private val scope
             else PendingApprovalLoad.None
         }
         val bytes = try {
-            path.readBytes()
+            readOp(path)
         } catch (_: Exception) {
             return PendingApprovalLoad.Unreadable
         }
@@ -133,11 +154,28 @@ internal class FileApprovalPendingStore(private val dir: File, private val scope
             val path = fileFor(record.jobId)
             val temp = File(path.path + ".new")
             temp.writeBytes(bytes)
-            if (!temp.renameTo(path)) {
-                path.delete()
-                if (!temp.renameTo(path)) return false
+            // Verify the temp file before committing: a short/corrupt write
+            // must never become the stored record.
+            if (!readOp(temp).contentEquals(bytes)) {
+                temp.delete()
+                return false
             }
-            path.readBytes().contentEquals(bytes)
+            // rename is the atomic commit point. If it fails, any existing
+            // record stays exactly as it was: never delete it to retry.
+            if (!renameOp(temp, path)) {
+                temp.delete()
+                return false
+            }
+            // The rename committed, so a read-back failure must not leave a
+            // record behind that a later load would treat as Present even
+            // though this save reported failure (§4-2: a failed save sends
+            // nothing, now or later). Remove the unverified file instead.
+            val stored = try { readOp(path) } catch (_: Exception) { null }
+            if (stored == null || !stored.contentEquals(bytes)) {
+                path.delete()
+                return false
+            }
+            true
         } catch (_: Exception) {
             false
         }

@@ -47,6 +47,69 @@ class ApprovalPendingStoreTest {
         assertEquals(PendingApprovalLoad.Unreadable, s.load("job1"))
     }
 
+    @Test fun stateCheckOnlyRestrictionRoundTrips() {
+        val s = store()
+        val record = PendingApproval("job1", "op1", "doc1", 3, stateCheckOnly = true)
+        assertTrue(s.save(record))
+        assertEquals(PendingApprovalLoad.Present(record), store(s.fileFor("job1").parentFile!!).load("job1"))
+        // Records written before the flag existed decode as resendable.
+        val legacy = store()
+        legacy.fileFor("job1").writeBytes(
+            """{"job_id":"job1","operation_id":"op0","source":"job_detail","document_id":"doc1","revision":3}"""
+                .toByteArray())
+        assertEquals(
+            PendingApprovalLoad.Present(PendingApproval("job1", "op0", "doc1", 3, stateCheckOnly = false)),
+            legacy.load("job1"))
+    }
+
+    @Test fun renameFailurePreservesTheExistingRecord() {
+        val dir = tmp.newFolder()
+        var renameOk = true
+        val s = FileApprovalPendingStore(dir, "scope", renameOp = { from, to ->
+            if (renameOk) from.renameTo(to) else false
+        })
+        val original = PendingApproval("job1", "op1", "doc1", 3)
+        assertTrue(s.save(original))
+        renameOk = false
+        // A failed atomic replace must not delete the existing record.
+        assertFalse(s.save(PendingApproval("job1", "op2", "doc1", 4)))
+        assertEquals(PendingApprovalLoad.Present(original),
+            FileApprovalPendingStore(dir, "scope").load("job1"))
+    }
+
+    @Test fun readBackFailureAfterRenameLeavesNoSendableRecord() {
+        val dir = tmp.newFolder()
+        var failMainRead = false
+        val s = FileApprovalPendingStore(dir, "scope", readOp = { f ->
+            if (failMainRead && !f.path.endsWith(".new")) throw java.io.IOException("read failed")
+            f.readBytes()
+        })
+        assertTrue(s.save(PendingApproval("job1", "op1", "doc1", 3)))
+        failMainRead = true
+        // Rename succeeds but the verification read fails: save reports
+        // failure, so the record must not survive as a later Present.
+        assertFalse(s.save(PendingApproval("job1", "op2", "doc1", 4)))
+        assertEquals(PendingApprovalLoad.None, FileApprovalPendingStore(dir, "scope").load("job1"))
+    }
+
+    @Test fun corruptTempContentFailsTheSaveWithoutTouchingTheMainFile() {
+        val dir = tmp.newFolder()
+        val s = FileApprovalPendingStore(dir, "scope", readOp = { f ->
+            if (f.path.endsWith(".new")) byteArrayOf(0) else f.readBytes()
+        })
+        assertFalse(s.save(PendingApproval("job1", "op1", "doc1", 3)))
+        assertEquals(PendingApprovalLoad.None, FileApprovalPendingStore(dir, "scope").load("job1"))
+    }
+
+    @Test fun interruptedSaveLeavesUnreadableNotSendable() {
+        val s = store()
+        // Only the temp file exists: a save was interrupted mid-way. That is
+        // suppression (Unreadable), never a resendable Present.
+        File(s.fileFor("job1").path + ".new").writeBytes(
+            PendingApprovalRecord.encode(PendingApproval("job1", "op1", "doc1", 3)))
+        assertEquals(PendingApprovalLoad.Unreadable, s.load("job1"))
+    }
+
     @Test fun codecRejectsIncompleteTargetPair() {
         assertThrows(Exception::class.java) {
             PendingApprovalRecord.decode(

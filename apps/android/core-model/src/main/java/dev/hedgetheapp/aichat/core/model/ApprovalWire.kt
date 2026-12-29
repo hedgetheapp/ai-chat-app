@@ -107,6 +107,8 @@ fun checkedRevisionComparison(
         (row[key] as? JsonPrimitive)?.takeIf { it.isString }?.content
     fun revision(row: JsonObject, key: String): Long? =
         (row[key] as? JsonPrimitive)?.takeIf { !it.isString }?.content?.toLongOrNull()
+            // Same safe-integer ceiling as the Web Number.isSafeInteger check.
+            ?.takeIf { it in -9007199254740991L..9007199254740991L }
     val baseRevision = revision(base, "revision")
     if (string(proposal, "id") != target.document_id ||
         revision(proposal, "revision") != target.revision ||
