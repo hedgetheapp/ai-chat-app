@@ -8,7 +8,7 @@ type Tint = { top: number; left: number; width: number; height: number };
 export class TimelineRelease extends Component<Props> {
   private host = createRef<HTMLDivElement>();
   private paint = createRef<HTMLDivElement>();
-  getSnapshotBeforeUpdate(prev: Props): Tint[] {
+  override getSnapshotBeforeUpdate(prev: Props): Tint[] {
     const host = this.host.current;
     if (
       !host ||
@@ -32,7 +32,7 @@ export class TimelineRelease extends Component<Props> {
     }
     return result;
   }
-  componentDidUpdate(_prev: Props, _state: unknown, tints: Tint[]) {
+  override componentDidUpdate(_prev: Props, _state: unknown, tints: Tint[]) {
     const layer = this.paint.current;
     if (!layer || typeof Element.prototype.animate !== "function") return;
     for (const t of tints) {
@@ -59,7 +59,7 @@ export class TimelineRelease extends Component<Props> {
         );
     }
   }
-  render() {
+  override render() {
     return (
       <div ref={this.host} className="t33-release-host">
         {this.props.children}
