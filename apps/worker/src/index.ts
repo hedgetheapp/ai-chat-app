@@ -135,7 +135,9 @@ export function createApp({
     await next();
     // 全 API 応答へ MIME スニッフィング防止ヘッダーを付ける（共通経路で1箇所）。
     // WebSocket の 101 応答はヘッダーを書き換えられないため対象外にする。
-    if (c.req.header("Upgrade")?.toLowerCase() !== "websocket") {
+    // 対象外の判定は要求ヘッダーではなく実際の応答で行う：Upgrade を要求しても
+    // 切り替わらなかった通常 HTTP 応答（認証失敗の 401 等）には付ける。
+    if (c.res.status !== 101) {
       c.header("X-Content-Type-Options", "nosniff");
     }
   });

@@ -1,5 +1,5 @@
 import { Link, useNavigate, useParams, useSearch } from "@tanstack/react-router";
-import { List, Sparkles } from "lucide-react";
+import { ChevronRight, List, Sparkles } from "lucide-react";
 import {
   type MouseEvent,
   type ReactNode,
@@ -1310,12 +1310,14 @@ function DetailView({
                 to="/documents/$documentId/revision-review"
                 params={{ documentId: proposals[0].id }}
               >
-                改訂案 1件 ›
+                改訂案 1件 <ChevronRight size={14} aria-hidden="true" />
               </Link>
             )}
             {proposals && proposals.length > 1 && (
               <details>
-                <summary className="doc-proposal-pill">改訂案 {proposals.length}件 ›</summary>
+                <summary className="doc-proposal-pill">
+                  改訂案 {proposals.length}件 <ChevronRight size={14} aria-hidden="true" />
+                </summary>
                 <ul>
                   {proposals.map((p) => (
                     <li key={p.id}>

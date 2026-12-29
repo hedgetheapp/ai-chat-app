@@ -262,7 +262,7 @@ function BoardCard({
             </Link>
           )}
           <button type="button" className={bluePill} disabled={!conv} onClick={conversation}>
-            会話で確認 ›
+            会話で確認 <ChevronRight size={14} aria-hidden="true" />
           </button>
         </div>
       ) : (
