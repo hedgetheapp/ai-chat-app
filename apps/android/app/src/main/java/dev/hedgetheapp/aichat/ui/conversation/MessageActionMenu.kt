@@ -19,6 +19,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.input.pointer.PointerType
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.semantics.Role
@@ -42,29 +45,56 @@ internal fun nextPanel(p: ActionPanel, a: MessageAction): ActionPanel? =
 internal fun <T> findTarget(rows: List<T>, id: String?, key: (T) -> String): T? =
     if (id == null) null else rows.firstOrNull { key(it) == id }
 
+// One instance for a single physical gesture. A cancelled or fired gesture cannot re-arm.
+internal class MenuHoldGate {
+    private var waiting = true
+
+    fun observe(single: Boolean, pressed: Boolean, inside: Boolean, distance: Float,
+        touchSlop: Float, consumedMovement: Boolean): Boolean {
+        waiting = waiting && single && pressed && inside && distance <= touchSlop && !consumedMovement
+        return waiting
+    }
+
+    fun timeout(haptic: () -> Unit, open: () -> Unit): Boolean {
+        if (!waiting) return false
+        waiting = false
+        haptic()
+        open()
+        return true
+    }
+}
+
 internal fun Modifier.bubbleHold(id: String, open: () -> Unit): Modifier = composed {
     val latestOpen by rememberUpdatedState(open)
+    val latestHaptics by rememberUpdatedState(LocalHapticFeedback.current)
     this.semantics {
         onLongClick(label = "メッセージ操作") { latestOpen(); true }
     }.pointerInput(id) {
         awaitEachGesture {
             // Merely observe down and short gestures. Let the original children and list act on them.
             val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+            val hold = MenuHoldGate()
             val endedOrMoved = withTimeoutOrNull(MENU_HOLD_MS) {
                 while (true) {
                     val e = awaitPointerEvent(PointerEventPass.Final)
                     val p = e.changes.firstOrNull { it.id == down.id }
-                    if (p == null || e.changes.size != 1 || !p.pressed ||
-                        (p.position - down.position).getDistance() > viewConfiguration.touchSlop ||
-                        p.position.x < 0f || p.position.x >= size.width ||
-                        p.position.y < 0f || p.position.y >= size.height ||
-                        (p.isConsumed && p.position != p.previousPosition)) break
+                    if (!hold.observe(
+                        single = p != null && e.changes.size == 1,
+                        pressed = p?.pressed == true,
+                        inside = p != null && p.position.x >= 0f && p.position.x < size.width &&
+                            p.position.y >= 0f && p.position.y < size.height,
+                        distance = p?.let { (it.position - down.position).getDistance() } ?: Float.POSITIVE_INFINITY,
+                        touchSlop = viewConfiguration.touchSlop,
+                        consumedMovement = p != null && p.isConsumed && p.position != p.previousPosition,
+                    )) break
                 }
                 true
             }
-            if (endedOrMoved == null) {
-                // Only an actual 300ms hold consumes the rest of this gesture (including the up).
-                latestOpen()
+            if (endedOrMoved == null && hold.timeout(haptic = {
+                    // No Vibrator override: let the Android view / system haptic preference decide.
+                    if (down.type == PointerType.Touch) latestHaptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                }, open = { latestOpen() })) {
+                // After the confirmed hold, consume the release before a child click can claim it.
                 do {
                     val e = awaitPointerEvent(PointerEventPass.Initial)
                     e.changes.forEach { it.consume() }
@@ -108,7 +138,7 @@ internal fun MessageActionSheet(selecting: Boolean, rawBody: String, dismiss: ()
             Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState())) {
                 messageActions.forEachIndexed { i, a ->
                     if (i > 0) Spacer(Modifier.fillMaxWidth().height(1.dp).background(Color(0xFFEDEFF2)))
-                    Row(Modifier.fillMaxWidth().height(52.dp).clickable(role = Role.Button) { choose(a) }
+                    Row(Modifier.fillMaxWidth().height(44.dp).clickable(role = Role.Button) { choose(a) }
                         .padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
                         Box(Modifier.size(24.dp), contentAlignment = Alignment.Center) {
                             Icon(when (a) {

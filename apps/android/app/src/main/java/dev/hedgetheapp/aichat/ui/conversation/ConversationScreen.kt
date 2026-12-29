@@ -67,8 +67,13 @@ import kotlinx.coroutines.launch
 /** A conversation row opens its root; resolving the child and sending belong to the thread screen. */
 internal class ThreadEntry(private val rootMessageId: String, replyCount: Long?) {
     val label = if (replyCount != null && replyCount > 0L) "返信 " + replyCount + "件" else "返信する"
+    val compactLabel: String? = label.takeIf { replyCount != null && replyCount > 0L }
     fun open(onOpenThread: (String) -> Unit) = onOpenThread(rootMessageId)
 }
+
+// Read and route by the same stable root ID, not the lazy column position.
+internal fun threadEntryFor(rootId: String, countFor: (String) -> Long?) =
+    ThreadEntry(rootId, countFor(rootId))
 
 @Composable
 fun ConversationScreen(
@@ -157,6 +162,7 @@ internal fun ConversationScreenActions(
                         Spacer(Modifier.height(if (continuation) 6.dp else 12.dp))
                     }
                     BubbleRow(message, here, here.memberId?.let(members::get), continuation,
+                        threadEntryFor(message.id) { id -> s.timeline.replies[id] }, onOpenThread,
                         highlightOwnRow(panel, message.id, here.self),
                         { panel = ActionPanel(message.id) },
                         arrivals[message.id], reduced)
@@ -448,6 +454,7 @@ private val memberShape = RoundedCornerShape(topStart = 4.dp, topEnd = 16.dp, bo
 
 @Composable
 private fun BubbleRow(message: Message, meta: RowMeta, member: Member?, continuation: Boolean,
+    entry: ThreadEntry, onOpenThread: (String) -> Unit,
     highlighted: Boolean, openActions: () -> Unit,
     arrival: AgentArrival? = null, reduced: Boolean = true) {
     val ink = palette(member?.theme_color)
@@ -483,7 +490,7 @@ private fun BubbleRow(message: Message, meta: RowMeta, member: Member?, continua
                     }
                     // Non-weighted clock and gaps are measured first; never sacrifice them for wide code.
                     Box(Modifier.weight(1f, fill = false)) {
-                        BubbleSurface(message.id, message.content_md, meta.self, ink, cap, openActions)
+                        BubbleSurface(message.id, message.content_md, meta.self, ink, cap, entry, onOpenThread, openActions)
                     }
                     if (!meta.self && meta.time != null) {
                         Spacer(Modifier.width(7.dp))
@@ -517,14 +524,23 @@ private fun ClockLabel(time: String) {
 }
 
 @Composable
-private fun BubbleSurface(id: String, body: String, self: Boolean, ink: Ink, cap: Dp,
-    openActions: () -> Unit) {
-    // No automatic arrival tint: use the ordinary surface color; action-menu highlight belongs to the row.
+private fun BubbleSurface(id: String, body: String, self: Boolean, ink: Ink, cap: Dp, entry: ThreadEntry,
+    onOpenThread: (String) -> Unit, openActions: () -> Unit) {
+    // No existing conversation highlight is available here: keep the ordinary surface color.
     Surface(modifier = Modifier.widthIn(max = cap).bubbleHold(id, openActions),
         shape = if (self) selfShape else memberShape,
         color = if (self) ChatColor.SelfMessageBg else ink.bubble, contentColor = ChatColor.Foreground) {
         Column(Modifier.padding(horizontal = 13.dp, vertical = 9.dp)) {
             MessageBody(body)
+            entry.compactLabel?.let { label ->
+                Spacer(Modifier.height(3.dp))
+                Surface(shape = CircleShape, color = ChatColor.SurfaceSubtle,
+                    contentColor = ChatColor.SubtleForeground) {
+                    Text(label, Modifier.clickable(role = Role.Button) { entry.open(onOpenThread) }
+                        .padding(horizontal = 8.dp, vertical = 3.dp),
+                        fontSize = 11.sp, lineHeight = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            }
         }
     }
 }
