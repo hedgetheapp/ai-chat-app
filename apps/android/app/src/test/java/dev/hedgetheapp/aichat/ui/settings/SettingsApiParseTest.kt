@@ -4,6 +4,7 @@ import dev.hedgetheapp.aichat.core.network.ApiResult
 import dev.hedgetheapp.aichat.core.network.HttpKind
 import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -78,6 +79,76 @@ class SettingsApiParseTest {
             {"counts":{"queued":2,"working":0},"jobs":[
               {"id":"j1","title":"t1","target_member_name":"a","project_name":null,"status":"queued","created_at":"2026-12-26T00:00:00.000Z","started_at":null}]}
         """.trimIndent())))
+    }
+
+    @Test fun cancelJobReceiptParsesWorkerResponses() {
+        // queued は即時 cancelled、lease 付き running は cancel_requested で返る（Worker cancel.ts）。
+        assertEquals(
+            CancelJobReceiptDto("cancelled", false),
+            parseCancelJobReceipt(json("""{"status":"cancelled"}""")),
+        )
+        assertEquals(
+            CancelJobReceiptDto("running", true),
+            parseCancelJobReceipt(json("""{"status":"running","cancel_requested":true}""")),
+        )
+        assertNull(parseCancelJobReceipt(json("""{"status":"bogus"}""")))
+        assertNull(parseCancelJobReceipt(json("""{"status":"running","cancel_requested":1}""")))
+        assertNull(parseCancelJobReceipt(json("""{"cancel_requested":true}""")))
+    }
+
+    @Test fun onlyAuthRequiredCountsAsSessionExpired() {
+        assertTrue(isSessionExpiredError(ApiResult.Err(HttpKind.AUTH_REQUIRED, 401, null)))
+        // 403 (Cloudflare Access 等のアクセス拒否) を期限切れとして扱わない。
+        assertFalse(isSessionExpiredError(ApiResult.Err(HttpKind.FORBIDDEN, 403, null)))
+        assertFalse(isSessionExpiredError(ApiResult.Err(HttpKind.UNKNOWN, 0, null)))
+    }
+
+    @Test fun providerEnabledResultReplacesOnlyTheTargetRow() {
+        fun provider(id: String, enabled: Boolean, updatedAt: String) = ProviderDto(
+            id = id, key = "k$id", displayName = id, adapterType = "a",
+            isEnabled = enabled,
+            supportsModelSelection = false, supportsEffortSelection = false,
+            supportsCustomPrompt = false, supportsUsageReporting = false,
+            supportsServerSession = false, supportsFileInjection = false,
+            supportsStreaming = false, observedModelOnly = false,
+            updatedAt = updatedAt, memberCount = 0, models = emptyList(),
+            jobsQueued = 0, jobsRunning = 0,
+        )
+        val before = listOf(provider("p1", true, "t1"), provider("p2", true, "t2"))
+        // POST 成功直後の一覧 GET が失敗しても、対象行は検証済み応答の状態になる。
+        val after = applyProviderEnabledResult(before, provider("p1", false, "t3"))
+        assertEquals(false, after[0].isEnabled)
+        assertEquals("t3", after[0].updatedAt)
+        assertEquals(before[1], after[1])
+    }
+
+    @Test fun roleMovePlanSwapsDistinctSortOrders() {
+        fun role(id: String, sortOrder: Int) =
+            RoleDto(id, id, "", "", sortOrder, "2026-12-26T00:00:00.000Z")
+        val roles = listOf(role("r1", 10), role("r2", 20), role("r3", 30))
+        assertEquals(listOf("r1" to 20, "r2" to 10), roleMovePlan(roles, 0, 1))
+        assertEquals(listOf("r2" to 10, "r1" to 20), roleMovePlan(roles, 1, -1))
+        assertNull(roleMovePlan(roles, 0, -1))
+        assertNull(roleMovePlan(roles, 2, 1))
+    }
+
+    @Test fun roleMovePlanRenumbersWhenSortOrdersTie() {
+        fun role(id: String, sortOrder: Int) =
+            RoleDto(id, id, "", "", sortOrder, "2026-12-26T00:00:00.000Z")
+        // 同順位では交換が無意味なので、移動後の並び全体へ連番を付け直す。
+        val tied = listOf(role("r1", 5), role("r2", 5), role("r3", 9))
+        assertEquals(
+            listOf("r2" to 0, "r1" to 1, "r3" to 2),
+            roleMovePlan(tied, 0, 1),
+        )
+        // 交換の1件目だけ成功して同値が残った状態からも、再度の移動で復旧計画が立つ。
+        val halfSwapped = listOf(role("r1", 20), role("r2", 20), role("r3", 30))
+        val plan = roleMovePlan(halfSwapped, 0, 1)
+        assertEquals(listOf("r2" to 0, "r1" to 1, "r3" to 2), plan)
+        // 計画を全件適用した後の sort_order は全て相異なる（順序が確定する）。
+        val applied = halfSwapped.map { r -> plan!!.toMap()[r.id]?.let { r.copy(sortOrder = it) } ?: r }
+        assertEquals(listOf(1, 0, 2), applied.map { it.sortOrder })
+        assertEquals(applied.map { it.sortOrder }.distinct().size, applied.size)
     }
 
     @Test fun errorMessagesAreContextFreeAndSpecific() {

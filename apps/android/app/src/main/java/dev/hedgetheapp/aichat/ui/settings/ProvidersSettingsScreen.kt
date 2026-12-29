@@ -78,8 +78,16 @@ internal data class ProvidersUiState(
     val protection: ProviderProtectionUi? = null,
     val disableSubmitting: Boolean = false,
     val disableError: String? = null,
+    val cancellingJobs: Set<String> = emptySet(),
+    val jobErrors: Map<String, String> = emptyMap(),
     val expired: Boolean = false,
 )
+
+/** 検証済みの状態変更 POST 応答を一覧の対象行へ反映する（直後の一覧 GET が失敗しても古い表示を残さない）。 */
+internal fun applyProviderEnabledResult(
+    providers: List<ProviderDto>,
+    updated: ProviderDto,
+): List<ProviderDto> = providers.map { if (it.id == updated.id) updated else it }
 
 internal class ProvidersSettingsHolder(
     private val api: SettingsApi,
@@ -102,7 +110,8 @@ internal class ProvidersSettingsHolder(
         }
 
     private fun handleAuth(r: ApiResult<*>): Boolean {
-        if (r is ApiResult.Err && (r.kind == HttpKind.AUTH_REQUIRED || r.kind == HttpKind.FORBIDDEN)) {
+        // 401 のみセッション期限切れ。403 はアクセス拒否として呼び出し側のエラー表示に委ねる。
+        if (isSessionExpiredError(r)) {
             if (!expired) {
                 expired = true
                 listGeneration++
@@ -204,8 +213,14 @@ internal class ProvidersSettingsHolder(
             if (handleAuth(r)) return@launch
             when (r) {
                 is ApiResult.Ok -> {
-                    state.update { it.copy(enabling = it.enabling - provider.id) }
-                    // Confirm from a fresh list rather than trusting the write response.
+                    // 検証済みの POST 応答を先に対象行へ反映し、その後の一覧 GET で確認する。
+                    // GET が失敗しても、反映済みの行は古い状態に戻らない。
+                    state.update {
+                        it.copy(
+                            enabling = it.enabling - provider.id,
+                            providers = applyProviderEnabledResult(it.providers, r.value),
+                        )
+                    }
                     load()
                 }
                 is ApiResult.Err -> {
@@ -249,7 +264,44 @@ internal class ProvidersSettingsHolder(
                 protection = null,
                 disableSubmitting = false,
                 disableError = null,
+                cancellingJobs = emptySet(),
+                jobErrors = emptyMap(),
             )
+        }
+    }
+
+    /** S4 の個別取消導線：対象ジョブを取消・停止し、成功後は保護ジョブ一覧を再取得する。 */
+    fun cancelProtectionJob(job: ProtectionJobDto) {
+        val current = state.value
+        val target = current.disableTarget ?: return
+        if (expired || current.disableSubmitting) return
+        if (job.id in current.cancellingJobs) return
+        if (current.protection?.data?.jobs?.none { it.id == job.id } != false) return
+        if (job.status != "queued" && job.status != "running" && job.status != "handoff") return
+        state.update {
+            it.copy(
+                cancellingJobs = it.cancellingJobs + job.id,
+                jobErrors = it.jobErrors - job.id,
+            )
+        }
+        scope.launch {
+            val r = call { api.cancelJob(job.id) }
+            if (handleAuth(r)) return@launch
+            state.update { it.copy(cancellingJobs = it.cancellingJobs - job.id) }
+            when (r) {
+                is ApiResult.Ok -> {
+                    // 操作後の状態は一覧の再取得で確認する（Web の observeResults → refresh と同じ）。
+                    if (state.value.disableTarget?.id == target.id) reloadProtection()
+                }
+                is ApiResult.Err -> {
+                    val message = if (r.kind == HttpKind.CONFLICT) {
+                        "ジョブの状態が変わりました。再取得して確認してください"
+                    } else {
+                        "取消・停止の成否を確認できませんでした。${settingsErrorMessage(r)}"
+                    }
+                    state.update { it.copy(jobErrors = it.jobErrors + (job.id to message)) }
+                }
+            }
         }
     }
 
@@ -306,6 +358,9 @@ internal class ProvidersSettingsHolder(
                             disableTarget = null,
                             protection = null,
                             disableError = null,
+                            cancellingJobs = emptySet(),
+                            jobErrors = emptyMap(),
+                            providers = applyProviderEnabledResult(it.providers, r.value),
                         )
                     }
                     load()
@@ -319,15 +374,27 @@ internal class ProvidersSettingsHolder(
                                 disableTarget = null,
                                 protection = null,
                                 disableError = null,
+                                cancellingJobs = emptySet(),
+                                jobErrors = emptyMap(),
                                 notice = CONFLICT_MESSAGE,
                                 noticeFailed = true,
                             )
                         }
                         load()
                     } else {
-                        val message = settingsErrorMessage(r)
+                        // 成否不明（競合以外の失敗）では、古いジョブ確認結果のまま再確定させない。
+                        // 確認結果を無効化し、再取得（再確認）を経由させる。
+                        protectionGeneration++
                         state.update {
-                            it.copy(disableSubmitting = false, disableError = message)
+                            it.copy(
+                                disableSubmitting = false,
+                                disableError = null,
+                                protection = ProviderProtectionUi(
+                                    loading = false,
+                                    data = null,
+                                    error = "無効化の成否を確認できませんでした。受付済みのジョブを再取得して、最新の状態を確認してください",
+                                ),
+                            )
                         }
                     }
                 }
@@ -760,7 +827,15 @@ private fun DisableConfirmation(
                             color = ChatColor.MutedForeground,
                         )
                     } else {
-                        jobs.jobs.forEach { job -> ProtectionJobRow(job) }
+                        jobs.jobs.forEach { job ->
+                            ProtectionJobRow(
+                                job = job,
+                                cancelling = job.id in state.cancellingJobs,
+                                error = state.jobErrors[job.id],
+                                actionsEnabled = !state.disableSubmitting && !state.expired,
+                                onCancel = { holder.cancelProtectionJob(job) },
+                            )
+                        }
                     }
                 }
             }
@@ -801,7 +876,13 @@ private fun DisableConfirmation(
 }
 
 @Composable
-private fun ProtectionJobRow(job: ProtectionJobDto) {
+private fun ProtectionJobRow(
+    job: ProtectionJobDto,
+    cancelling: Boolean,
+    error: String?,
+    actionsEnabled: Boolean,
+    onCancel: () -> Unit,
+) {
     Surface(
         modifier = Modifier.fillMaxWidth(),
         shape = ChatShape.NestedCard,
@@ -825,6 +906,27 @@ private fun ProtectionJobRow(job: ProtectionJobDto) {
                     "受付 ${displayTime(job.createdAt)}",
                     style = MaterialTheme.typography.bodySmall,
                     color = ChatColor.MutedForeground,
+                )
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.End),
+            ) {
+                TextButton(onClick = onCancel, enabled = actionsEnabled && !cancelling) {
+                    Text(
+                        when {
+                            cancelling -> "送信中…"
+                            job.status == "queued" -> "取消"
+                            else -> "停止"
+                        },
+                    )
+                }
+            }
+            error?.let { message ->
+                Text(
+                    message,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = ChatColor.StateFailedForeground,
                 )
             }
         }

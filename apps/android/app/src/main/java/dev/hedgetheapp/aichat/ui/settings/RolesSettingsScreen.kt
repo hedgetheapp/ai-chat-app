@@ -135,8 +135,8 @@ internal class RolesSettingsHolder(
         catch (_: Exception) { ApiResult.Err(HttpKind.UNKNOWN, 0, null) }
 
     private fun auth(r: ApiResult<*>): Boolean {
-        if (r is ApiResult.Err &&
-            (r.kind == HttpKind.AUTH_REQUIRED || r.kind == HttpKind.FORBIDDEN) && !now.expired) {
+        // 401 のみセッション期限切れ。403 はアクセス拒否としてエラー表示に委ねる。
+        if (isSessionExpiredError(r) && !now.expired) {
             generation++
             state.value = RolesState(loading = false, expired = true)
             onAuthExpired()
@@ -250,37 +250,28 @@ internal class RolesSettingsHolder(
         }
     }
 
-    /** delta = -1 で上へ、+1 で下へ。隣の役割と sort_order を交換する。 */
+    /** delta = -1 で上へ、+1 で下へ。[roleMovePlan] の PATCH を順に送る。 */
     fun move(role: RoleDto, delta: Int) {
         if (now.busy || now.loading || now.expired || now.editor != null || !now.loaded) return
         val list = now.roles
         val from = list.indexOfFirst { it.id == role.id }
-        val to = from + delta
-        if (from < 0 || to < 0 || to > list.lastIndex) return
-        val a = list[from]
-        val b = list[to]
-        // 同値の sort_order は交換しても変わらないため送らない。
-        if (a.sortOrder == b.sortOrder) return
+        val plan = roleMovePlan(list, from, delta) ?: return
+        if (plan.isEmpty()) return
         change { it.copy(busy = true, listError = null) }
         scope.launch {
             try {
-                val first = call {
-                    api.updateRole(a.id, JsonObject(mapOf("sort_order" to JsonPrimitive(b.sortOrder))))
-                }
-                if (auth(first)) return@launch
-                if (first is ApiResult.Err) {
-                    change { it.copy(listError = settingsErrorMessage(first)) }
-                    load()
-                    return@launch
-                }
-                val second = call {
-                    api.updateRole(b.id, JsonObject(mapOf("sort_order" to JsonPrimitive(a.sortOrder))))
-                }
-                if (auth(second)) return@launch
-                if (second is ApiResult.Err) {
-                    change { it.copy(listError = settingsErrorMessage(second)) }
-                    load()
-                    return@launch
+                for ((id, sortOrder) in plan) {
+                    val r = call {
+                        api.updateRole(id, JsonObject(mapOf("sort_order" to JsonPrimitive(sortOrder))))
+                    }
+                    if (auth(r)) return@launch
+                    if (r is ApiResult.Err) {
+                        // 途中失敗時は再取得する。同順位が残っても次の移動で付け直し計画が
+                        // 立つため、復旧不能にはならない。
+                        change { it.copy(listError = settingsErrorMessage(r)) }
+                        load()
+                        return@launch
+                    }
                 }
                 load()
             } finally {
@@ -288,6 +279,30 @@ internal class RolesSettingsHolder(
             }
         }
     }
+}
+
+/**
+ * 並び替えに必要な PATCH 計画（対象 id → 新しい sort_order、送信順）。
+ * 移動できない位置なら null、変更不要なら空リスト。
+ *
+ * 隣と sort_order が異なる通常時は値の交換で足りる。同値の場合は交換しても
+ * 順序が変わらないため、移動後の並び全体へ連番（0 始まり）を付け直す。
+ * 交換の途中失敗で同値が残った状態でも、次回の移動で付け直し計画が立つので
+ * 復旧できる。Worker は sort_order 同値を許容し、一覧は sort_order, id 順。
+ */
+internal fun roleMovePlan(roles: List<RoleDto>, from: Int, delta: Int): List<Pair<String, Int>>? {
+    val to = from + delta
+    if (from < 0 || to < 0 || to > roles.lastIndex) return null
+    val a = roles[from]
+    val b = roles[to]
+    if (a.sortOrder != b.sortOrder) {
+        return listOf(a.id to b.sortOrder, b.id to a.sortOrder)
+    }
+    val desired = roles.toMutableList()
+    desired[from] = b
+    desired[to] = a
+    return desired.mapIndexed { index, role -> role.id to index }
+        .filter { (id, target) -> roles.first { it.id == id }.sortOrder != target }
 }
 
 @Composable
