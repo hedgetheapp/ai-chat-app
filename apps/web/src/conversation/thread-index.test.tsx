@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { useLayoutEffect, useRef, useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -455,4 +457,33 @@ it("R3: a matching landing wake reactivates exactly the visible owner; wrong sur
   fireEvent.click(screen.getByRole("button", { name: "現surface" }));
   expect(screen.getByRole("textbox", { name: "landing editor" })).toBe(editor);
   expect(editor).toBeVisible();
+});
+
+describe("thread-index.css 選択ピルの適用範囲（単位A 差し戻し対応）", () => {
+  const css = readFileSync(resolve(import.meta.dirname, "thread-index.css"), "utf-8");
+  // この CSS はネスト規則を使わない平坦な構成なので、規則単位に分解して照合する
+  const rules = [...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)].map((m) => ({
+    selectors: (m[1] ?? "")
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean),
+    body: m[2] ?? "",
+  }));
+  const pillRules = rules.filter((r) => /#d3e3fd/i.test(r.body));
+
+  it("ピル宣言が S11 ヘッダーとパネル切替ボタンだけに限定される", () => {
+    expect(pillRules.length).toBeGreaterThan(0);
+    for (const rule of pillRules) {
+      expect(rule.body).toMatch(/color:\s*#041e49/i);
+      expect(rule.body).toMatch(/border-radius:\s*9999px/);
+      for (const selector of rule.selectors) {
+        expect(selector).toMatch(/^\.g3-(head|choices)\s/);
+      }
+    }
+  });
+
+  it("パネル全体を対象にするボタン規則が無い（右パネル内のボード完了履歴の共通ボタンを上書きしない）", () => {
+    const broad = rules.filter((r) => r.selectors.some((s) => /^\.g3-panel\s+button/.test(s)));
+    expect(broad).toEqual([]);
+  });
 });

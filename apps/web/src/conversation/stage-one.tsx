@@ -1,3 +1,4 @@
+import { MessageSquare } from "lucide-react";
 import {
   type CSSProperties,
   type ReactNode,
@@ -271,7 +272,16 @@ export function ThreadEntrance({
     return (
       <section className="cv-autonomous">
         <header>
-          <strong>💬 スレッド：{title}</strong>
+          <strong style={{ fontSize: 13, fontWeight: 600, color: "#0B57D0" }}>
+            <MessageSquare
+              aria-hidden="true"
+              size={14}
+              strokeWidth={1.75}
+              color="currentColor"
+              className="mr-1 inline-block align-[-0.125em]"
+            />
+            スレッド：{title}
+          </strong>
           {info.public_status ? (
             <span className="cv-state" data-state={info.public_status}>
               {info.public_status === "running"

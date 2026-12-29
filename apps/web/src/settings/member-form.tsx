@@ -6,6 +6,7 @@ import { MemberIcon } from "../components/member/member-icon";
 import { MemberStatusSummary } from "../components/member/member-status-summary";
 import { isMemberThemeColor } from "../components/member/member-theme-color";
 import { Button } from "../components/ui/button";
+import { formatDateTime } from "../lib/datetime";
 import { MemberIconPicker } from "./member-icon-picker";
 import { MemberThemePicker } from "./member-theme-picker";
 import {
@@ -54,7 +55,7 @@ export function Offline({ at }: { at: number }) {
   return offline ? (
     <p role="status">
       {at
-        ? "オフライン。前回取得した情報を表示中　最終取得 " + new Date(at).toLocaleString("ja-JP")
+        ? "オフライン。前回取得した情報を表示中　最終取得 " + formatDateTime(new Date(at))
         : "オフライン"}
     </p>
   ) : null;
@@ -75,7 +76,7 @@ export function Notice({
   const read = error.kind === "read";
   const text =
     read && at
-      ? "最新の情報を取得できません。最終取得 " + new Date(at).toLocaleString("ja-JP")
+      ? "最新の情報を取得できません。最終取得 " + formatDateTime(new Date(at))
       : read && initial
         ? initial
         : error.message;
@@ -746,7 +747,7 @@ export function ConfirmationEvidence<T>({
               ? "対象詳細の取得時刻："
               : "確認用一覧の取得時刻："
             : "前回表示の取得時刻："}
-          {new Date(evidence.at).toLocaleString("ja-JP")}
+          {formatDateTime(new Date(evidence.at))}
         </p>
       )}
       {evidence.data !== undefined && children(evidence.data)}

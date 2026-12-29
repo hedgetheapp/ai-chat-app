@@ -116,6 +116,9 @@ describe("Base UI components", () => {
     expect(badge).toHaveAttribute("data-state", "failed");
     expect(badge?.querySelector('svg[aria-hidden="true"]')).not.toBeNull();
     expect(badge).toHaveTextContent("失敗");
+    // U-16: Lucide の統一線幅 1.75 が失敗アイコンの SVG に届くこと
+    expect(badge?.querySelector("svg")?.getAttribute("stroke-width")).toBe("1.75");
+    expect(badge?.querySelector("svg")?.getAttribute("width")).toBe("12");
   });
 
   it("renders PresenceDot with decorative dot and required status label", () => {

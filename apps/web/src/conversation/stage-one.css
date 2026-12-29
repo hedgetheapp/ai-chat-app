@@ -1648,7 +1648,7 @@
     box-sizing: border-box;
     overflow: auto;
     border: 0;
-    border-radius: 16px 16px 0 0;
+    border-radius: var(--radius-sheet) var(--radius-sheet) 0 0;
     padding: 16px 16px max(16px, env(safe-area-inset-bottom));
     background: var(--color-surface, white);
     color: var(--color-foreground, #222);
@@ -1923,7 +1923,7 @@ dialog[data-unitb-dialog][data-mobile] {
   width: 100%;
   max-width: 100%;
   padding: 8px 12px max(8px, env(safe-area-inset-bottom));
-  border-radius: 14px 14px 0 0;
+  border-radius: var(--radius-sheet) var(--radius-sheet) 0 0;
   animation-duration: 160ms;
 }
 dialog[data-unitb-dialog][data-mobile]::backdrop {
