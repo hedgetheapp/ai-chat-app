@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { WindowContentProps } from "../windows/types";
 import { JobDetail } from "./job-detail";
@@ -9,6 +9,7 @@ const mocks = vi.hoisted(() => ({
   read: vi.fn(),
   title: vi.fn<(_project: string | null, _job: string) => string | undefined>(),
   go: vi.fn(),
+  open: vi.fn(),
   close: vi.fn((_key: string, done: () => void) => done()),
   cancel: vi.fn(),
   events: vi.fn(() => () => {}),
@@ -16,7 +17,9 @@ const mocks = vi.hoisted(() => ({
 }));
 
 vi.mock("./api", () => ({ fetchJobDetail: mocks.read }));
-vi.mock("../windows", () => ({ useWindows: () => ({ requestClose: mocks.close }) }));
+vi.mock("../windows", () => ({
+  useWindows: () => ({ requestClose: mocks.close, open: mocks.open }),
+}));
 vi.mock("../frame", () => ({ useOutboxEngine: () => ({}) }));
 vi.mock("./landing", () => ({ useGoToConversation: () => mocks.go }));
 vi.mock("../conversation/api", () => ({ fetchConversationDetail: vi.fn(), fetchMembers: vi.fn() }));
@@ -168,6 +171,7 @@ describe("S13: JobDetail entry", () => {
       const summary = within(await screen.findByRole("region", { name: "確認してほしい内容" }));
       expect(summary.getByText(/承認する操作・変更対象：未確認/)).toBeTruthy();
       expect(summary.queryByRole("button", { name: "この改訂の差分を見る" })).toBeNull();
+      expect(summary.queryByRole("button", { name: "対象ノートを開く" })).toBeNull();
       expect(summary.getByRole("button", { name: "会話の承認依頼を読む" })).toBeTruthy();
       expect(get).not.toHaveBeenCalled();
     } finally {
@@ -452,4 +456,350 @@ describe("S13: JobDetail entry", () => {
       expect(!!within(section).queryByTestId("s13-drag-handle")).toBe(form === "sheet");
     },
   );
+});
+
+describe("U-22 S13 card note actions", () => {
+  const mark = { kind: "document_revision", document_id: "rev-1", revision: 3 };
+  async function summary() {
+    return within(await screen.findByRole("region", { name: "確認してほしい内容" }));
+  }
+  type Posted = {
+    operation_id: string;
+    title: string;
+    content_md: string;
+    project_id: string;
+    doc_kind: string;
+    doc_status: string;
+  };
+  function payload(args: readonly unknown[] | undefined): Posted {
+    if (!args) throw new Error("expected a recorded fetch call");
+    const init = args[1] as RequestInit;
+    return JSON.parse(String(init.body)) as Posted;
+  }
+  function created(body: Posted, overrides: Record<string, unknown> = {}) {
+    return {
+      ok: true,
+      redirected: false,
+      json: async () => ({
+        document: {
+          id: "created-note",
+          ...body,
+          revision: 1,
+          is_pinned_context: 0,
+          is_favorite: 0,
+          created_at: time,
+          updated_at: time,
+          base_document_id: null,
+          base_document_revision: null,
+          author: {
+            type: "user",
+            member_id: null,
+            display_name: null,
+            model_snapshot: null,
+            effort_snapshot: null,
+          },
+          ...overrides,
+        },
+      }),
+    };
+  }
+  const successFetch = () =>
+    vi.fn(async (_url: string, init: RequestInit) => created(payload([_url, init])));
+
+  it("opens only the verified proposal ID with the existing note window and trigger", async () => {
+    const fetcher = vi.fn();
+    vi.stubGlobal("fetch", fetcher);
+    try {
+      mount("waiting_approval", "drawer", true, {
+        job: { result_message_id: "request-msg", verified_approval_target: mark },
+      });
+      const card = await summary();
+      const trigger = card.getByRole("button", { name: "対象ノートを開く" });
+      expect(fetcher).not.toHaveBeenCalled();
+      expect(mocks.open).not.toHaveBeenCalled();
+      fireEvent.click(trigger);
+      expect(mocks.open).toHaveBeenCalledTimes(1);
+      expect(mocks.open).toHaveBeenCalledWith(
+        expect.objectContaining({ target: { kind: "note", id: "rev-1" }, triggerElement: trigger }),
+      );
+      expect(fetcher).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("writes the exact public template only on click and opens a confirmed draft", async () => {
+    const fetcher = successFetch();
+    vi.stubGlobal("fetch", fetcher);
+    mocks.title.mockReturnValue("  日別整理  ");
+    try {
+      mount("waiting_approval", "drawer", true, {
+        job: {
+          result_message_id: "request-msg",
+          target_member_name: "担当A",
+          verified_approval_target: mark,
+          error: { code: "公開理由", message: "確認が必要" },
+          approval_payload: { private_body: "SECRET", document_id: "unverified" },
+        },
+      });
+      const card = await summary();
+      const trigger = card.getByRole("button", {
+        name: "ジョブ内容をノートに送る",
+      }) as HTMLButtonElement;
+      expect(fetcher).not.toHaveBeenCalled();
+      fireEvent.click(trigger);
+      fireEvent.click(trigger);
+      await card.findByText("ノートを作成しました");
+      expect(fetcher).toHaveBeenCalledTimes(1);
+      expect(fetcher).toHaveBeenCalledWith(
+        "/api/v1/documents",
+        expect.objectContaining({ method: "POST", credentials: "same-origin" }),
+      );
+      expect(payload(fetcher.mock.calls[0])).toEqual({
+        title: "確認依頼：日別整理",
+        content_md: [
+          "対象ジョブ：job-test",
+          "状態：承認待ち",
+          "確認内容：この依頼に対する後続作業の承認",
+          "承認成立時：このジョブは完了し、同じ担当（担当A）の後続ジョブが受付されます。",
+          "依頼本文のメッセージID：request-msg",
+          "承認する操作：文書改訂（対象：rev-1、改訂番号：3）",
+          "ジョブに記録された理由：公開理由 / 確認が必要",
+        ].join("\n"),
+        project_id: "p",
+        doc_kind: "project_note",
+        doc_status: "draft",
+        operation_id: expect.stringMatching(
+          /^[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/i,
+        ),
+      });
+      expect(mocks.open).toHaveBeenCalledWith(
+        expect.objectContaining({
+          target: { kind: "note", id: "created-note" },
+          triggerElement: trigger,
+        }),
+      );
+      expect(trigger.disabled).toBe(true);
+      fireEvent.click(trigger);
+      expect(fetcher).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it.each(["refusal", "unknown", "wrong-project"] as const)(
+    "explicit retry preserves the complete original operation after %s",
+    async (mode) => {
+      const fetcher = successFetch();
+      if (mode === "refusal") {
+        fetcher.mockImplementationOnce(
+          async () =>
+            ({
+              ok: false,
+              redirected: false,
+              status: 403,
+              json: async () => ({ error: "FORBIDDEN" }),
+            }) as unknown as ReturnType<typeof created>,
+        );
+      } else if (mode === "unknown") {
+        fetcher.mockRejectedValueOnce(new Error("response lost"));
+      } else {
+        fetcher.mockImplementationOnce(async (_url, init) =>
+          created(payload([_url, init]), { project_id: "other" }),
+        );
+      }
+      vi.stubGlobal("fetch", fetcher);
+      try {
+        mount("waiting_approval", "sheet", true, {
+          job: { result_message_id: "request-msg", target_member_name: " " },
+        });
+        const card = await summary();
+        const trigger = card.getByRole("button", {
+          name: "ジョブ内容をノートに送る",
+        }) as HTMLButtonElement;
+        expect(fetcher).not.toHaveBeenCalled();
+        fireEvent.click(trigger);
+        await card.findByText(
+          mode === "refusal"
+            ? "作成できませんでした：FORBIDDEN"
+            : "作成できたか確認できません。同じボタンで再試行できます。",
+        );
+        expect(trigger.disabled).toBe(false);
+        expect(fetcher).toHaveBeenCalledTimes(1);
+        expect(mocks.open).not.toHaveBeenCalled();
+        const first = payload(fetcher.mock.calls[0]);
+        expect(first.title).toBe("確認依頼：job-test");
+        expect(first.content_md).toContain("同じ担当の後続ジョブが受付されます。");
+        expect(first.content_md).toContain("承認する操作・変更対象：未確認");
+        fireEvent.click(trigger);
+        await card.findByText("ノートを作成しました");
+        expect(fetcher).toHaveBeenCalledTimes(2);
+        expect(payload(fetcher.mock.calls[1])).toEqual(first);
+        expect(mocks.open).toHaveBeenCalledTimes(1);
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    },
+  );
+
+  it("does not expose an unverifiable target; without a matched request sends only the public minimum", async () => {
+    const fetcher = successFetch();
+    vi.stubGlobal("fetch", fetcher);
+    try {
+      mount("waiting_approval", "drawer", true, {
+        job: {
+          result_message_id: "origin",
+          verified_approval_target: mark,
+          approval_payload: { secret: "SECRET", document_id: "private" },
+        },
+      });
+      const card = await summary();
+      expect(card.queryByRole("button", { name: "対象ノートを開く" })).toBeNull();
+      fireEvent.click(card.getByRole("button", { name: "ジョブ内容をノートに送る" }));
+      await card.findByText("ノートを作成しました");
+      expect(payload(fetcher.mock.calls[0]).content_md).toBe(
+        ["対象ジョブ：job-test", "状態：承認待ち", "承認する操作・変更対象：未確認"].join("\n"),
+      );
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("does not offer either note action without a project", async () => {
+    const fetcher = vi.fn();
+    vi.stubGlobal("fetch", fetcher);
+    try {
+      mount("waiting_approval", "drawer", true, {
+        job: { project_id: null, result_message_id: "request-msg", verified_approval_target: mark },
+      });
+      const card = await summary();
+      expect(card.queryByRole("button", { name: "対象ノートを開く" })).toBeNull();
+      expect(card.queryByRole("button", { name: "ジョブ内容をノートに送る" })).toBeNull();
+      expect(fetcher).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("holds the original operation if a refresh changes the public inputs", async () => {
+    const fetcher = successFetch().mockRejectedValueOnce(new Error("response lost"));
+    vi.stubGlobal("fetch", fetcher);
+    try {
+      mount("waiting_approval", "drawer", true, { job: { result_message_id: "request-msg" } });
+      const card = await summary();
+      const trigger = card.getByRole("button", {
+        name: "ジョブ内容をノートに送る",
+      }) as HTMLButtonElement;
+      fireEvent.click(trigger);
+      await card.findByText("作成できたか確認できません。同じボタンで再試行できます。");
+      mocks.read.mockResolvedValue(
+        fixture("waiting_approval", true, { job: { result_message_id: "changed" } }),
+      );
+      window.dispatchEvent(new Event("online"));
+      await waitFor(() => expect(trigger.disabled).toBe(true));
+      expect(card.getByText(/確認内容が変わったため/)).toBeTruthy();
+      fireEvent.click(trigger);
+      expect(fetcher).toHaveBeenCalledTimes(1);
+      expect(mocks.open).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("a stale detail read with a cached project disables writing", async () => {
+    const fetcher = successFetch();
+    vi.stubGlobal("fetch", fetcher);
+    try {
+      mount("waiting_approval", "drawer", true, {
+        job: { result_message_id: "request-msg", verified_approval_target: mark },
+      });
+      const card = await summary();
+      const trigger = card.getByRole("button", {
+        name: "ジョブ内容をノートに送る",
+      }) as HTMLButtonElement;
+      mocks.read.mockRejectedValue(new Error("offline"));
+      window.dispatchEvent(new Event("online"));
+      await waitFor(() => expect(trigger.disabled).toBe(true));
+      expect(card.queryByRole("button", { name: "対象ノートを開く" })).toBeNull();
+      fireEvent.click(trigger);
+      expect(fetcher).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("a confirmed save does not become a write retry if the note window cannot open", async () => {
+    const fetcher = successFetch();
+    vi.stubGlobal("fetch", fetcher);
+    mocks.open.mockImplementationOnce(() => {
+      throw new Error("window failure");
+    });
+    try {
+      mount("waiting_approval", "drawer");
+      const card = await summary();
+      const trigger = card.getByRole("button", {
+        name: "ジョブ内容をノートに送る",
+      }) as HTMLButtonElement;
+      fireEvent.click(trigger);
+      await card.findByText("ノートを作成しました。ノート一覧から開いてください。");
+      expect(trigger.disabled).toBe(true);
+      fireEvent.click(trigger);
+      expect(fetcher).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("uses only a single fixed line for a public reason, without introducing Markdown images", async () => {
+    const fetcher = successFetch();
+    vi.stubGlobal("fetch", fetcher);
+    try {
+      mount("waiting_approval", "drawer", true, {
+        job: {
+          error: {
+            code: "READ_TIMEOUT",
+            message: "公開情報\n![x](https://example.invalid/a) <img>",
+          },
+        },
+      });
+      const card = await summary();
+      fireEvent.click(card.getByRole("button", { name: "ジョブ内容をノートに送る" }));
+      await card.findByText("ノートを作成しました");
+      expect(payload(fetcher.mock.calls[0]).content_md.split("\n")).toEqual([
+        "対象ジョブ：job-test",
+        "状態：承認待ち",
+        "承認する操作・変更対象：未確認",
+        "ジョブに記録された理由：READ_TIMEOUT / 公開情報 !\\[x\\](https://example.invalid/a) \\<img\\>",
+      ]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("does not open the completed write after its card was dismissed", async () => {
+    let finish: (() => void) | undefined;
+    const fetcher = successFetch().mockImplementationOnce(async (_url, init) => {
+      await new Promise<void>((resolve) => {
+        finish = resolve;
+      });
+      return created(payload([_url, init]));
+    });
+    vi.stubGlobal("fetch", fetcher);
+    try {
+      const view = mount("waiting_approval", "drawer");
+      const trigger = (await summary()).getByRole("button", {
+        name: "ジョブ内容をノートに送る",
+      }) as HTMLButtonElement;
+      fireEvent.click(trigger);
+      await waitFor(() => expect(finish).toBeTypeOf("function"));
+      expect(trigger.disabled).toBe(true);
+      view.unmount();
+      finish?.();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(mocks.open).not.toHaveBeenCalled();
+      expect(fetcher).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });
