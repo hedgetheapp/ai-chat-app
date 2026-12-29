@@ -16,6 +16,8 @@
 
 現行の T-29 バックアップ CLI の正本範囲（要求する適用版）は APP 0001〜0008＋0011〜0022 で、上表の適用版は同梱時点の構成記録である。
 
+**ライブ進捗の本番 on 構成（2026-12-29 本人承認、LIVEIMPL ライン）**：prod は `WEB_SYNC_MODE=primary`＋`LIVE_PROGRESS_MODE=on`（`apps/worker/wrangler.jsonc` の env.prod vars が正本）で稼働し、Web はビルド時 env `VITE_WEB_SYNC_MODE=primary` でビルドする（`.github/workflows/deploy.yml` で指定）。どちらか一方でも欠けるとライブ進捗は表示されなくなるため、通常配備でこの構成を落とさないこと。手動配備でも同じ構成でビルド・配備する。
+
 T-32段階5のstaging証拠データも保全対象。実際の起動コマンドやディレクトリはT-32／現行配置記録を確認し、ここで未提示のユニット・自動起動方式を前提にしない。
 
 ## 3. 見張り・Runnerの日常と設置
