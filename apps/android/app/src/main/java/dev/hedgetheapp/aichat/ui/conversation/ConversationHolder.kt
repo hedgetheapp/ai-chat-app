@@ -9,6 +9,9 @@ import dev.hedgetheapp.aichat.core.outbox.NewMessageDraft
 import dev.hedgetheapp.aichat.ui.session.AppServices
 import java.net.URLEncoder
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.sync.Mutex
@@ -26,7 +29,43 @@ internal fun decodeOlderPage(value: JsonElement): OlderPage {
         pageWire.decodeFromJsonElement<List<Message>>(obj.getValue("messages")), more.boolean)
 }
 
+// A verified null project (main) is cacheable; an unverified response is not.
+internal data class ConfirmationBinding(val projectId: String?)
+internal data class ConversationConfirmation(val projectId: String, val count: Long)
+private const val MAX_SAFE_COUNT = 9_007_199_254_740_991L
+private const val CONFIRM_READ_GAP_MS = 5_000L
+
+private fun safeSegment(id: String) = id.isNotBlank() && id != "." && id != ".."
+private fun segment(id: String): String {
+    require(safeSegment(id))
+    return URLEncoder.encode(id, "UTF-8").replace("+", "%20")
+}
+private fun stringId(raw: JsonElement?): String? =
+    (raw as? JsonPrimitive)?.takeIf { it.isString && safeSegment(it.content) }?.content
+
+internal fun confirmationBinding(conversationId: String, raw: JsonElement): ConfirmationBinding? {
+    val obj = raw as? JsonObject ?: return null
+    if (stringId(obj["id"]) != conversationId) return null
+    val project = obj["project_id"] ?: return null
+    return if (project == JsonNull) ConfirmationBinding(null)
+        else stringId(project)?.let { ConfirmationBinding(it) }
+}
+
+// Project-wide server total, before card pagination and independent of member filtering.
+// Missing/malformed/mismatched is unknown, NOT a zero. No fallback to cards or outbox.
+internal fun confirmationCount(projectId: String, raw: JsonElement): Long? {
+    val obj = raw as? JsonObject ?: return null
+    val project = obj["project"] as? JsonObject ?: return null
+    if (stringId(project["id"]) != projectId) return null
+    val n = obj["action_required_total"] as? JsonPrimitive ?: return null
+    if (n.isString) return null
+    return n.longOrNull?.takeIf { it in 0L..MAX_SAFE_COUNT }
+}
+
 internal interface ConversationPort {
+    // Optional presentation reads. Existing callers/test ports need not supply a board.
+    suspend fun confirmationBinding(): ConfirmationBinding? = null
+    suspend fun confirmationCount(projectId: String): Long? = null
     suspend fun sync(after: Long): ApiResult<Sync>
     suspend fun page(before: Long): ApiResult<OlderPage>
     suspend fun members(): ApiResult<List<Member>>
@@ -37,6 +76,16 @@ internal class ConversationServices(private val services: AppServices, private v
     private val memberApi = MembersApi(services.apiClient)
     override suspend fun sync(after: Long) = services.conversationApi.sync(id, afterSeq = after)
     override suspend fun members() = memberApi.list()
+    override suspend fun confirmationBinding(): ConfirmationBinding? =
+        when (val result = services.apiClient.getJson("/api/v1/conversations/" + segment(id))) {
+            is ApiResult.Ok -> confirmationBinding(id, result.value)
+            is ApiResult.Err -> null
+        }
+    override suspend fun confirmationCount(projectId: String): Long? =
+        when (val result = services.apiClient.getJson("/api/v1/projects/" + segment(projectId) + "/board")) {
+            is ApiResult.Ok -> confirmationCount(projectId, result.value)
+            is ApiResult.Err -> null
+        }
     override suspend fun enqueue(text: String, id: String) {
         services.outboxEngine.enqueue(this.id, NewMessageDraft(contentMd = text, recipientMemberId = id))
     }
@@ -74,7 +123,8 @@ internal data class ConversationState(
     val timeline: Timeline = Timeline(), val recipients: List<Member> = emptyList(),
     val recipientId: String? = null, val text: String = "", val syncing: Boolean = false,
     val paging: Boolean = false, val sending: Boolean = false, val initialReady: Boolean = false,
-    val failures: Map<Operation, String> = emptyMap()
+    val failures: Map<Operation, String> = emptyMap(),
+    val confirmation: ConversationConfirmation? = null
 )
 internal class ConversationHolder(
     private val conversationId: String, private val port: ConversationPort, private val authExpired: () -> Unit
@@ -87,6 +137,39 @@ internal class ConversationHolder(
     private val membersGate = Mutex()
     private val sendGate = Mutex()
     private var expired = false
+    // Owned by the lifecycle watch. No board GET in timelineGate and no independent timer poll.
+    private var confirmationRequests: Channel<Long>? = null
+    private var confirmationEpoch = 0L
+    private fun invalidateConfirmation() {
+        confirmationEpoch++
+        mutable.update { if (it.confirmation == null) it else it.copy(confirmation = null) }
+    }
+    private suspend fun observeConfirmation(requests: Channel<Long>) {
+        var binding: ConfirmationBinding? = null
+        var bindingEpoch: Long? = null
+        for (epoch in requests) {
+            if (expired || epoch != confirmationEpoch) continue
+            if (bindingEpoch != epoch) {
+                binding = null
+                bindingEpoch = epoch
+            }
+            val confirmation = try {
+                if (binding == null) binding = port.confirmationBinding()
+                val projectId = binding?.projectId
+                if (projectId == null || expired || epoch != confirmationEpoch) null
+                else port.confirmationCount(projectId)?.takeIf { it > 0L }?.let {
+                    ConversationConfirmation(projectId, it)
+                }
+            } catch (cancelled: CancellationException) { throw cancelled }
+            catch (_: Exception) { null } // Auxiliary GET only; never clear the conversation.
+            if (!expired && epoch == confirmationEpoch && confirmationRequests === requests) {
+                mutable.update { it.copy(confirmation = confirmation) }
+            }
+            // Coalesce busy socket/manual refreshes; consume the newest pending success after the gap.
+            // A quiet conversation never issues requests merely because this delay ended.
+            delay(CONFIRM_READ_GAP_MS)
+        }
+    }
     private fun clear(op: Operation) = mutable.update { it.copy(failures = it.failures - op) }
     private fun failed(op: Operation, status: Int? = null) = mutable.update {
         val detail = if (status != null && status > 0) " (HTTP " + status + ")" else ""
@@ -96,25 +179,37 @@ internal class ConversationHolder(
         is ApiResult.Ok -> result.value
         is ApiResult.Err -> {
             if (result.kind == HttpKind.AUTH_REQUIRED) {
-                if (!expired) { expired = true; authExpired() }
+                if (!expired) { expired = true; invalidateConfirmation(); authExpired() }
             } else failed(op, result.status)
             null
         }
     }
 
     /** Called on the screen's main dispatcher; callbacks on F4's executor only signal the channel. */
-    suspend fun watch() {
+    suspend fun watch(withConfirmation: Boolean = false): Unit = coroutineScope {
         val wake = Channel<Unit>(Channel.CONFLATED)
         val stop = port.listen { wake.trySend(Unit) }
+        val requests = if (withConfirmation) Channel<Long>(Channel.CONFLATED) else null
+        invalidateConfirmation()
+        confirmationRequests = requests
+        val reader = requests?.let { q -> launch { observeConfirmation(q) } }
         try {
             wake.trySend(Unit)
             for (unused in wake) if (!expired) refresh()
-        } finally { stop(); wake.close() }
+        } finally {
+            if (confirmationRequests === requests) {
+                confirmationRequests = null
+                invalidateConfirmation()
+            }
+            reader?.cancel(); requests?.close()
+            stop(); wake.close()
+        }
     }
     suspend fun refresh() = timelineGate.withLock {
         if (expired) return@withLock
         mutable.update { it.copy(syncing = true) }
         clear(Operation.SYNC)
+        var reachedEnd = false
         try {
             var resetOnce = false
             while (true) {
@@ -122,6 +217,7 @@ internal class ConversationHolder(
                 val s = value(port.sync(cursor), Operation.SYNC) ?: break
                 require(s.conversation_id == conversationId)
                 if (s.reset_required) {
+                    invalidateConfirmation()
                     mutable.update { it.copy(timeline = Timeline(), initialReady = false,
                         failures = it.failures - Operation.PAGE) }
                     require(!resetOnce)
@@ -140,11 +236,15 @@ internal class ConversationHolder(
                         timeline = old.copy(messages = merge(old.messages, s.messages), applied = next,
                             boundary = s.boundary_seq, jobs = s.job_snapshot, replies = counts))
                 }
-                if (!s.has_more) break
+                if (!s.has_more) { reachedEnd = true; break }
             }
         } catch (e: CancellationException) { throw e }
         catch (_: Exception) { failed(Operation.SYNC) }
-        finally { mutable.update { it.copy(syncing = false) } }
+        finally {
+            mutable.update { it.copy(syncing = false) }
+            if (reachedEnd && !expired) confirmationRequests?.trySend(confirmationEpoch)
+            else invalidateConfirmation()
+        }
     }
     suspend fun older() {
         if (expired || !pageGate.tryLock()) return

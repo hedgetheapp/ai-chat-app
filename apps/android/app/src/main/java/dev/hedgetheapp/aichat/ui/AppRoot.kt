@@ -192,7 +192,8 @@ private fun SignedInFrame(services: AppServices, session: SessionState.SignedIn,
     ) { d ->
         when (d) {
             is AppDestination.Conversation -> ConversationScreen(services, d.conversationId, expire,
-                onOpenThread = { nav = nav.visit(AppDestination.Thread(d.conversationId, it)) })
+                onOpenThread = { nav = nav.visit(AppDestination.Thread(d.conversationId, it)) },
+                onOpenBoard = { projectId -> nav = nav.visit(AppDestination.Board(projectId)) })
             is AppDestination.Board -> BoardScreen(services, d.projectId, expire,
                 onOpenJobConversation = { nav = nav.visit(AppDestination.Conversation(it)) })
             is AppDestination.Thread -> ThreadScreen(services, d.parentConversationId, d.rootMessageId,

@@ -1,5 +1,7 @@
 package dev.hedgetheapp.aichat.ui.conversation
 
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -9,6 +11,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalView
@@ -52,16 +55,22 @@ internal class ThreadEntry(private val rootMessageId: String, replyCount: Long?)
 fun ConversationScreen(
     services: AppServices, conversationId: String, onAuthExpired: () -> Unit,
     onOpenThread: (rootMessageId: String) -> Unit
+) = ConversationScreen(services, conversationId, onAuthExpired, onOpenThread, onOpenBoard = null)
+
+@Composable
+fun ConversationScreen(
+    services: AppServices, conversationId: String, onAuthExpired: () -> Unit,
+    onOpenThread: (rootMessageId: String) -> Unit, onOpenBoard: ((String) -> Unit)?
 ) = key(services, conversationId) {
     val auth by rememberUpdatedState(onAuthExpired)
     val holder = remember { ConversationHolder(conversationId, ConversationServices(services, conversationId)) { auth() } }
     val s by holder.state.collectAsState()
     val scope = rememberCoroutineScope()
     val owner = LocalView.current.findViewTreeLifecycleOwner()
-    LaunchedEffect(holder, owner) {
+    LaunchedEffect(holder, owner, onOpenBoard != null) {
         if (owner != null) owner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             launch { holder.loadMembers() }
-            holder.watch()
+            holder.watch(withConfirmation = onOpenBoard != null)
         }
     }
     val list = rememberLazyListState()
@@ -115,6 +124,13 @@ fun ConversationScreen(
                 }
             }
         }
+        val notice = s.confirmation
+        if (onOpenBoard != null && notice != null) {
+            ConfirmationBar(notice.count) {
+                if (holder.state.value.confirmation == notice) onOpenBoard(notice.projectId)
+            }
+            Spacer(Modifier.height(6.dp))
+        }
         Composer(
             value = s.text, onValueChange = holder::edit, editable = !s.sending,
             recipients = s.recipients.map { ComposerRecipient(it.id, it.name) },
@@ -125,6 +141,20 @@ fun ConversationScreen(
             sending = s.sending, onSend = { scope.launch { holder.send() } },
             modifier = Modifier.padding(horizontal = 12.dp),
         )
+    }
+}
+
+@Composable
+private fun ConfirmationBar(count: Long, open: () -> Unit) {
+    Surface(modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp),
+        shape = RoundedCornerShape(10.dp), color = Color(0xFFFEF7E0),
+        border = BorderStroke(1.dp, Color(0xFFFCD34D))) {
+        Box(Modifier.fillMaxWidth().clickable(role = Role.Button, onClickLabel = "ボードを開く", onClick = open)
+            .padding(horizontal = 12.dp, vertical = 6.dp), contentAlignment = Alignment.CenterEnd) {
+            Text("● 確認：${count}件 ›", color = Color(0xFFB06000), fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false,
+                overflow = TextOverflow.Ellipsis)
+        }
     }
 }
 
