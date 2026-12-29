@@ -79,6 +79,7 @@ internal fun HeaderMembers(services: AppServices, source: HeaderSource, onAuthEx
     val owner = LocalView.current.findViewTreeLifecycleOwner()
     val expire by rememberUpdatedState(onAuthExpired)
     var roster by remember { mutableStateOf(emptyList<Member>()) }
+    var editing by remember { mutableStateOf(false) }
     LaunchedEffect(services, source, owner) {
         if (owner != null) owner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             try {
@@ -97,7 +98,12 @@ internal fun HeaderMembers(services: AppServices, source: HeaderSource, onAuthEx
             }
         }
     }
-    if (geometry(roster.size) != null) MemberStack(roster)
+    val project = source as? HeaderSource.Project
+    if (geometry(roster.size) != null) MemberStack(roster, onEdit = project?.let { { editing = true } })
+    if (editing && project != null) {
+        ProjectMembersSheet(services, project.id,
+            onClose = { editing = false }, onAuthExpired = { expire() })
+    }
 }
 
 internal data class StackGeometry(val width: Int, val diameter: Int, val step: Int)
@@ -111,7 +117,7 @@ internal fun geometry(count: Int): StackGeometry? = when {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun MemberStack(members: List<Member>) {
+private fun MemberStack(members: List<Member>, onEdit: (() -> Unit)?) {
     val g = geometry(members.size) ?: return
     var show by remember { mutableStateOf(false) }
     val label = "参加メンバー（${members.size}人）"
@@ -144,6 +150,8 @@ private fun MemberStack(members: List<Member>) {
                     }
                 }
             }
+            if (onEdit != null) TextButton(onClick = { show = false; onEdit() },
+                modifier = Modifier.align(Alignment.End)) { Text("メンバー編成") }
             TextButton(onClick = { show = false }, modifier = Modifier.align(Alignment.End)) { Text("閉じる") }
         }
     }
@@ -169,7 +177,7 @@ internal fun avatarInk(value: MemberColor?): HeaderAvatarInk {
 }
 
 @Composable
-private fun Avatar(member: Member, size: Dp, modifier: Modifier = Modifier) {
+internal fun Avatar(member: Member, size: Dp, modifier: Modifier = Modifier) {
     val ink = avatarInk(member.theme_color)
     val initial = remember(member.name) {
         val name = member.name.trim()
