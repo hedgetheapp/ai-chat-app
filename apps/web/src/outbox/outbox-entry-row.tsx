@@ -388,14 +388,9 @@ export function OutboxEntryRow({
       return;
     }
     setActionFeedback(null);
-    // U-23: 元の宛先配列をそのまま初期値にする。取得済み一覧で無効な宛先だけを落とす
-    const initialRecipientIds =
-      membersStatus === "success"
-        ? originalRecipientIds.filter((id) =>
-            activeMembers.some((member) => member.id === id && !member.is_archived),
-          )
-        : originalRecipientIds;
-    onOpenEditDraft(entry, initialRecipientIds);
+    // U-23 R2: 元の宛先配列をそのまま初期値にする。無効になった宛先も落とさず、
+    // 本人が明示的に外す（無効宛先の解除用チェックボックス）まで確定を止める。
+    onOpenEditDraft(entry, originalRecipientIds);
   };
 
   const handleConfirmCancel = async () => {

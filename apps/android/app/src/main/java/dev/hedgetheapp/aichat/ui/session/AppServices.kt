@@ -34,6 +34,14 @@ class AppServices(context: Context, startEngineOnCreate: Boolean = true) {
     // One-shot request to open a note (e.g. from a note chip in a message bubble).
     // The notes screen consumes and clears it.
     val noteOpenRequest = kotlinx.coroutines.flow.MutableStateFlow<String?>(null)
+    // Project roster (assignment) changes, by project ID. The header's member
+    // editor emits on close; conversation surfaces re-read their roster so a
+    // change made in the editor never leaves a stale recipient list behind.
+    val projectRosterChanges =
+        kotlinx.coroutines.flow.MutableSharedFlow<String>(extraBufferCapacity = 64)
+    fun notifyProjectRosterChanged(projectId: String) {
+        projectRosterChanges.tryEmit(projectId)
+    }
     val tasksApi: TasksApi by lazy { TasksApi(apiClient) }
     // S16 proposal-card state (selection / pending operation / per-item
     // results) lives at process scope so it survives conversation recreation.

@@ -99,10 +99,33 @@ internal fun HeaderMembers(services: AppServices, source: HeaderSource, onAuthEx
         }
     }
     val project = source as? HeaderSource.Project
+    // After the member editor closes, this header's own snapshot is stale too:
+    // reload it when the roster change for this project is announced.
+    LaunchedEffect(services, source) {
+        services.projectRosterChanges.collect { changedId ->
+            if (project?.id == changedId) {
+                try {
+                    val response = withContext(Dispatchers.IO) { readHeader(services, source) }
+                    currentCoroutineContext().ensureActive()
+                    roster = rosterForHeader(response)
+                    if (response is ApiResult.Err && response.kind == HttpKind.AUTH_REQUIRED) expire()
+                } catch (cancel: CancellationException) {
+                    throw cancel
+                } catch (_: Exception) {
+                    // Optional read only, same as the initial load.
+                }
+            }
+        }
+    }
     if (geometry(roster.size) != null) MemberStack(roster, onEdit = project?.let { { editing = true } })
     if (editing && project != null) {
         ProjectMembersSheet(services, project.id,
-            onClose = { editing = false }, onAuthExpired = { expire() })
+            onClose = {
+                editing = false
+                // Confirming the editor is the point where the conversation side
+                // must re-read its recipient roster (projectRoster).
+                services.notifyProjectRosterChanged(project.id)
+            }, onAuthExpired = { expire() })
     }
 }
 

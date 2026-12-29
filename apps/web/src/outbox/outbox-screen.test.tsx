@@ -874,6 +874,54 @@ describe("S21 OutboxScreen", () => {
     });
   });
 
+  // 4c. U-23 R2: 無効になった宛先は編集開始時に自動削除されず、明示的に外すまで確定できない
+  it("4c. keeps an invalidated recipient in the edit draft and blocks confirm until removed", async () => {
+    mockOutboxApis();
+    const entry = makeEntry({
+      message_id: "m-400-invalid",
+      conversation_id: "conv-main",
+      state: "failed_permanent",
+      last_error_class: "http_400",
+      attempt_count: 1,
+      request: {
+        message_id: "m-400-invalid",
+        content_md: "無効宛先を含む原文",
+        recipients: [{ member_id: "mem-1" }, { member_id: "mem-archived" }],
+      },
+    });
+    const stub = new StubOutboxEngine(makeSnapshot({ entries: [entry] }));
+    renderOutboxScreen(stub);
+
+    const row = await screen.findByTestId("outbox-row-m-400-invalid");
+    fireEvent.click(within(row).getByRole("button", { name: "修正して再送" }));
+    const form = screen.getByTestId("outbox-edit-form-m-400-invalid");
+    // 無効な宛先も元の配列に残り、解除用チェックボックスがチェック済みで表示される
+    const invalidBox = await within(form).findByRole("checkbox", {
+      name: "旧メンバー（現在は選択できません）",
+    });
+    expect(invalidBox).toBeChecked();
+    expect(within(form).getByRole("checkbox", { name: "司会 AI" })).toBeChecked();
+    // 警告が出て、本文だけ直しても確定はできない
+    expect(form).toHaveTextContent("はアーカイブ済みのため選択できません");
+    fireEvent.change(within(form).getByLabelText("本文"), {
+      target: { value: "本文だけ修正" },
+    });
+    expect(within(form).getByRole("button", { name: "修正して再送を確定" })).toBeDisabled();
+    expect(stub.replaceFailed).not.toHaveBeenCalled();
+
+    // 本人が明示的に無効な宛先を外すと確定でき、残りの宛先だけで置換される
+    fireEvent.click(invalidBox);
+    const confirm = within(form).getByRole("button", { name: "修正して再送を確定" });
+    expect(confirm).not.toBeDisabled();
+    fireEvent.click(confirm);
+    await waitFor(() => {
+      expect(stub.replaceFailed).toHaveBeenCalledWith("m-400-invalid", {
+        content_md: "本文だけ修正",
+        recipients: [{ member_id: "mem-1" }],
+      });
+    });
+  });
+
   // 5. failed_permanent（403）
   it("5. shows 原因を確認（対象会話へ） and 取り消し for 403 failed_permanent without relogin button", async () => {
     mockOutboxApis();

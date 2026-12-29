@@ -77,6 +77,12 @@ internal interface ConversationPort {
     // The roster that "all" expands over: a project's active assignments when
     // this conversation belongs to a project, the global member list otherwise.
     suspend fun recipientRoster(): ApiResult<List<Member>> = members()
+    // Presentation-only member directory for resolving past speakers. It may
+    // contain members who are no longer eligible recipients; never send to it.
+    suspend fun displayMembers(): ApiResult<List<Member>> = members()
+    // Signals that the recipient roster may have changed elsewhere in the app
+    // (e.g. the header member editor was confirmed). Default: never signals.
+    val rosterChanges: Flow<Unit> get() = emptyFlow()
     suspend fun enqueue(text: String, recipientIds: List<String>)
     // Keep existing test ports/callers compatible; never silently drop a non-null quote.
     suspend fun enqueue(text: String, recipientIds: List<String>, quoteMessageId: String?) {
@@ -90,6 +96,8 @@ internal class ConversationServices(private val services: AppServices, private v
     private val memberApi = MembersApi(services.apiClient)
     override suspend fun sync(after: Long) = services.conversationApi.sync(id, afterSeq = after)
     override suspend fun members() = memberApi.list()
+    override suspend fun displayMembers() = memberApi.list()
+    override val rosterChanges: Flow<Unit> = services.projectRosterChanges.map { }
     override suspend fun recipientRoster(): ApiResult<List<Member>> =
         when (val result = services.apiClient.getJson("/api/v1/conversations/" + segment(id))) {
             is ApiResult.Err -> result
@@ -373,6 +381,10 @@ internal fun quoteJumpIndex(ordered: List<Message>, conversationId: String, id: 
 
 internal data class ConversationState(
     val timeline: Timeline = Timeline(), val recipients: List<Member> = emptyList(),
+    // History display only (speaker names / colors / quote sources). Kept apart
+    // from [recipients] so a member whose assignment was removed still resolves
+    // as the speaker of their past messages, without becoming sendable again.
+    val displayMembers: Map<String, Member> = emptyMap(),
     val recipientIds: List<String> = emptyList(),
     // True when a saved explicit selection no longer resolves against the
     // current roster. Sending is blocked until the user picks recipients again;
@@ -489,6 +501,9 @@ internal class ConversationHolder(
         } }
         val wake = Channel<Unit>(Channel.CONFLATED)
         val stop = port.listen { wake.trySend(Unit) }
+        // A roster change confirmed elsewhere (header member editor) refreshes
+        // this conversation's recipients; the holder itself is not recreated.
+        val rosterWatch = launch { port.rosterChanges.collect { loadMembers() } }
         val requests = if (withConfirmation) Channel<Long>(Channel.CONFLATED) else null
         invalidateConfirmation()
         confirmationRequests = requests
@@ -502,6 +517,7 @@ internal class ConversationHolder(
                 invalidateConfirmation()
             }
             reader?.cancel(); requests?.close()
+            rosterWatch.cancel()
             acceptedWatch?.cancel(); diskWatch?.cancel(); stop(); wake.close()
         }
     }
@@ -588,6 +604,13 @@ internal class ConversationHolder(
                 val invalid = (savedData?.recipientsInvalid == true && wanted.isNotEmpty()) ||
                     wanted.any { id -> active.none { it.id == id } }
                 s.copy(recipients = active, recipientIds = wanted, recipientsInvalid = invalid)
+            }
+            // Best-effort enrichment for history display only. A failure keeps
+            // the previous display map and never fails the recipient load.
+            val display = try { port.displayMembers() } catch (e: CancellationException) { throw e }
+                catch (_: Exception) { null }
+            if (display is ApiResult.Ok) {
+                mutable.update { s -> s.copy(displayMembers = display.value.associateBy { it.id }) }
             }
         } catch (e: CancellationException) { throw e }
         catch (_: Exception) { failed(Operation.MEMBERS) }

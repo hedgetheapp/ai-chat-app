@@ -326,8 +326,16 @@ function snapshotTupleFields(snapshot: AcceptanceSnapshot): TupleRawField[] {
     { sql: "member.default_custom_prompt", value: member.default_custom_prompt, kind: "text" },
     { sql: "member.is_archived", value: member.is_archived, kind: "int" },
     { sql: "provider.is_enabled", value: provider.is_enabled, kind: "int" },
-    { sql: "provider.supports_model_selection", value: provider.supports_model_selection, kind: "int" },
-    { sql: "provider.supports_effort_selection", value: provider.supports_effort_selection, kind: "int" },
+    {
+      sql: "provider.supports_model_selection",
+      value: provider.supports_model_selection,
+      kind: "int",
+    },
+    {
+      sql: "provider.supports_effort_selection",
+      value: provider.supports_effort_selection,
+      kind: "int",
+    },
     { sql: "provider.supports_custom_prompt", value: provider.supports_custom_prompt, kind: "int" },
   ];
   if (hasProject) {

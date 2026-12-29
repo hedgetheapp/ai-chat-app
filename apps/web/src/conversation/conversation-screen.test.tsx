@@ -1298,6 +1298,107 @@ describe("Conversation screen & component tests (T-23)", () => {
   });
 
   describe("ConversationView integration (末尾追従／新着・スレッド展開・着地・小窓・未所属ノート)", () => {
+    it("U-23 R2: 編成変更の通知で会話側の候補を取り直し、全員送信へ反映する", async () => {
+      const engine = createTestEngine("conv-view-roster-refresh");
+      enginesToStop.push(engine);
+      await engine.start();
+      const enqueueSpy = vi.spyOn(engine, "enqueue");
+      let rosterIds = ["mem-ai-1"];
+      let rosterFetches = 0;
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+        const url =
+          typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+        if (url.includes("/api/v1/runner/status")) {
+          return jsonResponse({
+            judged_at: new Date().toISOString(),
+            online_window_sec: 150,
+            runners: [],
+          });
+        }
+        if (url.includes("/api/v1/providers")) {
+          return jsonResponse({ providers: [{ id: "p1", name: "Claude", is_enabled: 1 }] });
+        }
+        if (url.includes("/api/v1/projects/proj-alpha/members")) {
+          rosterFetches += 1;
+          return jsonResponse({
+            assignments: rosterIds.map((memberId, index) => ({
+              id: `a-${memberId}`,
+              project_id: "proj-alpha",
+              member_id: memberId,
+              is_active: true,
+              member: MEMBERS.find((m) => m.id === memberId),
+            })),
+          });
+        }
+        if (url.includes("/api/v1/projects")) {
+          return jsonResponse({ projects: PROJECTS });
+        }
+        if (url.includes("/api/v1/members")) {
+          return jsonResponse({ members: MEMBERS });
+        }
+        if (url.includes("/api/v1/conversations/conv-proj-alpha/sync")) {
+          return jsonResponse(makeSyncResponse({ conversation_id: "conv-proj-alpha" }));
+        }
+        return jsonResponse({}, 404);
+      });
+
+      renderInProviders(
+        <ConversationView
+          conversationId="conv-proj-alpha"
+          displayTitle="Alpha プロジェクト"
+          isMainConversation={false}
+          projectId="proj-alpha"
+          isArchived={false}
+          isInWindow
+        />,
+        engine,
+      );
+
+      const input = await screen.findByTestId("composer-input-conv-proj-alpha");
+      await waitFor(() => expect(rosterFetches).toBe(1));
+      fireEvent.change(input, { target: { value: "編成前の全員送信" } });
+      await act(async () => {
+        fireEvent.submit(screen.getByTestId("conversation-composer-conv-proj-alpha"));
+        await Promise.resolve();
+      });
+      expect(enqueueSpy).toHaveBeenCalledTimes(1);
+      expect(enqueueSpy).toHaveBeenLastCalledWith({
+        conversation_id: "conv-proj-alpha",
+        content_md: "編成前の全員送信",
+        recipients: [{ member_id: "mem-ai-1" }],
+      });
+
+      // サーバ側の編成だけが変わっても、通知がなければ会話側は取り直さない
+      rosterIds = ["mem-ai-1", "mem-ai-2"];
+      expect(rosterFetches).toBe(1);
+
+      // 編成画面（ProjectMembersScreen）が保存・完了時に出す通知と同じ経路
+      act(() => {
+        conversationSessionStore.notifyProjectMembersChanged("proj-alpha");
+      });
+      await waitFor(() => expect(rosterFetches).toBe(2));
+
+      fireEvent.change(input, { target: { value: "編成後の全員送信" } });
+      // 再取得が完了し、新しい候補で送信可能になるまで待つ
+      await waitFor(() => {
+        expect(screen.getByTestId("composer-submit-conv-proj-alpha")).not.toBeDisabled();
+        const select = screen.getByTestId(
+          "composer-recipient-conv-proj-alpha",
+        ) as HTMLSelectElement;
+        expect([...select.options].map((o) => o.value)).toContain("mem-ai-2");
+      });
+      await act(async () => {
+        fireEvent.submit(screen.getByTestId("conversation-composer-conv-proj-alpha"));
+        await Promise.resolve();
+      });
+      await waitFor(() => expect(enqueueSpy).toHaveBeenCalledTimes(2));
+      expect(enqueueSpy).toHaveBeenLastCalledWith({
+        conversation_id: "conv-proj-alpha",
+        content_md: "編成後の全員送信",
+        recipients: [{ member_id: "mem-ai-1" }, { member_id: "mem-ai-2" }],
+      });
+    });
+
     it("supports tail follow, inline threads and reply counts without the removed Phase 1 shortcuts", async () => {
       const engine = createTestEngine("conv-view-full");
       enginesToStop.push(engine);

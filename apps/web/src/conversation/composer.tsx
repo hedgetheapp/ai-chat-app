@@ -658,16 +658,21 @@ export function ConversationComposer({
                 ) : (
                   <>
                     {/* U-23: 宛先行は 1 行固定。先頭 5 人まで表示し、残りは +N に集約する */}
+                    {/* U-23 R2: 名前チップは縮小・省略可能にし、+N と矢印の幅は常時確保する */}
                     {ids.slice(0, 5).map((id, index) => (
-                      <span key={id} className="cv-recipient">
-                        {index === 0 ? "宛先：" : ""}
-                        {activeCandidates.find((m) => m.id === id)?.name ?? "選択不可"}
-                        {index === Math.min(ids.length, 5) - 1 ? " ▾" : ""}
+                      <span key={id} className="cv-recipient cv-recipient-name-chip">
+                        <span className="cv-recipient-name">
+                          {index === 0 ? "宛先：" : ""}
+                          {activeCandidates.find((m) => m.id === id)?.name ?? "選択不可"}
+                        </span>
                       </span>
                     ))}
                     {ids.length > 5 ? (
-                      <span className="cv-recipient">+{ids.length - 5}</span>
+                      <span className="cv-recipient cv-recipient-more">+{ids.length - 5}</span>
                     ) : null}
+                    <span className="cv-recipient-arrow" aria-hidden="true">
+                      ▾
+                    </span>
                   </>
                 )}
               </summary>

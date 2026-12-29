@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { MemberIcon } from "../components/member/member-icon";
+import { conversationSessionStore } from "../conversation/store";
 import { useOutboxEngine } from "../frame";
 import { SortableList } from "../tasks/sortable-list";
 import type { Adjacent } from "../tasks/store";
@@ -311,6 +312,8 @@ export function ProjectMembersScreen({ projectId, projectName, isArchived, onClo
     setTransitionMessage("");
     show(false);
     tell(message);
+    // U-23 R2: 編成変更を会話側へ通知し、候補一覧を取り直させる
+    conversationSessionStore.notifyProjectMembersChanged(projectId);
     await refresh();
   };
   const submit = () => {
@@ -399,6 +402,7 @@ export function ProjectMembersScreen({ projectId, projectName, isArchived, onClo
           );
           confirmedOrders.set(session, orders);
           tell("並び順を保存しました");
+          conversationSessionStore.notifyProjectMembersChanged(projectId);
           await refresh();
         }
       } finally {
@@ -629,6 +633,8 @@ export function ProjectMembersScreen({ projectId, projectName, isArchived, onClo
   const finish = () => {
     begin(null);
     show(false);
+    // U-23 R2: 「完了」で会話へ戻る時点でも編成変更を通知する（個別の保存通知を取りこぼしても候補が古いまま残らないように）
+    conversationSessionStore.notifyProjectMembersChanged(projectId);
     const node = dialogRef.current;
     if (node?.isConnected && node.open) node.close();
     onClose?.();

@@ -253,9 +253,7 @@ describe("EV-1a 受付フック（seat_event_outbox）", () => {
       expect(replay.status).toBe(200);
       expect(await replay.json()).toEqual(ack);
       const count = await db
-        .prepare(
-          "SELECT count(*) AS n FROM seat_event_outbox WHERE job_id IN (?, ?)",
-        )
+        .prepare("SELECT count(*) AS n FROM seat_event_outbox WHERE job_id IN (?, ?)")
         .bind(ack.job_ids[0], ack.job_ids[1])
         .first<{ n: number }>();
       expect(count?.n).toBe(2);

@@ -1910,6 +1910,37 @@ it("U-23: composer aggregates many explicit recipients into the first five plus 
   expect(summary).not.toHaveTextContent("集約7");
 });
 
+it("U-23 R2: long recipient names shrink with ellipsis while +N and the arrow keep their width", async () => {
+  const engine = createTestEngine("all-aggregate-long");
+  await engine.start();
+  const id = "r1-aggregate-long";
+  const members = Array.from({ length: 8 }, (_, i) => ({
+    id: `agg-long-${i}`,
+    name: `とても長い名前のメンバー${i}です`,
+    is_archived: false,
+  })) as unknown as readonly ConversationMember[];
+  conversationSessionStore.setComposerDraft(id, {
+    content: "長い名前の集約表示",
+    recipientMemberIds: members.map((m) => m.id),
+  });
+  render(r1Composer(engine, id, members));
+  const summary = screen.getByLabelText("宛先の選択");
+  expect(summary).toHaveTextContent("+3");
+  // 名前は省略用の内側要素に入り、+N と矢印は独立した確保要素になる
+  const nameEls = summary.querySelectorAll(".cv-recipient-name");
+  expect(nameEls).toHaveLength(5);
+  expect(nameEls[0]).toHaveTextContent("宛先：");
+  expect(summary.querySelector(".cv-recipient-more")).toHaveTextContent("+3");
+  expect(summary.querySelector(".cv-recipient-arrow")).toHaveTextContent("▾");
+  const css = readFileSync(resolve(import.meta.dirname, "stage-one.css"), "utf-8");
+  expect(css).toMatch(
+    /\.cv-recipient-name\s*\{[^}]*min-width:\s*0[^}]*overflow:\s*hidden[^}]*text-overflow:\s*ellipsis/s,
+  );
+  expect(css).toMatch(/\.cv-picker summary \.cv-recipient-name-chip\s*\{[^}]*min-width:\s*0/s);
+  expect(css).toMatch(/\.cv-picker summary \.cv-recipient-more\s*\{[^}]*flex:\s*none/s);
+  expect(css).toMatch(/\.cv-recipient-arrow\s*\{[^}]*flex:\s*none/s);
+});
+
 it("R1: all select, explicit ID updates, fan-out enqueue and live gates", async () => {
   const engine = createTestEngine("single-contract");
   await engine.start();
