@@ -23,7 +23,9 @@ class ConversationHolderTest {
         var pageImpl: suspend (Long) -> OlderPage = { error("no page") }
         var recipients: List<Member> = emptyList()
         var display: List<Member> = emptyList()
-        val rosterFlow = MutableSharedFlow<Unit>(extraBufferCapacity = 8)
+        // replay=1: 収集側 (watch 内の rosterWatch) の購読開始と tryEmit の競合で
+        // 通知を取りこぼさないためのテスト側の固定 (実画面ではホルダーが編成画面より先に購読済み)
+        val rosterFlow = MutableSharedFlow<Unit>(replay = 1, extraBufferCapacity = 8)
         override val rosterChanges: Flow<Unit> get() = rosterFlow
         var changed: (() -> Unit)? = null
         val enqueues = mutableListOf<Pair<String, List<String>>>()
