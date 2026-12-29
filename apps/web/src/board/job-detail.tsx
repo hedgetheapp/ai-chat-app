@@ -11,7 +11,10 @@ import { FullDateTime } from "../components/time";
 import { Button } from "../components/ui/button";
 import { fetchConversationDetail, fetchMembers } from "../conversation/api";
 import { getJobStatusPresentation } from "../conversation/labels";
+import { write } from "../documents/documents-api";
+import { useOpenNote } from "../documents/use-open-note";
 import { useOutboxEngine } from "../frame";
+import { Refusal } from "../tasks/api";
 import { useWindows } from "../windows";
 import type { WindowContentProps } from "../windows/types";
 import { fetchJobDetail } from "./api";
@@ -342,6 +345,7 @@ function JobBody({
             job={job}
             boardTitle={titleFor(job.project_id, job.id)}
             conversation={error ? null : conversation}
+            noteWriteAllowed={!error}
             openResult={(id) => open(id)}
           />
         )}
@@ -647,11 +651,13 @@ export function ApprovalSummary({
   boardTitle,
   conversation = null,
   openResult,
+  noteWriteAllowed = true,
 }: {
   job: ApprovalSummaryJob;
   boardTitle?: string | null;
   conversation?: Detail["conversation"];
   openResult?: (id: string) => void;
+  noteWriteAllowed?: boolean;
 }) {
   const reason = [job.error?.code, job.error?.message].filter(Boolean).join(" / ");
   // A known result row is the persisted request reference, not a user approval
@@ -707,7 +713,201 @@ export function ApprovalSummary({
         <p>承認する操作・変更対象：未確認。元の会話の承認依頼で確認してください。</p>
       )}
       {reason && <p>ジョブに記録された理由：{reason}</p>}
+      <ApprovalNoteActions
+        key={job.id}
+        job={job}
+        boardTitle={boardTitle}
+        matched={matched}
+        target={target}
+        reason={reason}
+        allowed={noteWriteAllowed}
+      />
     </section>
+  );
+}
+
+// These are the card's public fields, not the approval payload or a comparison body.
+// Keep each template item on one line. Do not turn a public error message
+// into a Markdown image destination or embedded HTML.
+function noteLine(value: string) {
+  return value.replace(/[\r\n]+/g, " ").replace(/[\\[\]<>]/g, "\\$&");
+}
+
+type ApprovalNoteInput = {
+  title: string;
+  content_md: string;
+  project_id: string;
+  doc_kind: "project_note";
+  doc_status: "draft";
+};
+
+function ApprovalNoteActions({
+  job,
+  boardTitle,
+  matched,
+  target,
+  reason,
+  allowed,
+}: {
+  job: ApprovalSummaryJob;
+  boardTitle?: string | null;
+  matched: boolean;
+  target: PublicTarget | null;
+  reason: string;
+  allowed: boolean;
+}) {
+  const openNote = useOpenNote();
+  const project = job.project_id;
+  const lines = [`対象ジョブ：${noteLine(job.id)}`, `状態：${noteLine(job.status_label)}`];
+  if (matched && typeof job.result_message_id === "string") {
+    const member = job.target_member_name?.trim() ? `（${noteLine(job.target_member_name)}）` : "";
+    lines.push(
+      "確認内容：この依頼に対する後続作業の承認",
+      `承認成立時：このジョブは完了し、同じ担当${member}の後続ジョブが受付されます。`,
+      `依頼本文のメッセージID：${noteLine(job.result_message_id)}`,
+    );
+  }
+  lines.push(
+    target
+      ? `承認する操作：文書改訂（対象：${noteLine(target.document_id)}、改訂番号：${target.revision}）`
+      : "承認する操作・変更対象：未確認",
+  );
+  if (reason) lines.push(`ジョブに記録された理由：${noteLine(reason)}`);
+  const input: ApprovalNoteInput | null = project?.trim()
+    ? {
+        title: `確認依頼：${boardTitle?.trim() || job.id}`,
+        content_md: lines.join("\n"),
+        project_id: project,
+        doc_kind: "project_note",
+        doc_status: "draft",
+      }
+    : null;
+  const fingerprint = JSON.stringify(input);
+  const prepared = useRef<(ApprovalNoteInput & { operation_id: string }) | null>(null);
+  const firstFingerprint = useRef<string | null>(null);
+  const inFlight = useRef(false);
+  const completed = useRef(false);
+  const live = useRef(false);
+  const current = useRef({ allowed, fingerprint });
+  const [busy, setBusy] = useState(false);
+  const [done, setDone] = useState(false);
+  const [status, setStatus] = useState("");
+  useLayoutEffect(() => {
+    live.current = true;
+    return () => {
+      live.current = false;
+    };
+  }, []);
+  useLayoutEffect(() => {
+    current.current = { allowed, fingerprint };
+  }, [allowed, fingerprint]);
+  const changed = firstFingerprint.current !== null && firstFingerprint.current !== fingerprint;
+
+  async function send(trigger: HTMLElement) {
+    if (
+      !input ||
+      !allowed ||
+      changed ||
+      inFlight.current ||
+      completed.current ||
+      !live.current ||
+      current.current.fingerprint !== fingerprint ||
+      !current.current.allowed
+    )
+      return;
+    inFlight.current = true;
+    setBusy(true);
+    setStatus("");
+    try {
+      // Once an operation has been attempted, its payload and ID stay together.
+      // A live job-detail refresh cannot turn a retry into a different write.
+      if (!prepared.current) {
+        prepared.current = { ...input, operation_id: crypto.randomUUID() };
+        firstFingerprint.current = fingerprint;
+      }
+      const payload = prepared.current;
+      const doc = await write("documents", "POST", payload);
+      if (
+        doc.project_id !== payload.project_id ||
+        doc.doc_kind !== payload.doc_kind ||
+        doc.doc_status !== payload.doc_status ||
+        doc.title !== payload.title ||
+        doc.content_md !== payload.content_md
+      )
+        throw new Error("document mismatch");
+      completed.current = true;
+      if (!live.current) return;
+      setDone(true);
+      setStatus("ノートを作成しました");
+      // Do not resurrect a dismissed surface or open a document under a changed scope.
+      if (
+        !current.current.allowed ||
+        current.current.fingerprint !== fingerprint ||
+        !trigger.isConnected
+      ) {
+        setStatus("ノートを作成しました。現在の表示を確認してから開いてください。");
+        return;
+      }
+      try {
+        openNote(doc.id, trigger);
+      } catch {
+        // Saving succeeded even if opening the existing note window failed.
+        setStatus("ノートを作成しました。ノート一覧から開いてください。");
+      }
+    } catch (e) {
+      if (!live.current) return;
+      setStatus(
+        e instanceof Refusal
+          ? `作成できませんでした：${e.code}`
+          : "作成できたか確認できません。同じボタンで再試行できます。",
+      );
+    } finally {
+      inFlight.current = false;
+      if (live.current) setBusy(false);
+    }
+  }
+
+  if (!target && !input) return null;
+  return (
+    <div className="flex flex-wrap items-center gap-2">
+      {target && (
+        <Button
+          type="button"
+          size="sm"
+          variant="outline"
+          onClick={(event) => openNote(target.document_id, event.currentTarget)}
+        >
+          対象ノートを開く
+        </Button>
+      )}
+      {input && (
+        <Button
+          type="button"
+          size="sm"
+          variant="outline"
+          disabled={!allowed || busy || done || changed}
+          onClick={(event) => void send(event.currentTarget)}
+        >
+          ジョブ内容をノートに送る
+        </Button>
+      )}
+      <span role="status">
+        {!done && !busy && (changed || !allowed) ? (
+          <>
+            {status &&
+              status !== "作成できたか確認できません。同じボタンで再試行できます。" &&
+              status}
+            {status === "作成できたか確認できません。同じボタンで再試行できます。" &&
+              "作成できたか確認できません。"}
+            {changed
+              ? "確認内容が変わったため、同じ送信を再試行できません。先に保存結果を確認してください。"
+              : "最新のジョブ詳細を確認してから操作してください。"}
+          </>
+        ) : (
+          status
+        )}
+      </span>
+    </div>
   );
 }
 
