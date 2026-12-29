@@ -90,7 +90,7 @@ fun AppRoot(services: AppServices) {
     val openSettings: (() -> Unit)? = if (production) ({ managing = true }) else null
     AiChatTheme {
         Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
-            Box(Modifier.fillMaxSize().safeDrawingPadding()) {
+            SafeAppContents {
                 when (gate) {
                     AccessGateState.Checking -> SessionSplash()
                     AccessGateState.Required -> CfAccessSettingsScreen(
@@ -150,6 +150,14 @@ fun AppRoot(services: AppServices) {
             }
         }
     }
+}
+
+/** Paint the Surface edge-to-edge; lay out interactive content inside the safe drawing area.
+ * windowInsetsPadding also consumes the applied sides for descendants, including Scaffold.
+ */
+@Composable
+internal fun SafeAppContents(insets: WindowInsets = WindowInsets.safeDrawing, content: @Composable BoxScope.() -> Unit) {
+    Box(Modifier.fillMaxSize().windowInsetsPadding(insets), content = content)
 }
 
 @Composable

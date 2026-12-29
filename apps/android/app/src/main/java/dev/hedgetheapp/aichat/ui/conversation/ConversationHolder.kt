@@ -6,6 +6,9 @@ import dev.hedgetheapp.aichat.core.model.Sync
 import dev.hedgetheapp.aichat.core.network.ApiResult
 import dev.hedgetheapp.aichat.core.network.HttpKind
 import dev.hedgetheapp.aichat.core.outbox.NewMessageDraft
+import dev.hedgetheapp.aichat.ui.draft.DeviceDrafts
+import dev.hedgetheapp.aichat.ui.draft.DraftData
+import dev.hedgetheapp.aichat.ui.draft.DraftEditor
 import dev.hedgetheapp.aichat.ui.session.AppServices
 import java.net.URLEncoder
 import kotlinx.coroutines.CancellationException
@@ -63,6 +66,7 @@ internal fun confirmationCount(projectId: String, raw: JsonElement): Long? {
 }
 
 internal interface ConversationPort {
+    val drafts: DraftEditor? get() = null
     // Optional presentation reads. Existing callers/test ports need not supply a board.
     suspend fun confirmationBinding(): ConfirmationBinding? = null
     suspend fun confirmationCount(projectId: String): Long? = null
@@ -78,6 +82,7 @@ internal interface ConversationPort {
     fun listen(changed: () -> Unit): () -> Unit
 }
 internal class ConversationServices(private val services: AppServices, private val id: String) : ConversationPort {
+    override val drafts by lazy { DeviceDrafts.conversation(services, id) }
     private val memberApi = MembersApi(services.apiClient)
     override suspend fun sync(after: Long) = services.conversationApi.sync(id, afterSeq = after)
     override suspend fun members() = memberApi.list()
@@ -361,7 +366,28 @@ internal data class ConversationState(
 internal class ConversationHolder(
     private val conversationId: String, private val port: ConversationPort, private val authExpired: () -> Unit
 ) {
-    private val mutable = MutableStateFlow(ConversationState())
+    private val drafts = port.drafts
+    private val initial = drafts?.version?.data ?: DraftData()
+    private var restoredQuote = initial.quote?.id
+    private var draftConflict = false
+    private val mutable = MutableStateFlow(ConversationState(
+        text = initial.text, recipientId = initial.recipient,
+        quote = initial.quote?.takeIf { it.conversation_id == conversationId && it.id.isNotBlank() },
+    ))
+    private fun draftWarning(message: String) = mutable.update {
+        it.copy(failures = it.failures + (Operation.SEND to message))
+    }
+    private fun editDraft(next: ConversationState, resetQuoteCheck: Boolean = false) {
+        if (expired || mutable.value.sending) return
+        val previous = mutable.value
+        if (resetQuoteCheck) restoredQuote = null
+        // A temporarily missing saved target is not permission to select a different member.
+        val recipient = next.recipientId ?: drafts?.version?.data?.recipient
+        val data = DraftData(next.text, recipient, next.quote)
+        draftConflict = drafts?.change(data) == false
+        mutable.value = next.copy(failures = previous.failures)
+        if (draftConflict) draftWarning("下書きを保存できません。画面を開き直してください")
+    }
     private val agentArrivals = AgentArrivals()
     val state = mutable.asStateFlow()
     // Both cursor-bearing reads share a lock: a delayed page can never repopulate a reset.
@@ -420,6 +446,11 @@ internal class ConversationHolder(
 
     /** Called on the screen's main dispatcher; callbacks on F4's executor only signal the channel. */
     suspend fun watch(withConfirmation: Boolean = false): Unit = coroutineScope {
+        val diskWatch = drafts?.let { editor -> launch {
+            editor.failure.collect { failed ->
+                if (failed) draftWarning("下書きを端末に保存できません。送信前に確認してください")
+            }
+        } }
         val wake = Channel<Unit>(Channel.CONFLATED)
         val stop = port.listen { wake.trySend(Unit) }
         val requests = if (withConfirmation) Channel<Long>(Channel.CONFLATED) else null
@@ -435,7 +466,7 @@ internal class ConversationHolder(
                 invalidateConfirmation()
             }
             reader?.cancel(); requests?.close()
-            stop(); wake.close()
+            diskWatch?.cancel(); stop(); wake.close()
         }
     }
     suspend fun refresh() = timelineGate.withLock {
@@ -510,37 +541,69 @@ internal class ConversationHolder(
             clear(Operation.MEMBERS)
             val members = value(port.members(), Operation.MEMBERS) ?: return
             val active = members.filterNot { it.is_archived }.distinctBy { it.id }
-            mutable.update { s -> s.copy(recipients = active,
-                recipientId = active.firstOrNull { it.id == s.recipientId }?.id ?: active.firstOrNull()?.id) }
+            mutable.update { s ->
+                val savedTarget = drafts?.version?.data?.recipient
+                val wanted = s.recipientId ?: savedTarget
+                val target = active.firstOrNull { it.id == wanted }?.id
+                    ?: if (savedTarget == null) active.firstOrNull()?.id else null
+                s.copy(recipients = active, recipientId = target)
+            }
         } catch (e: CancellationException) { throw e }
         catch (_: Exception) { failed(Operation.MEMBERS) }
         finally { membersGate.unlock() }
     }
-    fun select(id: String) = mutable.update { s ->
-        if (!s.sending && s.recipients.any { it.id == id }) s.copy(recipientId = id) else s
+    fun select(id: String) {
+        val s = mutable.value
+        if (s.recipients.any { it.id == id }) editDraft(s.copy(recipientId = id))
     }
-    fun edit(text: String) = mutable.update { if (it.sending) it else it.copy(text = text) }
+    fun edit(text: String) = editDraft(mutable.value.copy(text = text))
     fun selectQuote(messageId: String) {
-        if (expired) return
-        mutable.update { s ->
-            val source = loadedQuoteSource(s.timeline.messages, conversationId, messageId)
-            if (s.sending || source == null) s else s.copy(quote = source)
-        }
+        val s = mutable.value
+        val source = loadedQuoteSource(s.timeline.messages, conversationId, messageId) ?: return
+        editDraft(s.copy(quote = source), resetQuoteCheck = true)
     }
-    fun clearQuote() = mutable.update { if (it.sending) it else it.copy(quote = null) }
+    fun clearQuote() = editDraft(mutable.value.copy(quote = null), resetQuoteCheck = true)
 
     suspend fun send() {
         if (expired || !sendGate.tryLock()) return
+        var accepted = false
         try {
             val s = mutable.value
             val target = s.recipients.firstOrNull { it.id == s.recipientId } ?: return
             if (s.text.isBlank()) return
             mutable.update { it.copy(sending = true) }; clear(Operation.SEND)
+            val version = drafts?.version
+            if (draftConflict || (version != null && drafts?.currentForSend(version) != true)) {
+                draftWarning("下書きを確認できません。画面を開き直してください")
+                return
+            }
+            // A restored quote is visible/removable offline; never enqueue a cached snapshot
+            // as evidence that the original message still belongs to the current conversation.
+            if (restoredQuote != null && (s.quote?.id != restoredQuote || loadedQuoteSource(mutable.value.timeline.messages,
+                    conversationId, restoredQuote) == null)) {
+                draftWarning("引用元を読み込むか、引用を解除してから送信してください")
+                return
+            }
+            if (expired || mutable.value.recipients.none { it.id == target.id }) return
             port.enqueue(s.text, target.id, s.quote?.id)
+            accepted = true
             // Return from enqueue is the durable queue boundary, not network delivery.
-            mutable.update { it.copy(text = "", quote = null) }
+            val cleared = version?.let { drafts?.clearAccepted(it) }
+            if (version == null || cleared != null) {
+                restoredQuote = null
+                mutable.update { it.copy(text = "", quote = null) }
+                if (cleared != null && !cleared.written.await() && drafts?.version === cleared) {
+                    draftWarning("送信箱に追加済みです。端末下書きの消去を確認できません。再送しないでください")
+                }
+            } else {
+                draftConflict = true
+                draftWarning("送信箱に追加しました。別の下書きは消去していません。画面を開き直してください")
+            }
         } catch (e: CancellationException) { throw e }
-        catch (_: Exception) { failed(Operation.SEND) }
+        catch (_: Exception) {
+            if (accepted) draftWarning("送信箱に追加済みです。下書きの状態は未確認です。再送しないでください")
+            else failed(Operation.SEND)
+        }
         finally { mutable.update { it.copy(sending = false) }; sendGate.unlock() }
     }
     suspend fun retry(op: Operation) = when (op) {

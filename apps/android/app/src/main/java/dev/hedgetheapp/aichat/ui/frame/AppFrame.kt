@@ -37,6 +37,9 @@ import dev.hedgetheapp.aichat.ui.settings.AccountScreen
 import dev.hedgetheapp.aichat.ui.settings.PreparingScreen
 import dev.hedgetheapp.aichat.ui.settings.SettingsScreen
 import dev.hedgetheapp.aichat.ui.thread.ThreadScreen
+import dev.hedgetheapp.aichat.ui.thread.LocalThreadBackIntercept
+import dev.hedgetheapp.aichat.ui.theme.ChatMotion
+import dev.hedgetheapp.aichat.ui.theme.rememberReduceMotionEnabled
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
@@ -248,7 +251,9 @@ internal fun NavigationFrame(
                                     else -> PreparingScreen()
                                 }
                                 AppDestination.Notes, AppDestination.Tasks -> PreparingScreen()
-                                else -> hostContent(dest)
+                                else -> CompositionLocalProvider(LocalThreadBackIntercept provides drawerBack::consumeTop) {
+                                    hostContent(dest)
+                                }
                             }
                         }
                     }
@@ -277,12 +282,17 @@ internal class DrawerPriorityBackCallback(
     private val drawerOwned: () -> Boolean,
     private val closeDrawer: () -> Unit,
 ) : OnBackPressedCallback(true) {
-    override fun handleOnBackPressed() {
-        if (confirmationBack()) return
+    fun consumeTop(): Boolean {
+        if (confirmationBack()) return true
         if (drawerOwned()) {
             closeDrawer()
-            return
+            return true
         }
+        return false
+    }
+
+    override fun handleOnBackPressed() {
+        if (consumeTop()) return
         // At the completely closed state, hand this event to the original lower
         // callback or Activity fallback. Temporarily exclude only this callback.
         isEnabled = false
@@ -352,23 +362,29 @@ private class DrawerMotion(private val drawer: DrawerState) {
     }
 }
 
+internal fun frameSceneMillis(previous: AppDestination?, dest: AppDestination?): Int = when {
+    previous == dest -> 0
+    settingsDepth(dest) > settingsDepth(previous) -> ChatMotion.OpenMillis
+    settingsDepth(dest) < settingsDepth(previous) -> ChatMotion.CloseMillis
+    tabFor(dest) != null && tabFor(previous) != null && tabFor(dest) != tabFor(previous) ->
+        ChatMotion.MicroMillis // M-01 specifically assigns a 100ms fade to the bottom tabs.
+    else -> 0
+}
+
 // The outgoing lifecycle is disposed immediately; never cross-compose two live API screens.
 @Composable
 private fun FrameScene(dest: AppDestination?, content: @Composable () -> Unit) {
     var previous by remember { mutableStateOf(dest) }
-    val duration = remember(dest) {
-        when {
-            dest == previous -> 0
-            settingsDepth(dest) > settingsDepth(previous) -> 180
-            settingsDepth(dest) < settingsDepth(previous) -> 140
-            tabFor(dest) != null && tabFor(previous) != null && tabFor(dest) != tabFor(previous) -> 100
-            else -> 0
-        }
-    }
+    val normal = remember(dest) { frameSceneMillis(previous, dest) }
+    val reduced = rememberReduceMotionEnabled()
+    val duration = ChatMotion.durationMillis(normal, reduced)
     SideEffect { previous = dest }
     key(dest) {
         val opacity = remember { Animatable(if (duration == 0) 1f else 0f) }
-        LaunchedEffect(opacity) { if (duration > 0) opacity.animateTo(1f, tween(duration)) }
+        LaunchedEffect(opacity, duration) {
+            if (duration == 0) opacity.snapTo(1f)
+            else if (opacity.value != 1f) opacity.animateTo(1f, tween(durationMillis = duration, easing = ChatMotion.Easing))
+        }
         Box(Modifier.fillMaxSize().graphicsLayer { alpha = opacity.value }) { content() }
     }
 }

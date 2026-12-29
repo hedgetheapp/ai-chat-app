@@ -7,10 +7,13 @@ import dev.hedgetheapp.aichat.core.outbox.NewMessageDraft
 import dev.hedgetheapp.aichat.core.sync.WebSyncHealth
 import dev.hedgetheapp.aichat.ui.conversation.Member
 import dev.hedgetheapp.aichat.ui.conversation.MembersApi
+import dev.hedgetheapp.aichat.ui.draft.DeviceDrafts
+import dev.hedgetheapp.aichat.ui.draft.DraftData
 import dev.hedgetheapp.aichat.ui.session.AppServices
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -20,6 +23,9 @@ internal object ThreadRules {
         rootSender?.takeIf { it.isNotBlank() }?.let { id ->
             members.firstOrNull { !it.archived && it.id == id }?.id
         }
+
+    fun draftRecipient(origin: String?, saved: String?, eligible: (String) -> Boolean): String? =
+        if (origin == null) null else if (saved == null) origin else saved.takeIf(eligible)
 
     fun rootSender(root: Message?): String? = root?.takeUnless { it.sender_type == "user" }?.sender_member_id
 
@@ -141,7 +147,10 @@ internal class ThreadHolder(
 ) {
     private val api = ThreadApi(services.apiClient)
     private val displayApi = MembersApi(services.apiClient)
-    private val mutable = MutableStateFlow(ThreadState())
+    private val drafts = DeviceDrafts.thread(services, parentId, rootId)
+    private var edited = 0L
+    private var conflict = false
+    private val mutable = MutableStateFlow(ThreadState(draft = drafts?.version?.data?.text.orEmpty()))
     val state = mutable.asStateFlow()
     private val s get() = mutable.value
     private var run: CoroutineScope? = null
@@ -155,17 +164,27 @@ internal class ThreadHolder(
         if (run != null || authLost) return
         val active = CoroutineScope(screenScope.coroutineContext + SupervisorJob(screenScope.coroutineContext[Job]))
         run = active
-        // Every verified reopen starts from the root, not the previous selection.
+        // Empty composer starts at the origin. Only an actual saved draft can restore a target.
         mutable.value = s.copy(busy = true, ready = false, threadId = null, failure = null, paging = false,
             recipient = null, members = emptyList(), displayMembers = emptyMap())
+        drafts?.let { editor -> active.launch {
+            editor.failure.collect { failed -> if (failed && run === active) mutable.value = s.copy(
+                sendNotice = "下書きを端末に保存できません。送信前に確認してください")
+            }
+        } }
         active.launch {
             val signal = Channel<Unit>(Channel.CONFLATED)
             try {
-                val root = services.conversationApi.message(parentId, rootId).need("起点を取得できません")
+                val root = requireNotNull(services.conversationApi.message(parentId, rootId).need("起点を取得できません"))
+                require(root.id == rootId && root.conversation_id == parentId)
                 mutable.value = s.copy(root = root)
                 val thread = api.open(parentId, rootId).need("スレッドを特定できないため送信できません")
                 val members = api.members().need("宛先を取得できません")
-                val selected = ThreadRules.recipient(ThreadRules.rootSender(root), members)
+                val origin = ThreadRules.recipient(ThreadRules.rootSender(root), members)
+                val saved = drafts?.version?.data?.recipient
+                val selected = ThreadRules.draftRecipient(origin, saved) { target ->
+                    members.any { it.id == target && !it.archived }
+                }
                 mutable.value = s.emptyHistory(s.resetFor?.takeIf { it == thread.id }).copy(
                     threadId = thread.id, members = members, recipient = selected,
                     archived = thread.is_archived != 0 || thread.project_is_archived == true ||
@@ -272,10 +291,17 @@ internal class ThreadHolder(
         }
     }
 
-    fun edit(text: String) { mutable.value = s.copy(draft = text, sendNotice = null) }
+    private fun editDraft(next: ThreadState) {
+        if (authLost) return
+        edited++
+        val recipient = next.recipient ?: drafts?.version?.data?.recipient
+        conflict = drafts?.change(DraftData(next.draft, recipient)) == false
+        mutable.value = next.copy(sendNotice = if (conflict) "下書きを保存できません。画面を開き直してください" else null)
+    }
+    fun edit(text: String) = editDraft(s.copy(draft = text))
     fun choose(id: String) {
         if (run != null && s.canPick && s.members.any { it.id == id && !it.archived }) {
-            mutable.value = s.copy(recipient = id)
+            editDraft(s.copy(recipient = id))
         }
     }
 
@@ -284,16 +310,35 @@ internal class ThreadHolder(
         if (run == null || !snap.canSend) return
         val id = snap.threadId ?: return
         val recipient = snap.recipient ?: return
+        val version = drafts?.version
+        val atSend = edited
+        if (conflict || (version != null && drafts?.currentForSend(version) != true)) {
+            mutable.value = s.copy(sendNotice = "下書きを確認できません。画面を開き直してください")
+            return
+        }
         mutable.value = s.copy(sending = true, sendNotice = null)
         // A lifecycle STOP must not cancel a local insert then resend an already accepted draft.
         screenScope.launch {
+            var accepted = false
             try {
+                if (authLost || drafts?.ownsSession() == false) {
+                    mutable.value = s.copy(sending = false)
+                    return@launch
+                }
                 services.outboxEngine.enqueue(id, NewMessageDraft(contentMd = snap.draft, recipientMemberId = recipient))
-                mutable.value = s.copy(sending = false, draft = if (s.draft == snap.draft && s.recipient == recipient) "" else s.draft,
+                accepted = true
+                val cleared = if (edited == atSend && version != null) drafts?.clearAccepted(version) else null
+                val same = edited == atSend && (version == null || cleared != null)
+                mutable.value = s.copy(sending = false, draft = if (same) "" else s.draft,
                     sendNotice = "送信箱に追加しました")
+                if (cleared != null && !cleared.written.await() && drafts?.version === cleared) {
+                    mutable.value = s.copy(sendNotice = "送信箱に追加済みです。端末下書きの消去を確認できません。再送しないでください")
+                }
             } catch (e: CancellationException) { throw e }
             catch (_: Exception) {
-                mutable.value = s.copy(sending = false, sendNotice = "送信箱に追加できません。送信ボタンで再試行してください")
+                mutable.value = s.copy(sending = false, sendNotice = if (accepted)
+                    "送信箱に追加済みです。下書きの状態は未確認です。再送しないでください"
+                    else "送信箱に追加できません。送信ボタンで再試行してください")
             }
         }
     }

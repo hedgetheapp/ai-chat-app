@@ -1,5 +1,6 @@
 package dev.hedgetheapp.aichat.ui.thread
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.foundation.layout.*
@@ -43,6 +44,16 @@ import java.time.format.DateTimeFormatter
 import java.util.Locale
 import kotlinx.coroutines.flow.collect
 
+internal val LocalThreadBackIntercept = staticCompositionLocalOf<() -> Boolean> { { false } }
+
+// Registration order can change on destination changes or during subcomposition.
+// Always test the live frame ownership even if the thread callback was registered last.
+@Composable
+internal fun ThreadSystemBack(onBack: () -> Unit) {
+    val intercept = LocalThreadBackIntercept.current
+    BackHandler { if (!intercept()) onBack() }
+}
+
 @Composable
 fun ThreadScreen(
     services: AppServices,
@@ -52,6 +63,7 @@ fun ThreadScreen(
     onBack: () -> Unit,
 ) {
     key(services, parentConversationId, rootMessageId) {
+        ThreadSystemBack(onBack)
         val scope = rememberCoroutineScope()
         val expired by rememberUpdatedState(onAuthExpired)
         val holder = remember {
