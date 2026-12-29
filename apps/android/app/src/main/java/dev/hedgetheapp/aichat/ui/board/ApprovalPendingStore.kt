@@ -1,12 +1,9 @@
 package dev.hedgetheapp.aichat.ui.board
 
-import android.util.AtomicFile
 import dev.hedgetheapp.aichat.BuildConfig
 import dev.hedgetheapp.aichat.ui.session.AppServices
 import dev.hedgetheapp.aichat.ui.session.SessionState
 import java.io.File
-import java.io.FileNotFoundException
-import java.io.IOException
 import java.security.MessageDigest
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.encodeToString
@@ -104,17 +101,21 @@ internal object PendingApprovalRecord {
     }
 }
 
+// Plain java.io write-to-temp + rename instead of android.util.AtomicFile:
+// the same atomic-replace semantics on device, and the store stays usable
+// from JVM unit tests where the Android stub jar cannot run AtomicFile.
 internal class FileApprovalPendingStore(private val dir: File, private val scope: String) :
     ApprovalPendingStore {
     override fun load(jobId: String): PendingApprovalLoad {
         val path = fileFor(jobId)
-        val file = AtomicFile(path)
-        val bytes = try {
-            file.openRead().use { it.readBytes() }
-        } catch (_: FileNotFoundException) {
-            return if (path.exists() || File(path.path + ".bak").exists() ||
-                File(path.path + ".new").exists()) PendingApprovalLoad.Unreadable
+        if (!path.exists()) {
+            // A leftover temp file means a write was interrupted mid-save:
+            // a record may exist that we cannot read, so suppression stays.
+            return if (File(path.path + ".new").exists()) PendingApprovalLoad.Unreadable
             else PendingApprovalLoad.None
+        }
+        val bytes = try {
+            path.readBytes()
         } catch (_: Exception) {
             return PendingApprovalLoad.Unreadable
         }
@@ -129,14 +130,14 @@ internal class FileApprovalPendingStore(private val dir: File, private val scope
         if (record.jobId.isBlank() || record.operationId.isBlank()) return false
         return try {
             val bytes = PendingApprovalRecord.encode(record)
-            val file = AtomicFile(fileFor(record.jobId))
-            val stream = file.startWrite()
-            try {
-                stream.write(bytes); file.finishWrite(stream)
-            } catch (t: Throwable) {
-                file.failWrite(stream); throw t
+            val path = fileFor(record.jobId)
+            val temp = File(path.path + ".new")
+            temp.writeBytes(bytes)
+            if (!temp.renameTo(path)) {
+                path.delete()
+                if (!temp.renameTo(path)) return false
             }
-            file.openRead().use { it.readBytes().contentEquals(bytes) }
+            path.readBytes().contentEquals(bytes)
         } catch (_: Exception) {
             false
         }
@@ -147,7 +148,7 @@ internal class FileApprovalPendingStore(private val dir: File, private val scope
         // stale screen must never clear a newer attempt's suppression.
         val current = load(jobId) as? PendingApprovalLoad.Present ?: return
         if (current.record.operationId != operationId) return
-        AtomicFile(fileFor(jobId)).delete()
+        fileFor(jobId).delete()
     }
 
     internal fun fileFor(jobId: String): File {

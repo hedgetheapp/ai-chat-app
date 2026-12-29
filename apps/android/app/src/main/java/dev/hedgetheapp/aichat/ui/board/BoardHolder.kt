@@ -280,7 +280,7 @@ internal class BoardHolder(
             target.document_id, target.revision)
         change { it.copy(approving = true, approvalNotice = null) }
         scope.launch {
-            // The record is a few hundred bytes via AtomicFile; the save stays
+            // The record is a few hundred bytes in one small file; the save stays
             // on the holder's confined dispatcher so ordering is deterministic:
             // generate -> save -> only then send.
             val saved = store.save(record)
