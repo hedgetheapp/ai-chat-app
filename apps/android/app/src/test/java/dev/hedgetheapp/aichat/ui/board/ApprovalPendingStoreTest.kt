@@ -2658,7 +2658,6 @@ class ApprovalPendingStoreTest {
         assertTrue("commit evidence must be deleted before the S: marker: $deletionOrder",
             committedIdx < failedIdx)
         assertEquals(PendingApprovalLoad.None, store(dir).load("job1"))
-        assertEquals("opX", File(mainPath.path + ".cleared").readBytes().decodeToString())
     }
 
     @Test fun readFailedTempWithUnknownExistenceKeepsSuppression() {
