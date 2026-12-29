@@ -305,10 +305,24 @@ class BoardHolderTest {
             related_tasks = emptyList(), related_notes = emptyList(), arrival_history = emptyList(),
             successor_jobs = emptyList(),
         )
+        /** Snapshot of the detail the fixture would serve for [id] right now. */
+        fun detailNow(id: String): JobDetail = detail(id)
+        // Per-job per-call detail handlers (mandatory 7/10): each detail
+        // GET for a job consumes that job's next queued handler, so
+        // individual GETs can be delayed and completed out of order across
+        // jobs. Empty queue = the default detail.
+        val detailQueues = mutableMapOf<String, ArrayDeque<suspend () -> ApiResult<JobDetail>>>()
+        fun queueDetail(id: String, handler: suspend () -> ApiResult<JobDetail>) {
+            detailQueues.getOrPut(id) { ArrayDeque() }.add(handler)
+        }
         private val io = BoardIo(
             board = { ApiResult.Ok(Board(BoardProject("project", "p", "active"), "now", 0, columns = emptyList()), 200) },
             cards = { _, _, _, _ -> error("unexpected pagination") },
-            detail = { id -> ApiResult.Ok(detail(id), 200) },
+            detail = { id ->
+                val queue = detailQueues[id]
+                if (queue != null && queue.isNotEmpty()) queue.removeFirst().invoke()
+                else ApiResult.Ok(detail(id), 200)
+            },
             reject = { _, _ -> ApiResult.Ok(Unit, 200) },
             cancel = { ApiResult.Ok(Unit, 200) },
             approve = { id, op -> approveCalls.add(id to op); approveHandler(id, op) },
@@ -1050,11 +1064,11 @@ class BoardHolderTest {
 
     private fun faultyReadStore(dir: java.io.File, fault: () -> Boolean) =
         FileApprovalPendingStore(dir, "scope", readOp = { file ->
-            // Only the main record file faults; temp/sidecar/marker reads
-            // keep working so save-verification stages stay meaningful.
-            if (fault() && file.name.startsWith("pending-approval-v1-") &&
-                !file.path.endsWith(".new") && !file.path.endsWith(".restricted") &&
-                !file.path.endsWith(".cleared")) throw java.io.IOException("read fault")
+            // Only the main record file faults (its name is exactly the
+            // bare hash name, no suffix); temp/sidecar/marker reads keep
+            // working so save-verification stages stay meaningful.
+            if (fault() && file.name.matches(Regex("pending-approval-v1-[0-9a-f]+")))
+                throw java.io.IOException("read fault")
             file.readBytes()
         })
 
@@ -1125,6 +1139,163 @@ class BoardHolderTest {
             assertEquals(listOf("op-file"), f.approveCalls)
             assertEquals(PendingApprovalLoad.None, f.store.load("j"))
             assertTrue(h.flow.value.approved)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    // ---- Review follow-up 4: per-job barriers (mandatory 7/10) ----
+
+    @Test fun crossJobLateGetsDoNotRewindAnotherJobsBarrier() {
+        // Mandatory 7 regression, the exact cross-job interleaving:
+        // ① A's post-409 detail GET starts (seq low) and is delayed,
+        // ② B is opened, B's approval POST starts, B's older GET① starts,
+        // ③ B's POST succeeds and its refetch GET② applies `completed`
+        //    (B's barrier is now at GET①'s sequence),
+        // ④ A's old post-409 GET finally arrives — with a single global
+        //    barrier it ASSIGNED the barrier back down to its own low
+        //    sequence, after which ⑤ B's stale GET① passed the barrier
+        //    and rewound B's sheet to waiting_approval.
+        // Per-job monotonic barriers: A's settlement touches only A.
+        val f = MultiApproveFixture()
+        val h = f.holder()
+        val postB = CompletableDeferred<ApiResult<ApproveReceipt>>()
+        f.approveHandler = { id, _ ->
+            if (id == "a") conflict("invalid_state") else postB.await()
+        }
+        h.open("a")
+        val getA409 = CompletableDeferred<ApiResult<JobDetail>>()
+        f.queueDetail("a") { getA409.await() } // A's post-409 GET, delayed
+        h.approve() // A: POST 409 -> handler starts the delayed GET
+        assertEquals(listOf("a"), f.approveCalls.map { it.first })
+        // B: open, approve (POST in flight), then the older GET① via reread.
+        h.open("b")
+        val waitingB = f.detailNow("b") // GET①'s payload: pre-approval state
+        val getB1 = CompletableDeferred<ApiResult<JobDetail>>()
+        f.queueDetail("b") { getB1.await() } // GET① (reread), delayed
+        f.queueDetail("b") { ApiResult.Ok(f.detailNow("b"), 200) } // GET② (post-success)
+        h.approve()
+        h.reread() // starts GET①
+        f.statuses["b"] = "completed"
+        postB.complete(ApiResult.Ok(ApproveReceipt("completed", "b", "succ-b"), 200))
+        assertTrue(h.flow.value.approved)
+        assertEquals("completed", h.flow.value.detail!!.job.status)
+        // ④ A's old post-409 GET arrives (A ended terminally server-side).
+        f.statuses["a"] = "completed"
+        getA409.complete(ApiResult.Ok(f.detailNow("a"), 200))
+        assertEquals(PendingApprovalLoad.None, f.store.load("a")) // A's own record ended
+        assertEquals("completed", h.flow.value.detail!!.job.status) // B untouched
+        // ⑤ B's stale GET① arrives last: B's barrier must still reject it.
+        getB1.complete(ApiResult.Ok(waitingB, 200))
+        assertEquals("completed", h.flow.value.detail!!.job.status)
+        assertTrue(h.flow.value.approved)
+        assertFalse(h.flow.value.approvalPending)
+    }
+
+    @Test fun jobAApprovalSuccessDoesNotInvalidateJobBFirstGet() {
+        // Mandatory 10 regression: B is opened while A's approve POST is
+        // still in flight, and B's FIRST detail GET is delayed. A's success
+        // then arrives first. With a global barrier raised to the shared
+        // fetch counter, B's healthy GET was discarded and the sheet hung
+        // in the loading state forever; per-job barriers leave B's GET
+        // alone.
+        val f = MultiApproveFixture()
+        val h = f.holder()
+        h.open("a")
+        val postA = CompletableDeferred<ApiResult<ApproveReceipt>>()
+        f.approveHandler = { _, _ -> postA.await() }
+        h.approve()
+        val getB = CompletableDeferred<ApiResult<JobDetail>>()
+        f.queueDetail("b") { getB.await() } // B's first GET, delayed
+        h.open("b")
+        assertNull(h.flow.value.detail)
+        postA.complete(ApiResult.Ok(ApproveReceipt("completed", "a", "succ-a"), 200))
+        assertEquals(PendingApprovalLoad.None, f.store.load("a")) // A settled
+        assertNull(h.flow.value.detail) // B's GET still in flight, not discarded yet
+        getB.complete(ApiResult.Ok(f.detailNow("b"), 200))
+        assertEquals("b", h.flow.value.detail!!.job.id)
+        assertNull(h.flow.value.detailError)
+    }
+
+    // ---- Review follow-up 4: sheet/internal suppression sync (mandatory 9-1) ----
+
+    @Test fun definitiveRejectionAfterUnreadableRefetchStillAllowsRejection() {
+        // Mandatory 9-1 regression: while the approve POST is in flight, a
+        // refetch hits a store read fault and sets the internal
+        // pendingUnreadable suppression. The definitive rejection then
+        // settles the record (its internal refetch still faults, so the
+        // sheet is settled via the settled-operation path). The sheet
+        // shows rejection enabled — the internal flag must agree, or
+        // perform() silently swallows the user's rejection.
+        val dir = java.nio.file.Files.createTempDirectory("u28-sync91").toFile()
+        try {
+            var fault = false
+            val f = ApproveFixture(faultyReadStore(dir) { fault })
+            val post = CompletableDeferred<ApiResult<ApproveReceipt>>()
+            f.approveResponse = { post.await() }
+            val h = f.holder()
+            fault = true
+            h.approve() // save commits at the rename; POST in flight
+            assertEquals(1, f.approveCalls.size)
+            h.reread() // GET succeeds, store load is Unreadable under the fault
+            assertTrue(h.flow.value.approvalUnreadable)
+            post.complete(conflict("member_not_nominatable")) // definitive rejection
+            assertFalse(h.flow.value.approvalPending)
+            assertFalse(h.flow.value.approvalUnreadable)
+            // The rejection the sheet offers must actually be sent.
+            h.perform(h.flow.value.detail!!.job.target(), Write.Reject)
+            assertEquals(1, f.rejectCalls.size)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    // ---- Review follow-up 4: failed save recovery (mandatory 11) ----
+
+    @Test fun failedSaveRecoveryAllowsNewExplicitOperationsAfterRestart() {
+        // Mandatory 11 regression, end to end: the first approval's save
+        // fails (content mismatch after the rename, deletions refused) so
+        // approve is never sent. After the fault clears and the app
+        // restarts (fresh store + fresh holder over the same directory),
+        // the failed operation must NOT be auto-sent, must NOT suppress
+        // the job forever, and the user's NEW explicit rejection and
+        // approval must both go through.
+        val dir = java.nio.file.Files.createTempDirectory("u28-unsent").toFile()
+        try {
+            var renames = 0
+            var mainReads = 0
+            val faultyStore = FileApprovalPendingStore(dir, "scope",
+                renameOp = { from, to ->
+                    renames++
+                    if (renames == 1) from.renameTo(to) else false
+                },
+                readOp = { file ->
+                    if (file.name.matches(Regex("pending-approval-v1-[0-9a-f]+"))) {
+                        mainReads++
+                        if (mainReads == 1) byteArrayOf(9, 9, 9) // mismatching read-back
+                        else file.readBytes()
+                    } else file.readBytes()
+                },
+                deleteOp = { false })
+            val f1 = ApproveFixture(faultyStore)
+            val h1 = f1.holder()
+            h1.approve()
+            assertTrue(f1.approveCalls.isEmpty()) // save failed: nothing was sent
+            assertFalse(h1.flow.value.approvalPending)
+            // Restart with healthy storage over the same directory.
+            val f2 = ApproveFixture(FileApprovalPendingStore(dir, "scope"))
+            val h2 = f2.holder() // reopening must NOT auto-send the failed op
+            assertTrue(f2.approveCalls.isEmpty())
+            assertFalse(h2.flow.value.approvalPending)
+            assertFalse(h2.flow.value.approvalUnreadable)
+            // A new explicit rejection is possible…
+            h2.perform(h2.flow.value.detail!!.job.target(), Write.Reject)
+            assertEquals(1, f2.rejectCalls.size)
+            // …and a new explicit approval (fresh operation_id) is too.
+            h2.approve()
+            assertEquals(1, f2.approveCalls.size)
+            assertTrue(h2.flow.value.approved)
+            assertEquals(PendingApprovalLoad.None, f2.store.load("j"))
         } finally {
             dir.deleteRecursively()
         }

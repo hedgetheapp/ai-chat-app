@@ -159,17 +159,18 @@ internal class BoardHolder(
     private val conversationResumeAttempted = mutableSetOf<String>()
 
     /**
-     * Attribution of one approve send: ONLY the job and the operation_id.
+     * Attribution of one approve send: ONLY the job (optional 2: the
+     * operation_id field was carried but never read, so it is gone).
      * Sheet reflection is decided by job identity alone (mandatory 1/7):
      * the send's settled state belongs to the job, not to the detail
      * generation that started it, so a reread or reopen of the SAME job
      * applies the outcome to the current sheet, while a DIFFERENT job on
      * screen is never touched. Detail-GET ordering is a separate concern,
-     * handled by the fetch sequence / stale barrier below (mandatory 7) —
-     * the two must not be conflated (optional 2).
+     * handled by the per-job fetch barriers below (mandatory 7/10) — the
+     * two must not be conflated.
      */
     private data class ApprovalContext(
-        val jobId: String, val operationId: String,
+        val jobId: String,
     )
     private fun isSelected(ctx: ApprovalContext): Boolean = now.selected == ctx.jobId
     // operation_ids restricted to state-check-only IN MEMORY (mandatory 6):
@@ -206,8 +207,18 @@ internal class BoardHolder(
     // before the settlement can no longer overwrite the detail, however
     // late it arrives. GETs started after the settlement get higher
     // sequence numbers and apply normally.
+    // The barrier is PER JOB (mandatory 7/10): a single global barrier let
+    // job A's late 409-refetch RETREAT the barrier below job B's settled
+    // value (reviving B's stale GETs), and let job A's success raise the
+    // barrier over job B's in-flight first GET (discarding a healthy
+    // response). Barriers only ever move forward, per job.
     private var detailFetchSeq = 0L
-    private var detailStaleBarrier = 0L
+    private val detailStaleBarriers = mutableMapOf<String, Long>()
+    private fun barrierFor(jobId: String): Long = detailStaleBarriers[jobId] ?: 0L
+    private fun raiseBarrier(jobId: String) = raiseBarrier(jobId, detailFetchSeq)
+    private fun raiseBarrier(jobId: String, seq: Long) {
+        if (seq > barrierFor(jobId)) detailStaleBarriers[jobId] = seq
+    }
     // All entry points and continuations are confined to the rememberCoroutineScope main dispatcher.
     private val state = MutableStateFlow(Snapshot())
     val flow = state.asStateFlow()
@@ -287,8 +298,9 @@ internal class BoardHolder(
         val r = call { api.detail(id) }
         if (auth(r) || token != detailGeneration || now.selected != id) return
         // Mandatory 7: a GET that started before an approval outcome was
-        // settled is stale, however fresh its payload looked when sent.
-        if (seq <= detailStaleBarrier) return
+        // settled for THIS job is stale, however fresh its payload looked
+        // when sent. Other jobs' settlements never affect it (mandatory 10).
+        if (seq <= barrierFor(id)) return
         if (r is ApiResult.Ok && r.value.job.id == id && r.value.job.project_id == projectId) {
             guard.reconcile(observed, r.value.job.target())
             change { it.copy(detail = r.value, detailError = null,
@@ -351,6 +363,9 @@ internal class BoardHolder(
                 // still lagging behind the read fault. Do not resurrect it.
                 if (pendingRecord == null && settledJobOps.containsKey(id)) {
                     if (resumeJobId == id) resumeJobId = null
+                    // Mandatory 9-1: the internal suppression flag must
+                    // agree with the settled sheet state.
+                    pendingUnreadable = false
                     change { it.copy(approvalPending = false, approvalUnreadable = false) }
                     return
                 }
@@ -358,6 +373,20 @@ internal class BoardHolder(
                 if (resumeJobId == id) resumeJobId = null // nothing can be sent for it
                 change { it.copy(approvalPending = true, approvalUnreadable = true,
                     approvalNotice = "前の承認の記録を確認できないため、新しい承認と差し戻しはできません。") }
+            }
+            is PendingApprovalLoad.FailedUnsent -> {
+                // Mandatory 11: this record's save failed BEFORE any send
+                // and the store proves it was never sent. Never auto-send
+                // it, and never let it suppress the job forever either:
+                // clean it up and leave the job free for a NEW explicit
+                // user operation (approve with a fresh operation_id, or
+                // rejection) once the user chooses one.
+                store.clear(id, loaded.record.operationId)
+                if (pendingRecord?.operationId == loaded.record.operationId) pendingRecord = null
+                if (settledJobOps[id] == loaded.record.operationId) settledJobOps.remove(id)
+                pendingUnreadable = false
+                if (resumeJobId == id) resumeJobId = null
+                change { it.copy(approvalPending = false, approvalUnreadable = false) }
             }
             PendingApprovalLoad.None -> {
                 // Mandatory 6: if this holder holds a restricted record for
@@ -423,6 +452,11 @@ internal class BoardHolder(
         val store = pendingStore ?: return
         for (jobId in jobIds.distinct()) {
             val loaded = store.load(jobId)
+            if (loaded is PendingApprovalLoad.FailedUnsent) {
+                // Mandatory 11: known-unsent — clean up, never send.
+                store.clear(jobId, loaded.record.operationId)
+                continue
+            }
             if (loaded is PendingApprovalLoad.Present) {
                 // Mandatory 9: a settled operation is never resumed, even
                 // if its persistent clear is still lagging behind.
@@ -461,7 +495,7 @@ internal class BoardHolder(
                 val seq = ++detailFetchSeq
                 val fresh = call { api.detail(record.jobId) }
                 if (auth(fresh)) return@launch
-                if (seq <= detailStaleBarrier) return@launch
+                if (seq <= barrierFor(record.jobId)) return@launch
                 if (fresh !is ApiResult.Ok || fresh.value.job.id != record.jobId ||
                     fresh.value.job.project_id != projectId) return@launch
                 if (now.selected == record.jobId) {
@@ -537,7 +571,7 @@ internal class BoardHolder(
     }
 
     private suspend fun sendApproval(record: PendingApproval) {
-        val ctx = ApprovalContext(record.jobId, record.operationId)
+        val ctx = ApprovalContext(record.jobId)
         val reply = call { api.approve(record.jobId, record.operationId) }
         if (auth(reply)) return // The record stays persisted; auth loss settles nothing.
         when (reply) {
@@ -547,9 +581,10 @@ internal class BoardHolder(
                 // current detail generation, not only the send's generation
                 // (mandatory 7: a reread/reopen of the same job must not
                 // strand approvalPending=true with pendingRecord gone).
-                // Mandatory 7: every detail GET started before this
-                // settlement is now stale and must not overwrite it.
-                detailStaleBarrier = detailFetchSeq
+                // Mandatory 7/10: every detail GET for THIS job started
+                // before this settlement is now stale and must not
+                // overwrite it. Other jobs' in-flight GETs are untouched.
+                raiseBarrier(record.jobId)
                 // Mandatory 9: the outcome is settled even if the
                 // persistent clear cannot complete right now.
                 settledOps.add(record.operationId)
@@ -558,6 +593,9 @@ internal class BoardHolder(
                 restrictedOps.remove(record.operationId)
                 restrictedRecords.remove(record.jobId)
                 if (pendingRecord?.operationId == record.operationId) pendingRecord = null
+                // Mandatory 9-1: keep the internal suppression flag in
+                // sync with the settled sheet state for this job.
+                if (now.selected == record.jobId) pendingUnreadable = false
                 if (resumeJobId == record.jobId) resumeJobId = null
                 if (isSelected(ctx)) {
                     // §4-3: the validated success itself moves the sheet to
@@ -589,9 +627,16 @@ internal class BoardHolder(
                 val freshSeq = ++detailFetchSeq
                 val fresh = call { api.detail(record.jobId) }
                 if (auth(fresh)) return
-                // Mandatory 7: this refetch is part of the settlement; once
-                // applied, no GET started before it may overwrite it.
-                if (fresh is ApiResult.Ok) detailStaleBarrier = freshSeq
+                // Mandatory 7: the post-409 refetch is itself subject to
+                // ordering — if a NEWER settlement/fetch for this job has
+                // already raised the barrier past this GET, its evidence is
+                // stale: do not apply it and do not end the record on it.
+                // The barrier never retreats (raiseBarrier takes the max).
+                if (freshSeq <= barrierFor(record.jobId)) {
+                    if (isSelected(ctx)) change { it.copy(approving = false) }
+                    return
+                }
+                if (fresh is ApiResult.Ok) raiseBarrier(record.jobId, freshSeq)
                 val identity = fresh is ApiResult.Ok && fresh.value.job.id == record.jobId &&
                     fresh.value.job.project_id == projectId
                 if (identity && isTerminalJobStatus((fresh as ApiResult.Ok).value.job.status)) {
@@ -616,9 +661,14 @@ internal class BoardHolder(
                 val freshSeq = ++detailFetchSeq
                 val fresh = call { api.detail(record.jobId) }
                 if (auth(fresh)) return
-                // Mandatory 7: a GET older than this post-409 refetch must
-                // not resurrect the expired target (or re-enable approve).
-                if (fresh is ApiResult.Ok) detailStaleBarrier = freshSeq
+                // Mandatory 7: same ordering as invalid_state — a stale
+                // post-409 GET must not resurrect the expired target (or
+                // re-enable approve), and the barrier never retreats.
+                if (freshSeq <= barrierFor(record.jobId)) {
+                    if (isSelected(ctx)) change { it.copy(approving = false) }
+                    return
+                }
+                if (fresh is ApiResult.Ok) raiseBarrier(record.jobId, freshSeq)
                 val field = (fresh as? ApiResult.Ok)?.value?.job?.verified_approval_target
                 val expired = when (field) {
                     ApprovalTargetField.ExplicitNull -> true
@@ -668,9 +718,10 @@ internal class BoardHolder(
                 if (isSelected(ctx)) {
                     change { it.copy(approving = false,
                         approvalNotice = "条件が変わったため承認できませんでした。元の会話で確認してください。") }
-                    // Mandatory 7: GETs started before this settlement are
-                    // stale; the refetch below starts after the barrier.
-                    detailStaleBarrier = detailFetchSeq
+                    // Mandatory 7: GETs for this job started before this
+                    // settlement are stale; the refetch below starts after
+                    // the barrier.
+                    raiseBarrier(record.jobId)
                     val token = detailGeneration
                     readDetail(record.jobId, token)
                 }
@@ -695,11 +746,27 @@ internal class BoardHolder(
                 // (sidecar), which survives holder recreation and process
                 // restarts and revives the record as restricted even when
                 // the main file was lost during the failed update.
-                val restrictionSaved = (pendingStore?.save(restricted) ?: false) ||
-                    (pendingStore?.markRestricted(restricted) ?: false)
+                // Mandatory 6-2: save() may already have persisted the
+                // restriction through the sidecar even when it reports
+                // failure — verify with a load BEFORE calling
+                // markRestricted again, so an already-durable restriction
+                // is never rewritten (a rewrite during a continuing fault
+                // could destroy the only durable copy).
+                val store = pendingStore
+                val restrictionSaved = when {
+                    store == null -> false
+                    store.save(restricted) -> true
+                    else -> {
+                        val loaded = store.load(record.jobId)
+                        (loaded is PendingApprovalLoad.Present &&
+                            loaded.record.operationId == record.operationId &&
+                            loaded.record.stateCheckOnly) ||
+                            store.markRestricted(restricted)
+                    }
+                }
                 if (pendingRecord?.operationId == record.operationId) pendingRecord = restricted
                 if (isSelected(ctx)) {
-                    detailStaleBarrier = detailFetchSeq
+                    raiseBarrier(record.jobId)
                     change { it.copy(approving = false,
                         approvalNotice = if (restrictionSaved)
                             "承認の状態が一致しませんでした。新しい承認は送信していません。最新の状態を確認してください。"
@@ -725,6 +792,14 @@ internal class BoardHolder(
         // lags; the store's tombstone covers other holders/processes.
         settledOps.add(record.operationId)
         settledJobOps[record.jobId] = record.operationId
+        // Mandatory 9-1: if a refetch during the in-flight POST marked this
+        // job's record unreadable internally, settling the record must
+        // clear that internal suppression too — otherwise the sheet shows
+        // rejection enabled while perform() silently refuses it.
+        if (pendingUnreadable &&
+            (now.selected == record.jobId || pendingRecord?.jobId == record.jobId)) {
+            pendingUnreadable = false
+        }
         pendingStore?.clear(record.jobId, record.operationId)
         restrictedOps.remove(record.operationId)
         if (restrictedRecords[record.jobId]?.operationId == record.operationId) {

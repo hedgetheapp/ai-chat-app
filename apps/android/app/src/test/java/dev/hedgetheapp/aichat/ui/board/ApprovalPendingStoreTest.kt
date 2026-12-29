@@ -123,8 +123,11 @@ class ApprovalPendingStoreTest {
         // Mandatory 5 regression, the exact remaining combination: rename
         // succeeds, the read-back shows DIFFERENT bytes, and the delete
         // fails. save() reports failure, so the record must never load as
-        // Present (sendable) afterwards — the file is neutralized in place
-        // and reads back as Unreadable (suppression only).
+        // Present (sendable) afterwards. Mandatory 11: it is not merely
+        // Unreadable either — the durable failed-save marker (written
+        // BEFORE the rename) classifies it as FailedUnsent: known to have
+        // never been sent, so it cannot be auto-sent, yet it does not
+        // suppress the job forever.
         val dir = tmp.newFolder()
         var mainReads = 0
         val s = FileApprovalPendingStore(dir, "scope",
@@ -136,11 +139,49 @@ class ApprovalPendingStoreTest {
                 } else f.readBytes()
             },
             deleteOp = { false }) // every delete fails
-        assertFalse(s.save(PendingApproval("job1", "op1", "doc1", 3)))
+        val record = PendingApproval("job1", "op1", "doc1", 3)
+        assertFalse(s.save(record))
         val loaded = FileApprovalPendingStore(dir, "scope").load("job1")
         assertTrue("a failed save must not leave a sendable record, was $loaded",
             loaded !is PendingApprovalLoad.Present)
-        assertEquals(PendingApprovalLoad.Unreadable, loaded)
+        assertEquals(PendingApprovalLoad.FailedUnsent(record), loaded)
+    }
+
+    @Test fun contentMismatchWithEveryInvalidationFailingStillNeverSendable() {
+        // Mandatory 5, round-4 combination: after the content mismatch the
+        // delete fails, the direct overwrite cannot help (deletion seam
+        // refuses and later renames are refused too), and only then do
+        // reads recover. The guarantee must come from the save procedure
+        // itself (the pre-publish failed-save marker), not from any
+        // post-publish cleanup succeeding.
+        val dir = tmp.newFolder()
+        var renames = 0
+        var mainReads = 0
+        val s = FileApprovalPendingStore(dir, "scope",
+            renameOp = { from, to ->
+                renames++
+                if (renames == 1) from.renameTo(to) else false // only the publish rename works
+            },
+            readOp = { f ->
+                if (!f.path.endsWith(".new")) {
+                    mainReads++
+                    if (mainReads == 1) byteArrayOf(7, 7) // mismatching read-back
+                    else f.readBytes()
+                } else f.readBytes()
+            },
+            deleteOp = { false }) // every delete fails
+        val record = PendingApproval("job1", "op1", "doc1", 3)
+        assertFalse(s.save(record))
+        // Reads have recovered; a fresh store instance (new holder/process)
+        // must still never see a sendable record for the failed save.
+        val fresh = FileApprovalPendingStore(dir, "scope")
+        val loaded = fresh.load("job1")
+        assertTrue("failed save left a sendable record: $loaded",
+            loaded !is PendingApprovalLoad.Present)
+        assertEquals(PendingApprovalLoad.FailedUnsent(record), loaded)
+        // And the known-unsent record can be cleaned up explicitly.
+        assertTrue(fresh.clear("job1", "op1"))
+        assertEquals(PendingApprovalLoad.None, fresh.load("job1"))
     }
 
     @Test fun clearDuringReadFaultLeavesTombstoneSoSettledOperationStaysSettled() {
@@ -181,18 +222,146 @@ class ApprovalPendingStoreTest {
     }
 
     @Test fun failedRestrictedSaveStillLoadsRestrictedInAFreshStore() {
-        // Mandatory 6: the restricted record's own save fails (rename
+        // Mandatory 6: the restricted record's main write fails (rename
         // refused), yet a fresh store instance — a new holder or a new
         // process — still loads the record as state-check-only because
-        // save() persisted the restriction sidecar first.
+        // save() persisted the restriction sidecar first. The sidecar is a
+        // full durable copy of the restricted record, so the save's
+        // contract (record durably stored) is met through it and save()
+        // reports success; the restriction is not re-written afterwards.
         val dir = tmp.newFolder()
         val original = PendingApproval("job1", "op1", "doc1", 3)
         assertTrue(store(dir).save(original))
         val failing = FileApprovalPendingStore(dir, "scope", renameOp = { _, _ -> false })
-        assertFalse(failing.save(original.copy(stateCheckOnly = true)))
+        assertTrue(failing.save(original.copy(stateCheckOnly = true)))
         assertEquals(
             PendingApprovalLoad.Present(original.copy(stateCheckOnly = true)),
             store(dir).load("job1"))
+    }
+
+    @Test fun sidecarReadFailureNeverReturnsAResendableRecord() {
+        // Mandatory 6-1 regression: the main record is intact and the
+        // restriction sidecar EXISTS, but reading the sidecar alone fails
+        // in a fresh store instance. Absence and read failure are different
+        // facts: with the restriction state unknown, load() must not hand
+        // back the resendable original — it stays suppressed (Unreadable).
+        val dir = tmp.newFolder()
+        val original = PendingApproval("job1", "op1", "doc1", 3)
+        assertTrue(store(dir).save(original))
+        assertTrue(store(dir).markRestricted(original))
+        val faulty = FileApprovalPendingStore(dir, "scope", readOp = { f ->
+            if (f.path.endsWith(".restricted")) throw java.io.IOException("sidecar read fault")
+            f.readBytes()
+        })
+        assertEquals(PendingApprovalLoad.Unreadable, faulty.load("job1"))
+        // Once the fault clears, the restriction is still there.
+        assertEquals(
+            PendingApprovalLoad.Present(original.copy(stateCheckOnly = true)),
+            store(dir).load("job1"))
+    }
+
+    @Test fun bothRestrictionSavePathsFailingKeepsSuppression() {
+        // Mandatory 6 regression: BOTH restriction save paths fail — the
+        // main rename is refused and the sidecar location is unusable (a
+        // directory sits there, so the atomic replace and the direct write
+        // both fail). The original record must not come back resendable in
+        // a fresh store: the unreadable sidecar keeps it suppressed.
+        val dir = tmp.newFolder()
+        val original = PendingApproval("job1", "op1", "doc1", 3)
+        assertTrue(store(dir).save(original))
+        val sidecarPath = File(store(dir).fileFor("job1").path + ".restricted")
+        assertTrue(sidecarPath.mkdir())
+        val failing = FileApprovalPendingStore(dir, "scope", renameOp = { _, _ -> false })
+        assertFalse(failing.save(original.copy(stateCheckOnly = true)))
+        assertFalse(failing.markRestricted(original))
+        assertEquals(PendingApprovalLoad.Unreadable, store(dir).load("job1"))
+    }
+
+    @Test fun corruptMainFileDoesNotHideAValidSidecar() {
+        // Mandatory 6-3 regression: the main file is the corrupted
+        // neutralized remnant of a failed restriction update, while the
+        // sidecar holds a valid restricted record. load() must use the
+        // sidecar (state reconciliation stays possible), not Unreadable.
+        val dir = tmp.newFolder()
+        val s = store(dir)
+        val original = PendingApproval("job1", "op1", "doc1", 3)
+        assertTrue(s.save(original))
+        assertTrue(s.markRestricted(original))
+        s.fileFor("job1").writeBytes(byteArrayOf(0)) // corrupted main file
+        assertEquals(
+            PendingApprovalLoad.Present(original.copy(stateCheckOnly = true)),
+            store(dir).load("job1"))
+    }
+
+    @Test fun tombstoneIsKeptUntilTheMainDeletionIsConfirmed() {
+        // Mandatory 9 regression: clear() during a read fault leaves a
+        // tombstone. On recovery, the first load sees the tombstone but the
+        // main deletion FAILS while other deletions would succeed — the
+        // tombstone must survive that load, so a SECOND load (fresh store,
+        // modelling a new holder) still reads the operation as settled
+        // instead of resurrecting it as Present.
+        val dir = tmp.newFolder()
+        var fault = false
+        val faulty = FileApprovalPendingStore(dir, "scope", readOp = { f ->
+            if (fault && !f.path.endsWith(".new") && !f.path.endsWith(".cleared") &&
+                !f.path.endsWith(".restricted") && !f.path.endsWith(".failed")) {
+                throw java.io.IOException("read fault")
+            }
+            f.readBytes()
+        })
+        val record = PendingApproval("job1", "op1", "doc1", 3)
+        assertTrue(faulty.save(record))
+        fault = true
+        assertTrue(faulty.clear("job1", "op1")) // tombstone written despite the fault
+        fault = false
+        val mainPath = faulty.fileFor("job1")
+        val clearedPath = File(mainPath.path + ".cleared")
+        assertTrue(clearedPath.exists())
+        val deleteFailsForMain = FileApprovalPendingStore(dir, "scope",
+            deleteOp = { f -> if (f == mainPath) false else f.delete() })
+        assertEquals(PendingApprovalLoad.None, deleteFailsForMain.load("job1"))
+        assertTrue("tombstone must survive until the main deletion is confirmed",
+            clearedPath.exists())
+        assertTrue(mainPath.exists())
+        // A new holder/store now confirms the deletion and settles for good.
+        assertEquals(PendingApprovalLoad.None, store(dir).load("job1"))
+        assertFalse(mainPath.exists())
+        assertEquals(PendingApprovalLoad.None, store(dir).load("job1"))
+    }
+
+    @Test fun clearedMarkerReadFailureIsNotAbsence() {
+        // Mandatory 9: a tombstone that exists but cannot be read right
+        // now must not be treated as "no tombstone" — the record stays
+        // suppressed (Unreadable) instead of coming back resendable, and
+        // recovers to the settled reading once reads work again.
+        val dir = tmp.newFolder()
+        val s = store(dir)
+        val record = PendingApproval("job1", "op1", "doc1", 3)
+        assertTrue(s.save(record))
+        File(s.fileFor("job1").path + ".cleared").writeBytes("op1".toByteArray())
+        val faulty = FileApprovalPendingStore(dir, "scope", readOp = { f ->
+            if (f.path.endsWith(".cleared")) throw java.io.IOException("marker read fault")
+            f.readBytes()
+        })
+        assertEquals(PendingApprovalLoad.Unreadable, faulty.load("job1"))
+        assertEquals(PendingApprovalLoad.None, store(dir).load("job1"))
+    }
+
+    @Test fun tombstoneForADifferentOperationDoesNotEraseTheRecord() {
+        // Review follow-up: a leftover tombstone naming operation A must
+        // not erase (or restrict) operation B's record, and B's sidecar
+        // must survive a load that merely observes A's tombstone.
+        val dir = tmp.newFolder()
+        val s = store(dir)
+        val recordB = PendingApproval("job1", "opB", "doc1", 3)
+        assertTrue(s.save(recordB))
+        assertTrue(s.markRestricted(recordB))
+        File(s.fileFor("job1").path + ".cleared").writeBytes("opA".toByteArray())
+        assertEquals(
+            PendingApprovalLoad.Present(recordB.copy(stateCheckOnly = true)),
+            s.load("job1"))
+        assertTrue(s.fileFor("job1").exists())
+        assertTrue(File(s.fileFor("job1").path + ".restricted").exists())
     }
 
     @Test fun corruptTempContentFailsTheSaveWithoutTouchingTheMainFile() {
