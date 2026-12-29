@@ -6,6 +6,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import type { ConversationDetail } from "../conversation/types";
 import type { OutboxEntry } from "../lib/outbox/types";
 import { blockedQueue, confirmEmptyTail } from "./api";
+import { loadPendingBoardRefreshes, savePendingBoardRefresh } from "./approval-unconfirmed";
 import { BoardView, Commander, localStatusLabel } from "./board-view";
 import { Consumption, representative } from "./job-detail";
 import { buildLanding, navigationTo, watchDestination } from "./landing";
@@ -1899,5 +1900,35 @@ it("BT-R4 projects only the selected member's display name and actual phase (old
     expect(ui.el.innerHTML).not.toMatch(/公開先Ａ|not-public|現在工程：実行中/);
   } finally {
     ui.close();
+  }
+});
+
+it("pays a persisted U-28 board refresh debt for a displayed job (review item 7)", async () => {
+  window.localStorage.clear();
+  const store = new BoardStore("p");
+  const request = vi.fn(async (path: string) =>
+    String(path).endsWith("/board")
+      ? Response.json(board)
+      : Response.json({ conversations: [], assignments: [], members: [] }),
+  );
+  vi.stubGlobal("fetch", request);
+  const boardGets = () =>
+    request.mock.calls.filter((call) => String(call[0]).endsWith("/board")).length;
+  const stop = store.start();
+  try {
+    await vi.waitFor(() => expect(store.snapshot().data).not.toBeNull());
+    const before = boardGets();
+    expect(before).toBeGreaterThan(0);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    // A confirmed approval success for job "j" could not be addressed to a
+    // project at success time (old record without project_id, the detail
+    // already closed): the debt was persisted instead of being held in the
+    // detail component. The board store pays it from its own loaded data.
+    savePendingBoardRefresh("j");
+    await vi.waitFor(() => expect(boardGets()).toBe(before + 1));
+    expect(loadPendingBoardRefreshes()).toEqual([]);
+  } finally {
+    stop();
+    window.localStorage.clear();
   }
 });

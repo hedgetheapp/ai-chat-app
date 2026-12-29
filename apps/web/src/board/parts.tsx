@@ -73,12 +73,19 @@ export function Status({
       />
     );
   }
+  // §4-3 (review item 5): a status confirmed terminal on the item itself
+  // (e.g. an approval success confirmed by the API response, applied to the
+  // displayed job) must not be rolled back to a non-terminal state by a
+  // stale operation override left over from an earlier action.
+  const terminal = (status: string) =>
+    status === "completed" || status === "cancelled" || status === "failed";
   const override =
     operation &&
     operation.state !== "sending" &&
     operation.state !== "refused" &&
     operation.state !== "unknown" &&
-    operation.status !== item.status;
+    operation.status !== item.status &&
+    !(terminal(item.status) && !terminal(operation.status));
   if (override) {
     const current = getJobStatusPresentation(operation.status);
     return (

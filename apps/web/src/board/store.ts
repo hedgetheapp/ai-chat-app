@@ -11,6 +11,11 @@ import {
   PageConflict,
 } from "./api";
 import {
+  clearPendingBoardRefresh,
+  loadPendingBoardRefreshes,
+  subscribeUnconfirmedApprovals,
+} from "./approval-unconfirmed";
+import {
   type Board,
   type Card,
   type Column,
@@ -571,6 +576,11 @@ export class BoardStore {
     const unsubscribe = this.operations.observeResults((project) => {
       if (project === this.project && !document.hidden) void this.refresh();
     });
+    // §4-3 (review item 7): a confirmed approval success whose project was
+    // unknown (old record, detail already closed) leaves a persisted board
+    // refresh debt. Pay it from the board's own loaded data — independent
+    // of the detail component's lifetime.
+    const unsubscribeDebts = subscribeUnconfirmedApprovals(() => this.payBoardRefreshDebts());
     document.addEventListener("visibilitychange", restore);
     window.addEventListener("online", restore);
     restore();
@@ -582,10 +592,29 @@ export class BoardStore {
       this.inflight.clear();
       this.directory?.abort();
       unsubscribe();
+      unsubscribeDebts();
       document.removeEventListener("visibilitychange", restore);
       window.removeEventListener("online", restore);
     };
   };
+
+  // Discharges persisted board-refresh debts for jobs this board displays.
+  // A load received at/after the success already reflects it (or a later
+  // state), so the debt simply ends; older displayed data is refreshed.
+  private payBoardRefreshDebts() {
+    const data = this.state.data;
+    if (!data || !this.running) return;
+    const jobs = new Set(
+      cardsOf(data)
+        .filter((card) => card.card_type === "job")
+        .map((card) => card.card_key),
+    );
+    for (const debt of loadPendingBoardRefreshes()) {
+      if (!jobs.has(debt.job_id)) continue;
+      clearPendingBoardRefresh(debt.job_id);
+      if (this.state.received < debt.at && !document.hidden) void this.refresh();
+    }
+  }
 
   loadDirectory = async () => {
     this.directory?.abort();
@@ -820,6 +849,7 @@ export class BoardStore {
     pos.index = selectedIndex(data.columns, pos.id, pos.index);
     pos.id = data.columns[pos.index]?.member_id ?? null;
     this.update({ data, pages, loading: false, received, error: false });
+    this.payBoardRefreshDebts();
     this.schedule();
     const started = reads.map((read) => read());
     if (conflict && repair) return this.load(false);

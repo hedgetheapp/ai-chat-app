@@ -37,6 +37,7 @@ export type UnconfirmedApproval = {
 const keyFor = (jobId: string) => `ai-chat-app:u28:unconfirmed-approval:${jobId}`;
 const KEY_PREFIX = "ai-chat-app:u28:unconfirmed-approval:";
 const RESOLUTION_KEY_PREFIX = "ai-chat-app:u28:approval-resolution:";
+const BOARD_DEBT_KEY_PREFIX = "ai-chat-app:u28:pending-board-refresh:";
 const LOCK_PREFIX = "ai-chat-app:u28:unconfirmed-approval-lock:";
 
 function storage(): Storage | null {
@@ -119,7 +120,8 @@ if (typeof window !== "undefined") {
     if (
       event.key === null ||
       event.key.startsWith(KEY_PREFIX) ||
-      event.key.startsWith(RESOLUTION_KEY_PREFIX)
+      event.key.startsWith(RESOLUTION_KEY_PREFIX) ||
+      event.key.startsWith(BOARD_DEBT_KEY_PREFIX)
     )
       notifyUnconfirmedChanged();
   });
@@ -183,17 +185,26 @@ export async function saveUnconfirmedApproval(record: UnconfirmedApproval): Prom
   const store = storage();
   if (!store) return false;
   let changed = false;
-  const saved = await withUnconfirmedApprovalLock(record.job_id, () => {
-    const existing = loadUnconfirmedApproval(record.job_id);
-    if (existing && existing.operation_id !== record.operation_id) return false;
-    try {
-      store.setItem(keyFor(record.job_id), JSON.stringify(record));
-    } catch {
-      return false;
-    }
-    changed = !existing || existing.operation_id !== record.operation_id;
-    return true;
-  });
+  let saved: boolean;
+  try {
+    saved = await withUnconfirmedApprovalLock(record.job_id, () => {
+      const existing = loadUnconfirmedApproval(record.job_id);
+      if (existing && existing.operation_id !== record.operation_id) return false;
+      try {
+        store.setItem(keyFor(record.job_id), JSON.stringify(record));
+      } catch {
+        return false;
+      }
+      changed = !existing || existing.operation_id !== record.operation_id;
+      return true;
+    });
+  } catch {
+    // Review item 8: the Web Locks request itself can be rejected (e.g.
+    // SecurityError when the lock manager is unavailable). That is a plain
+    // persistence failure — the caller must not send (§4-2) and shows the
+    // existing save-failure message — never an unhandled rejection.
+    return false;
+  }
   if (saved && changed) notifyUnconfirmedChanged();
   return saved;
 }
@@ -212,20 +223,29 @@ export async function clearUnconfirmedApproval(
 ): Promise<boolean> {
   const store = storage();
   if (!store) return false;
-  const removed = await withUnconfirmedApprovalLock(jobId, () => {
-    if (operationId !== undefined) {
-      const existing = loadUnconfirmedApproval(jobId);
-      if (!existing || existing.operation_id !== operationId) return false;
-    }
-    try {
-      store.removeItem(keyFor(jobId));
-    } catch {
-      // A failed removal leaves the record for a later resend; it must not
-      // turn a confirmed outcome into an error.
-      return false;
-    }
-    return true;
-  });
+  let removed: boolean;
+  try {
+    removed = await withUnconfirmedApprovalLock(jobId, () => {
+      if (operationId !== undefined) {
+        const existing = loadUnconfirmedApproval(jobId);
+        if (!existing || existing.operation_id !== operationId) return false;
+      }
+      try {
+        store.removeItem(keyFor(jobId));
+      } catch {
+        // A failed removal leaves the record for a later resend; it must not
+        // turn a confirmed outcome into an error.
+        return false;
+      }
+      return true;
+    });
+  } catch {
+    // Review item 8: a rejected Web Locks request during removal leaves the
+    // record in place for a later resend. It is reported as "not removed",
+    // never thrown — a confirmed approval outcome must not be reclassified
+    // as unconfirmed because the cleanup lock could not be taken.
+    return false;
+  }
   if (removed) notifyUnconfirmedChanged();
   return removed;
 }
@@ -253,22 +273,42 @@ const RESOLUTION_KINDS: ReadonlySet<string> = new Set([
   "invalid_state",
 ]);
 
+/**
+ * Publishes a confirmed resolution for one operation. Returns true when the
+ * given resolution is the stored one afterwards.
+ *
+ * Review item 4-B: a late-arriving outcome for an OLD operation must never
+ * overwrite the confirmed result of a NEWER operation. Publication is
+ * therefore refused when a different operation's resolution is already
+ * stored — unless this operation is the one whose unconfirmed record is
+ * currently held (a genuinely newer operation superseding an older
+ * published resolution: its own record is still in storage at publish
+ * time, because publication precedes the clear). Re-publishing the same
+ * operation is idempotent and the first kind stored wins.
+ */
 export function saveApprovalResolution(
   jobId: string,
   operationId: string,
   resolution: ApprovalResolutionKind,
-): void {
+): boolean {
   const store = storage();
-  if (!store) return;
+  if (!store) return false;
+  const existing = loadApprovalResolution(jobId);
+  if (existing) {
+    if (existing.operation_id === operationId) return existing.resolution === resolution;
+    const held = loadUnconfirmedApproval(jobId);
+    if (!held || held.operation_id !== operationId) return false;
+  }
   try {
     store.setItem(
       `${RESOLUTION_KEY_PREFIX}${jobId}`,
       JSON.stringify({ job_id: jobId, operation_id: operationId, resolution }),
     );
   } catch {
-    return;
+    return false;
   }
   notifyUnconfirmedChanged();
+  return true;
 }
 
 export function loadApprovalResolution(jobId: string): SavedApprovalResolution | null {
@@ -301,4 +341,70 @@ export function loadApprovalResolution(jobId: string): SavedApprovalResolution |
   } catch {
     return null;
   }
+}
+
+// ---------------------------------------------------------------------------
+// Pending board refresh debts (§4-3, review item 7): a confirmed approval
+// success owes the board a re-read addressed by project. When the project
+// is not known at success time (an old record without project_id, resolved
+// after the detail that opened it has closed), the debt is persisted here
+// instead of living in a component ref, so it survives the detail's
+// unmount. The board store pays a debt when its loaded data contains the
+// job and predates the success; a load that lands after the success
+// discharges it.
+
+export type PendingBoardRefresh = { job_id: string; at: number };
+
+export function savePendingBoardRefresh(jobId: string): void {
+  const store = storage();
+  if (!store) return;
+  try {
+    store.setItem(
+      `${BOARD_DEBT_KEY_PREFIX}${jobId}`,
+      JSON.stringify({ job_id: jobId, at: Date.now() }),
+    );
+  } catch {
+    return;
+  }
+  notifyUnconfirmedChanged();
+}
+
+export function loadPendingBoardRefreshes(): PendingBoardRefresh[] {
+  const store = storage();
+  if (!store) return [];
+  const debts: PendingBoardRefresh[] = [];
+  try {
+    for (let i = 0; i < store.length; i += 1) {
+      const key = store.key(i);
+      if (!key || !key.startsWith(BOARD_DEBT_KEY_PREFIX)) continue;
+      const raw = store.getItem(key);
+      if (!raw) continue;
+      const value: unknown = JSON.parse(raw);
+      if (!value || typeof value !== "object" || Array.isArray(value)) continue;
+      const row = value as Record<string, unknown>;
+      if (
+        typeof row.job_id === "string" &&
+        row.job_id.length > 0 &&
+        key === `${BOARD_DEBT_KEY_PREFIX}${row.job_id}` &&
+        typeof row.at === "number" &&
+        Number.isFinite(row.at)
+      )
+        debts.push({ job_id: row.job_id, at: row.at });
+    }
+  } catch {
+    return debts;
+  }
+  return debts;
+}
+
+export function clearPendingBoardRefresh(jobId: string): void {
+  const store = storage();
+  if (!store) return;
+  try {
+    if (store.getItem(`${BOARD_DEBT_KEY_PREFIX}${jobId}`) === null) return;
+    store.removeItem(`${BOARD_DEBT_KEY_PREFIX}${jobId}`);
+  } catch {
+    return;
+  }
+  notifyUnconfirmedChanged();
 }

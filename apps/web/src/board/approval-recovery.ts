@@ -72,54 +72,69 @@ async function jobTerminal(rec: UnconfirmedApproval): Promise<boolean> {
 // item 4): screens that still hold the record adopt the confirmed outcome
 // from the shared resolution instead of seeing only a vanished record and
 // re-enabling approval on a stale detail.
+//
+// Review item 8: publishing and clearing are best-effort cleanup around an
+// already-confirmed server result. Neither may throw into the caller — a
+// failed clear (e.g. a rejected Web Locks request) leaves the record for a
+// later resend, but must never reclassify the confirmed success/refusal as
+// unconfirmed.
 async function finishResolution(
   rec: UnconfirmedApproval,
   resolution: ApprovalResolutionKind,
 ): Promise<void> {
-  saveApprovalResolution(rec.job_id, rec.operation_id, resolution);
-  await clearUnconfirmedApproval(rec.job_id, rec.operation_id);
+  try {
+    saveApprovalResolution(rec.job_id, rec.operation_id, resolution);
+  } catch {
+    // Sharing is best-effort; the local outcome is already confirmed.
+  }
+  try {
+    await clearUnconfirmedApproval(rec.job_id, rec.operation_id);
+  } catch {
+    // The record stays for a later resend; the outcome stays confirmed.
+  }
 }
 
 async function attemptApprovalResolution(rec: UnconfirmedApproval): Promise<ApprovalResolution> {
+  // Review item 8: the approve API call is classified on its own. The
+  // terminal bookkeeping (finishResolution) runs outside this try so a
+  // cleanup failure can never be misread as an approval failure.
+  let resolution: ApprovalResolution;
   try {
     await approveJobApi(rec.job_id, {
       operationId: rec.operation_id,
       approvalSource: "job_detail",
     });
     // (a) success, including an idempotent replay of the stored response.
-    await finishResolution(rec, "success");
-    return "success";
+    resolution = "success";
   } catch (error) {
     const { status, code } = approvalError(error);
     if (status === 409 && code !== null && ACCEPTANCE_REFUSAL_CODES.has(code)) {
       // (b) definitive refusal recorded by the server (§2.6).
-      await finishResolution(rec, "refusal");
-      return "refusal";
-    }
-    if (status === 409 && code === "approval_target_changed") {
-      if (await targetExpired(rec)) {
-        // (c) re-checked 409 plus confirmed expiry of the saved target.
-        await finishResolution(rec, "target_changed");
-        return "target_changed";
-      }
-      return "unconfirmed";
-    }
-    if (status === 409 && code === "invalid_state") {
-      if (await jobTerminal(rec)) {
-        // (d) re-checked 409 plus a confirmed terminal job state.
-        await finishResolution(rec, "invalid_state");
-        return "invalid_state";
-      }
-      return "unconfirmed";
-    }
-    if (status === 409 && code === "fingerprint_mismatch") {
+      resolution = "refusal";
+    } else if (status === 409 && code === "approval_target_changed") {
+      // (c) re-checked 409 plus confirmed expiry of the saved target.
+      resolution = (await targetExpired(rec)) ? "target_changed" : "unconfirmed";
+    } else if (status === 409 && code === "invalid_state") {
+      // (d) re-checked 409 plus a confirmed terminal job state.
+      resolution = (await jobTerminal(rec)) ? "invalid_state" : "unconfirmed";
+    } else if (status === 409 && code === "fingerprint_mismatch") {
       // Never auto-issue a new operation_id; a human judges after a state check.
-      return "fingerprint_mismatch";
+      resolution = "fingerprint_mismatch";
+    } else {
+      // Network failure, 5xx or an uninterpretable response: keep the record
+      // and the suppression; only a same-ID resend can resolve it.
+      resolution = "unconfirmed";
     }
-    // Network failure, 5xx or an uninterpretable response: keep the record
-    // and the suppression; only a same-ID resend can resolve it.
-    return "unconfirmed";
   }
+  if (
+    resolution === "success" ||
+    resolution === "refusal" ||
+    resolution === "target_changed" ||
+    resolution === "invalid_state"
+  ) {
+    await finishResolution(rec, resolution);
+  }
+  return resolution;
 }
 
 // Concurrent resends of the same record (detail + conversation + another tab
@@ -127,9 +142,7 @@ async function attemptApprovalResolution(rec: UnconfirmedApproval): Promise<Appr
 // idempotent on the server, and sharing keeps the UI state coherent.
 const inFlight = new Map<string, Promise<ApprovalResolution>>();
 
-export function resolveUnconfirmedApproval(
-  rec: UnconfirmedApproval,
-): Promise<ApprovalResolution> {
+export function resolveUnconfirmedApproval(rec: UnconfirmedApproval): Promise<ApprovalResolution> {
   const key = `${rec.job_id}:${rec.operation_id}`;
   const existing = inFlight.get(key);
   if (existing) return existing;

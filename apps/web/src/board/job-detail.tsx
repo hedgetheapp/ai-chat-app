@@ -19,14 +19,17 @@ import { useWindows } from "../windows";
 import type { WindowContentProps } from "../windows/types";
 import { fetchJobDetail } from "./api";
 import {
+  type ApprovalResolution,
   consumeOnlineRetry,
   reserveOnlineRetry,
   resolveUnconfirmedApproval,
-  type ApprovalResolution,
 } from "./approval-recovery";
 import {
+  clearPendingBoardRefresh,
   loadApprovalResolution,
+  loadPendingBoardRefreshes,
   loadUnconfirmedApproval,
+  savePendingBoardRefresh,
   saveUnconfirmedApproval,
   subscribeUnconfirmedApprovals,
   type UnconfirmedApproval,
@@ -238,7 +241,13 @@ function JobBody({
   // unconfirmed record must stay resolvable even when the job has already
   // reached a terminal state, and its confirmed outcome must stay visible
   // after the waiting-only components unmount.
-  const approval = useApprovalRecovery(route.id, operations, projectRef, detailRefreshRef, received);
+  const approval = useApprovalRecovery(
+    route.id,
+    operations,
+    projectRef,
+    detailRefreshRef,
+    received,
+  );
   const operation = useSyncExternalStore(
     subscribeOperation,
     () => operationFor(route.id),
@@ -301,15 +310,24 @@ function JobBody({
   }, [detail, operation]);
 
   if (!detail) {
+    // §4-3 (review item 5): an approval outcome already confirmed by the
+    // recovery (e.g. an auto-recovery that succeeded before the first
+    // detail read, which then failed) stays visible even though there is
+    // no detail to render yet — the early return must not erase it.
+    const confirmed = approval.outcome === "approved" && <p role="status">承認しました</p>;
     return error ? (
       <div role="alert">
         ジョブ詳細を取得できませんでした
+        {confirmed}
         <Button size="sm" onClick={retry}>
           再取得
         </Button>
       </div>
     ) : (
-      <p role="status">ジョブ詳細を取得中</p>
+      <>
+        <p role="status">ジョブ詳細を取得中</p>
+        {confirmed}
+      </>
     );
   }
   const { job, conversation, execution_session: session } = detail;
@@ -1056,7 +1074,15 @@ export function useApprovalRecovery(
   const live = useRef(false);
   const attempted = useRef(new Set<string>());
   const recordRef = useRef<UnconfirmedApproval | null>(null);
-  const appliedResolution = useRef<string | null>(null);
+  // Operation IDs whose confirmed resolution this screen has already
+  // applied (review item 4 / optional item A): applying is idempotent per
+  // operation, and a different operation's shared resolution is the only
+  // thing that may supersede what is shown.
+  const appliedOps = useRef(new Set<string>());
+  // The last record this screen itself attempted, kept after the record
+  // disappears from storage so a late shared resolution for that very
+  // operation can still be adopted (review item 4-A).
+  const lastAttempted = useRef<UnconfirmedApproval | null>(null);
   const externalPendingSince = useRef<number | null>(null);
   // §4-3 (review item 7): a success whose project is not known yet (the
   // first detail read has not landed) owes the board a refresh; it is paid
@@ -1114,39 +1140,104 @@ export function useApprovalRecovery(
     handleResultRef.current = handleResult;
   });
 
+  // §4-3 (review item 7): a confirmed success owes the board a re-read,
+  // triggered by the success itself — not by the detail re-read and not by
+  // this detail still being open. Address it with the project from the
+  // detail if known, else with the project saved in the record at send
+  // time. If neither is known (an old record without project_id), the debt
+  // is persisted so the board store can pay it from its own loaded data,
+  // independent of this component's lifetime; while this detail stays
+  // mounted it is also paid below as soon as the project becomes known.
+  const notifyBoardSuccess = (rec: UnconfirmedApproval | null) => {
+    const projectId = projectRef.current ?? rec?.project_id ?? null;
+    if (projectId) operations.recheck(projectId, jobId, true);
+    else {
+      pendingBoardProject.current = true;
+      savePendingBoardRefresh(jobId);
+    }
+  };
+
+  // One place that applies a confirmed resolution to this screen, for this
+  // screen's own attempts and for resolutions other screens shared alike.
+  // - Idempotent per operation (optional item A): a resolution this screen
+  //   published itself is not applied a second time when the subscription
+  //   observes it, so the detail is not re-read twice for one outcome.
+  // - Review item 4-B: when a *different* operation's resolution is the
+  //   shared current one, this (older) operation's late outcome never
+  //   overwrites it — the shared one is adopted instead.
+  // The board notification runs even after unmount; the UI update only
+  // while this screen is live.
+  const applyResolution = (
+    operationId: string,
+    result: ApprovalResolution,
+    rec: UnconfirmedApproval | null,
+  ) => {
+    if (
+      result !== "success" &&
+      result !== "refusal" &&
+      result !== "target_changed" &&
+      result !== "invalid_state"
+    )
+      return;
+    const shared = loadApprovalResolution(jobId);
+    if (shared && shared.operation_id !== operationId) {
+      applyResolutionRef.current(shared.operation_id, shared.resolution, null);
+      return;
+    }
+    if (appliedOps.current.has(operationId)) return;
+    appliedOps.current.add(operationId);
+    if (result === "success") notifyBoardSuccess(rec);
+    if (live.current) handleResultRef.current(result);
+  };
+  const applyResolutionRef = useRef(applyResolution);
+  useLayoutEffect(() => {
+    applyResolutionRef.current = applyResolution;
+  });
+
   const attempt = async (rec: UnconfirmedApproval) => {
     if (inFlight.current) return;
     inFlight.current = true;
+    lastAttempted.current = rec;
     if (live.current) {
       setSending(true);
       setMessage("");
     }
     try {
       const result = await resolveUnconfirmedApproval(rec);
-      if (result === "success") {
-        // §4-3: the board re-read is triggered by the success itself, not by
-        // the detail re-read, and must not depend on this detail still being
-        // open — the drawer may have been closed before the response arrived.
-        // Address it with the project from the detail if known, else with
-        // the project saved in the record at send time (review item 7: an
-        // auto-recovery on revisit can succeed before the first detail
-        // read lands). If neither is known yet, the debt is recorded and
-        // paid when the project becomes known below.
-        const projectId = projectRef.current ?? rec.project_id ?? null;
-        if (projectId) operations.recheck(projectId, jobId, true);
-        else pendingBoardProject.current = true;
-      }
-      if (!live.current) return;
-      if (
+      const terminal =
         result === "success" ||
         result === "refusal" ||
         result === "target_changed" ||
-        result === "invalid_state"
-      ) {
-        appliedResolution.current = rec.operation_id;
-      }
+        result === "invalid_state";
+      if (terminal) applyResolutionRef.current(rec.operation_id, result, rec);
+      if (!live.current) return;
       setRecord(loadUnconfirmedApproval(jobId));
-      handleResult(result);
+      if (terminal) return;
+      if (result === "fingerprint_mismatch") {
+        handleResult(result);
+        return;
+      }
+      // Review item 4-A: this screen's own resend ended unconfirmed, but
+      // another screen may have resolved the same operation in the
+      // meantime and this attempt's storage re-read simply observed the
+      // record's disappearance. Reconcile against the shared resolution
+      // for the attempted operation before treating the vanished record
+      // as a fresh start: adopt the confirmed outcome when one is shared,
+      // and keep new approvals suppressed while none is.
+      const current = loadUnconfirmedApproval(jobId);
+      const shared = loadApprovalResolution(jobId);
+      if (shared && shared.operation_id === rec.operation_id) {
+        applyResolutionRef.current(rec.operation_id, shared.resolution, rec);
+      } else if (!current && shared) {
+        applyResolutionRef.current(shared.operation_id, shared.resolution, null);
+      } else if (!current) {
+        externalPendingSince.current = Date.now();
+        setExternalPending(true);
+        setMessage("他の画面で承認結果が確定しました。最新の状態を確認しています。");
+        detailRefreshRef.current();
+      } else {
+        handleResult(result);
+      }
     } finally {
       inFlight.current = false;
       if (live.current) setSending(false);
@@ -1165,12 +1256,17 @@ export function useApprovalRecovery(
   });
 
   // Pay the deferred board refresh (review item 7) as soon as the project
-  // is known while this detail is mounted.
+  // is known while this detail is mounted. The debt is also persisted, so
+  // the board store can pay it even after this detail has closed.
   useEffect(() => {
-    if (pendingBoardProject.current && projectRef.current) {
-      pendingBoardProject.current = false;
-      operations.recheck(projectRef.current, jobId, true);
-    }
+    if (!projectRef.current) return;
+    const owed =
+      pendingBoardProject.current ||
+      loadPendingBoardRefreshes().some((debt) => debt.job_id === jobId);
+    if (!owed) return;
+    pendingBoardProject.current = false;
+    clearPendingBoardRefresh(jobId);
+    operations.recheck(projectRef.current, jobId, true);
   });
 
   // Keep the local record in step with saves/clears from other screens or
@@ -1180,16 +1276,19 @@ export function useApprovalRecovery(
       subscribeUnconfirmedApprovals(() => {
         const current = loadUnconfirmedApproval(jobId);
         const held = recordRef.current;
-        if (held && appliedResolution.current !== held.operation_id) {
+        // The operation this screen is concerned with: the record it still
+        // holds, or — after that record vanished before the notification
+        // was processed (review item 4-A) — the one it last attempted.
+        const knownOp = held?.operation_id ?? lastAttempted.current?.operation_id ?? null;
+        if (knownOp && !appliedOps.current.has(knownOp)) {
           // A resolution another screen confirmed for this very record is
           // shared ahead of the clear: adopt the outcome itself, so this
           // screen never treats the vanished record as a fresh start and
           // re-enables approval on its stale waiting_approval detail.
           const shared = loadApprovalResolution(jobId);
-          if (shared && shared.operation_id === held.operation_id) {
-            appliedResolution.current = held.operation_id;
-            handleResultRef.current(shared.resolution);
-          } else if (!current) {
+          if (shared && shared.operation_id === knownOp) {
+            applyResolutionRef.current(knownOp, shared.resolution, held ?? lastAttempted.current);
+          } else if (!current && held) {
             // Cleared without a shared outcome: suppress new approvals
             // until this screen's own detail re-read lands.
             externalPendingSince.current = Date.now();
@@ -1197,10 +1296,18 @@ export function useApprovalRecovery(
             setMessage("他の画面で承認結果が確定しました。最新の状態を確認しています。");
             detailRefreshRef.current();
           }
+        } else if (!current && !held && lastAttempted.current) {
+          // Review item 4-B (subscription side): this screen attempted an
+          // operation, holds nothing now, and has applied nothing yet —
+          // a shared resolution for a newer operation may have landed
+          // while its own attempt was still in flight. Adopt it rather
+          // than letting the older attempt's late outcome win.
+          const shared = loadApprovalResolution(jobId);
+          if (shared && !appliedOps.current.has(shared.operation_id)) {
+            applyResolutionRef.current(shared.operation_id, shared.resolution, null);
+          }
         }
-        setRecord((prev) =>
-          prev?.operation_id === current?.operation_id ? prev : current,
-        );
+        setRecord((prev) => (prev?.operation_id === current?.operation_id ? prev : current));
       }),
     [jobId],
   );
@@ -1315,14 +1422,14 @@ export function ApprovalActions({
       : blocked
         ? "他の画面で承認結果が確定しました。最新の状態が表示されるまで、承認はできません。"
         : record
-        ? "承認結果が未確認のため、新しい承認とこの画面からの差し戻しはできません。「承認結果を再確認」で同じ操作を再送できます。"
-        : targetGone
-          ? "承認対象が変わっています。最新の対象を確認し、承認できない場合は元の会話で『却下』を選んでから再依頼してください。"
-          : canApprove
-            ? "検証済みの対象を確認できます。承認はこの依頼に対する後続作業の受付です。"
-            : canVisit
-              ? "承認対象を確認できないため、ここでは承認できません。元の会話で依頼内容を確認し、必要なら『却下』を選んでから再依頼してください。会話で返信しても承認待ちは解消されません。"
-              : "承認対象を確認できず、元の会話のリンクも未確認です。";
+          ? "承認結果が未確認のため、新しい承認とこの画面からの差し戻しはできません。「承認結果を再確認」で同じ操作を再送できます。"
+          : targetGone
+            ? "承認対象が変わっています。最新の対象を確認し、承認できない場合は元の会話で『却下』を選んでから再依頼してください。"
+            : canApprove
+              ? "検証済みの対象を確認できます。承認はこの依頼に対する後続作業の受付です。"
+              : canVisit
+                ? "承認対象を確認できないため、ここでは承認できません。元の会話で依頼内容を確認し、必要なら『却下』を選んでから再依頼してください。会話で返信しても承認待ちは解消されません。"
+                : "承認対象を確認できず、元の会話のリンクも未確認です。";
   return (
     <>
       <p id={hint} className="w-full text-xs text-muted-foreground">
