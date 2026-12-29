@@ -79,6 +79,9 @@ internal data class MembersSettingsState(
     val error: String? = null,
     val saving: Boolean = false,
     val expired: Boolean = false,
+    // A write whose outcome could not be confirmed may already be committed.
+    // Re-sends stay held until a full refresh verifies the latest state.
+    val writeUncertain: Boolean = false,
 )
 
 internal class MembersSettingsHolder(
@@ -104,9 +107,9 @@ internal class MembersSettingsHolder(
         }
 
     private fun auth(result: ApiResult<*>): Boolean {
-        if (result is ApiResult.Err &&
-            (result.kind == HttpKind.AUTH_REQUIRED || result.kind == HttpKind.FORBIDDEN)
-        ) {
+        // Only 401 ends the session. A 403 (e.g. Cloudflare Access denial) is a
+        // plain error: the session may still be valid and re-login cannot fix it.
+        if (result is ApiResult.Err && result.kind == HttpKind.AUTH_REQUIRED) {
             if (!state.value.expired) {
                 generation++
                 change {
@@ -122,6 +125,12 @@ internal class MembersSettingsHolder(
             return true
         }
         return state.value.expired
+    }
+
+    private fun noteWriteResult(result: ApiResult<*>) {
+        if (result is ApiResult.Err && isUncertainWriteError(result)) {
+            change { it.copy(writeUncertain = true) }
+        }
     }
 
     fun refresh(onLoaded: (() -> Unit)? = null) {
@@ -154,6 +163,8 @@ internal class MembersSettingsHolder(
                     loading = false,
                     loaded = true,
                     error = null,
+                    // The latest state has been verified, so held re-sends clear.
+                    writeUncertain = false,
                 )
             }
             onLoaded?.invoke()
@@ -165,15 +176,26 @@ internal class MembersSettingsHolder(
         body: JsonObject,
         onResult: (ApiResult<MemberDto>) -> Unit,
     ) {
-        if (state.value.saving || state.value.expired) return
+        if (state.value.saving || state.value.expired || state.value.writeUncertain) return
         change { it.copy(saving = true) }
         scope.launch {
             val result = if (existing == null) {
                 call { api.createMember(body) }
             } else {
-                call { api.updateMember(existing.id, body) }
+                // Re-read the member right before saving and refuse to write
+                // from a stale form (Web members-screen.tsx does the same).
+                when (val latest = call { api.member(existing.id) }) {
+                    is ApiResult.Err -> latest
+                    is ApiResult.Ok ->
+                        if (memberSaveBaselineChanged(existing, latest.value)) {
+                            ApiResult.Err(HttpKind.CONFLICT, 409, null)
+                        } else {
+                            call { api.updateMember(existing.id, body) }
+                        }
+                }
             }
             change { it.copy(saving = false) }
+            noteWriteResult(result)
             auth(result)
             onResult(result)
         }
@@ -184,11 +206,24 @@ internal class MembersSettingsHolder(
         archived: Boolean,
         onResult: (ApiResult<Unit>) -> Unit,
     ) {
-        if (state.value.saving || state.value.expired) return
+        if (state.value.saving || state.value.expired || state.value.writeUncertain) return
         change { it.copy(saving = true) }
         scope.launch {
             val result = call { api.setMemberArchived(member, archived) }
             change { it.copy(saving = false) }
+            noteWriteResult(result)
+            auth(result)
+            onResult(result)
+        }
+    }
+
+    fun loadMemberProtection(
+        memberId: String,
+        onResult: (ApiResult<ProtectionDto>) -> Unit,
+    ) {
+        if (state.value.expired) return
+        scope.launch {
+            val result = call { api.protectionJobs("members", memberId) }
             auth(result)
             onResult(result)
         }
@@ -201,8 +236,15 @@ internal class MembersSettingsHolder(
         onResult: (ApiResult<RoleDto>) -> Unit,
     ) {
         if (state.value.expired) return
+        if (state.value.writeUncertain) {
+            // Held: a previous create may already be committed. Surface the
+            // hold instead of sending a duplicate.
+            onResult(ApiResult.Err(HttpKind.UNKNOWN, 0, null))
+            return
+        }
         scope.launch {
             val result = call { api.createRole(name, description, prompt) }
+            noteWriteResult(result)
             if (auth(result)) {
                 onResult(result)
                 return@launch
@@ -271,8 +313,13 @@ fun MembersSettingsScreen(services: AppServices, onAuthExpired: () -> Unit) {
                 MemberMode.ListMode -> MembersList(
                     state = state,
                     onEdit = { member ->
-                        formError = null
-                        mode = MemberMode.EditMode(member.id)
+                        // Opening the editor mid-refresh would seed the form
+                        // from a stale row while the diff baseline moves to
+                        // the refreshed row, resurrecting overwritten values.
+                        if (!state.loading) {
+                            formError = null
+                            mode = MemberMode.EditMode(member.id)
+                        }
                     },
                     onCreate = {
                         formError = null
@@ -284,7 +331,7 @@ fun MembersSettingsScreen(services: AppServices, onAuthExpired: () -> Unit) {
                     MemberEditor(
                         holder = holder,
                         state = state,
-                        member = null,
+                        openedMember = null,
                         formError = formError,
                         onFormError = { formError = it },
                         onClose = {
@@ -308,7 +355,7 @@ fun MembersSettingsScreen(services: AppServices, onAuthExpired: () -> Unit) {
                             MemberEditor(
                                 holder = holder,
                                 state = state,
-                                member = member,
+                                openedMember = member,
                                 formError = formError,
                                 onFormError = { formError = it },
                                 onClose = {
@@ -554,7 +601,7 @@ private data class DropdownOption<T>(val label: String, val value: T)
 private fun MemberEditor(
     holder: MembersSettingsHolder,
     state: MembersSettingsState,
-    member: MemberDto?,
+    openedMember: MemberDto?,
     formError: String?,
     onFormError: (String?) -> Unit,
     onClose: () -> Unit,
@@ -563,6 +610,16 @@ private fun MemberEditor(
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     val saving = state.saving
+
+    // Snapshot the member exactly as the editor was opened. The live list row
+    // can be refreshed underneath this editor; the form's initial values and
+    // its diff baseline must stay on that same saved data, otherwise a later
+    // refresh would silently move the baseline and resurrect stale values
+    // into the next PATCH. (key(formEpoch) at the call site re-snapshots on
+    // an explicit reopen.)
+    val member = remember { openedMember }
+    // Archived members are read-only, matching Web (edit after restoring).
+    val readOnly = member?.isArchived == true
 
     val initialTheme = member?.theme ?: ThemePref.Automatic
     var name by remember { mutableStateOf(member?.name.orEmpty()) }
@@ -586,6 +643,29 @@ private fun MemberEditor(
     var avatarBusy by remember { mutableStateOf(false) }
     var avatarError by remember { mutableStateOf<String?>(null) }
     var confirmArchive by remember { mutableStateOf(false) }
+    var archiveProtection by remember { mutableStateOf<ProtectionDto?>(null) }
+    var archiveProtectionError by remember { mutableStateOf<String?>(null) }
+    var archiveProtectionLoading by remember { mutableStateOf(false) }
+
+    fun loadArchiveProtection() {
+        val target = member ?: return
+        archiveProtection = null
+        archiveProtectionError = null
+        archiveProtectionLoading = true
+        holder.loadMemberProtection(target.id) { result ->
+            archiveProtectionLoading = false
+            when (result) {
+                is ApiResult.Ok -> archiveProtection = result.value
+                is ApiResult.Err -> archiveProtectionError = settingsErrorMessage(result)
+            }
+        }
+    }
+
+    LaunchedEffect(confirmArchive, member?.id, member?.isArchived) {
+        if (confirmArchive && member != null && !member.isArchived) {
+            loadArchiveProtection()
+        }
+    }
 
     var showRoleDialog by remember { mutableStateOf(false) }
     var roleDialogName by remember { mutableStateOf("") }
@@ -663,7 +743,7 @@ private fun MemberEditor(
     }
 
     fun submit() {
-        if (saving) return
+        if (saving || readOnly || state.writeUncertain) return
         val trimmedName = name.trim()
         if (trimmedName.isEmpty()) {
             onFormError("名前を入力してください")
@@ -694,7 +774,13 @@ private fun MemberEditor(
             providerId = providerId,
             model = model,
             effort = effort,
-            customPrompt = customPrompt,
+            // On create, a prompt typed for a previous provider must not be
+            // submitted to a provider that does not support custom prompts.
+            customPrompt = if (member == null && provider?.supportsCustomPrompt != true) {
+                null
+            } else {
+                customPrompt
+            },
         )
         if (member != null && body.isEmpty()) {
             onFormError(null)
@@ -780,6 +866,45 @@ private fun MemberEditor(
                 }
             }
 
+            if (readOnly) {
+                Text(
+                    text = "非表示中のメンバーは閲覧専用です。編集するには復帰してください",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = ChatColor.MutedForeground,
+                )
+            }
+
+            if (state.writeUncertain) {
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(8.dp),
+                    color = ChatColor.StateAwaitingBackground,
+                    border = BorderStroke(1.dp, ChatColor.StateAwaitingBorder),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            text = "送信結果が確認できませんでした。すでに登録されている可能性があるため、再送は保留しています。最新の一覧を確認してください。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = ChatColor.StateAwaitingForeground,
+                        )
+                        SecondaryPillButton(
+                            label = "最新の一覧を確認",
+                            onClick = {
+                                if (member != null) {
+                                    holder.refresh { onReopen() }
+                                } else {
+                                    holder.refresh()
+                                    onClose()
+                                }
+                            },
+                        )
+                    }
+                }
+            }
+
             Column(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalAlignment = Alignment.CenterHorizontally,
@@ -790,7 +915,7 @@ private fun MemberEditor(
                         .size(54.dp)
                         .clip(CircleShape)
                         .clickable(
-                            enabled = !saving && !avatarBusy,
+                            enabled = !saving && !avatarBusy && !readOnly,
                             role = Role.Button,
                             onClickLabel = "アバター画像を選択",
                         ) { avatarPicker.launch("image/*") }
@@ -834,7 +959,7 @@ private fun MemberEditor(
                             avatarImageData = null
                             avatarError = null
                         },
-                        enabled = !saving && !avatarBusy,
+                        enabled = !saving && !avatarBusy && !readOnly,
                     ) {
                         Text("画像を削除")
                     }
@@ -862,7 +987,7 @@ private fun MemberEditor(
                         onFormError(null)
                     },
                     modifier = Modifier.fillMaxWidth(),
-                    enabled = !saving,
+                    enabled = !saving && !readOnly,
                     singleLine = true,
                     shape = ChatShape.Input,
                     colors = chatFieldColors(),
@@ -886,7 +1011,7 @@ private fun MemberEditor(
             DropdownField(
                 label = "役割",
                 valueText = roleText,
-                enabled = !saving,
+                enabled = !saving && !readOnly,
                 options = roleChoices,
                 onSelect = { choice ->
                     when (choice) {
@@ -928,6 +1053,7 @@ private fun MemberEditor(
                             .selectable(
                                 selected = automaticSelected,
                                 role = Role.RadioButton,
+                                enabled = !saving && !readOnly,
                                 onClick = ::chooseAutomatic,
                             )
                             .semantics { contentDescription = "自動" },
@@ -952,6 +1078,7 @@ private fun MemberEditor(
                                 .selectable(
                                     selected = selected,
                                     role = Role.RadioButton,
+                                    enabled = !saving && !readOnly,
                                     onClick = { choosePalette(key) },
                                 )
                                 .semantics { contentDescription = paletteName(key) },
@@ -974,7 +1101,7 @@ private fun MemberEditor(
                             onFormError(null)
                         },
                         modifier = Modifier.weight(1f),
-                        enabled = !saving,
+                        enabled = !saving && !readOnly,
                         singleLine = true,
                         shape = ChatShape.Input,
                         colors = chatFieldColors(),
@@ -1041,6 +1168,13 @@ private fun MemberEditor(
                             providerId = next
                             model = null
                             effort = null
+                            // Drop the prompt from the submission when the new
+                            // provider cannot take one; leaving it in the
+                            // disabled field would send it and fail with 400.
+                            customPrompt = promptForProviderChange(
+                                customPrompt,
+                                sortedProviders.firstOrNull { it.id == next },
+                            )
                         }
                         onFormError(null)
                     },
@@ -1077,8 +1211,15 @@ private fun MemberEditor(
             val modelLabel = selectedModel?.let { slug ->
                 modelOpts.firstOrNull { it.slug == slug }?.displayName?.ifBlank { slug } ?: slug
             } ?: "未設定"
+            val modelInvalid = selectedModel != null &&
+                modelOpts.none { it.slug == selectedModel }
             val modelChoices: List<DropdownOption<String?>> = buildList {
                 add(DropdownOption<String?>("未設定", null))
+                if (modelInvalid) {
+                    // Keep a saved value that lost its candidate visible so it
+                    // can be explicitly cleared instead of silently kept.
+                    add(DropdownOption<String?>("$selectedModel（現在無効・要調整）", selectedModel))
+                }
                 modelOpts.forEach { m ->
                     add(DropdownOption<String?>(m.displayName.ifBlank { m.slug }, m.slug))
                 }
@@ -1087,33 +1228,43 @@ private fun MemberEditor(
                 provider == null ->
                     if (member == null) "接続先を選択してください" else "接続情報を取得できません"
                 !provider.supportsModelSelection -> "この接続は非対応"
+                modelInvalid -> "要調整：このモデルは現在無効です。有効なモデルを選ぶか未指定にして保存してください"
                 else -> null
             }
             DropdownField(
                 label = "モデル",
                 valueText = modelLabel,
-                enabled = modelsSupported && !saving,
+                enabled = modelsSupported && !saving && !readOnly,
                 options = modelChoices,
                 onSelect = ::selectModel,
                 hint = modelHint,
             )
 
             val selectedEffort = effort
+            val effortInvalid = selectedEffort != null && selectedEffort !in effortOpts
             val effortChoices: List<DropdownOption<String?>> = buildList {
                 add(DropdownOption<String?>("未設定", null))
+                if (effortInvalid) {
+                    add(DropdownOption<String?>("$selectedEffort（現在無効・要調整）", selectedEffort))
+                }
                 effortOpts.forEach { value -> add(DropdownOption<String?>(value, value)) }
             }
             val effortHint = when {
                 provider == null ->
                     if (member == null) "接続先を選択してください" else "接続情報を取得できません"
                 !provider.supportsEffortSelection -> "この接続は非対応"
+                effortInvalid -> "要調整：選択中のモデルではこの推論レベルは選択できません"
                 effortOpts.isEmpty() -> "推論レベルの候補がありません"
                 else -> null
             }
             DropdownField(
                 label = "推論レベル",
                 valueText = selectedEffort ?: "未設定",
-                enabled = effortsSupported && effortOpts.isNotEmpty() && !saving,
+                // Even with no candidates left, the field stays usable while a
+                // saved value exists so it can be explicitly cleared.
+                enabled = effortsSupported &&
+                    (effortOpts.isNotEmpty() || selectedEffort != null) &&
+                    !saving && !readOnly,
                 options = effortChoices,
                 onSelect = { effort = it },
                 hint = effortHint,
@@ -1139,7 +1290,7 @@ private fun MemberEditor(
                         onFormError(null)
                     },
                     modifier = Modifier.fillMaxWidth(),
-                    enabled = promptSupported && !saving,
+                    enabled = promptSupported && !saving && !readOnly,
                     shape = ChatShape.Input,
                     colors = chatFieldColors(),
                     textStyle = MaterialTheme.typography.bodyMedium,
@@ -1161,6 +1312,17 @@ private fun MemberEditor(
                     style = MaterialTheme.typography.bodySmall,
                     color = ChatColor.SubtleForeground,
                 )
+                // Surface the Worker's effective_settings.adjustments so the
+                // reason a member cannot be newly assigned (409
+                // settings_require_adjustment) is visible, with Web wording.
+                member.effectiveAdjustments.forEach { adjustment ->
+                    Text(
+                        text = "要調整：${adjustmentFieldLabel(adjustment.field)} " +
+                            "${adjustment.savedValue.orEmpty()}（${settingsReasonText(adjustment.reason)}）・新規受付不可",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = ChatColor.StateAwaitingForeground,
+                    )
+                }
             }
         }
 
@@ -1178,13 +1340,13 @@ private fun MemberEditor(
                         SecondaryPillButton(
                             label = "復帰する",
                             onClick = { confirmArchive = true },
-                            enabled = !saving,
+                            enabled = !saving && !state.writeUncertain,
                         )
                     } else {
                         DestructivePillButton(
                             label = "非表示にする",
                             onClick = { confirmArchive = true },
-                            enabled = !saving,
+                            enabled = !saving && !state.writeUncertain,
                         )
                     }
                 }
@@ -1192,7 +1354,7 @@ private fun MemberEditor(
                 PrimaryPillButton(
                     label = "保存する",
                     onClick = { submit() },
-                    enabled = !saving && !avatarBusy,
+                    enabled = !saving && !avatarBusy && !readOnly && !state.writeUncertain,
                 )
             }
         }
@@ -1249,11 +1411,23 @@ private fun MemberEditor(
                             color = ChatColor.StateFailedForeground,
                         )
                     }
+                    if (state.writeUncertain) {
+                        Text(
+                            text = "作成結果が確認できていないため、再送は保留しています。最新の役割一覧を確認してください。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = ChatColor.StateAwaitingForeground,
+                        )
+                        SecondaryPillButton(
+                            label = "最新の一覧を確認",
+                            onClick = { holder.refresh() },
+                            enabled = !roleDialogBusy,
+                        )
+                    }
                 }
             },
             confirmButton = {
                 TextButton(
-                    enabled = !roleDialogBusy,
+                    enabled = !roleDialogBusy && !state.writeUncertain,
                     onClick = {
                         val trimmed = roleDialogName.trim()
                         if (trimmed.isEmpty()) {
@@ -1294,24 +1468,85 @@ private fun MemberEditor(
 
     if (confirmArchive && member != null) {
         val restoring = member.isArchived
-        val targetName = name.trim().ifBlank { member.name }
+        // The dialog names the member actually being operated on: the saved
+        // member, not whatever is currently typed into the name field.
+        val targetName = member.name
         AlertDialog(
             onDismissRequest = { if (!saving) confirmArchive = false },
             title = {
                 Text(if (restoring) "メンバーを復帰しますか？" else "メンバーを非表示にしますか？")
             },
             text = {
-                Text(
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
                     if (restoring) {
-                        "『$targetName』を復帰します。"
+                        Text("『$targetName』を復帰します。")
                     } else {
-                        "『$targetName』を非表示にします。名鑑の「非表示中」に移動します。"
+                        Text("『$targetName』を非表示にします。名鑑の「非表示中」に移動します。")
+                        Text(
+                            "アーカイブすると、このメンバーは新規配属および新規指名（既存配属経由を含む）の候補から外れます。受付済みのジョブは、アーカイブ後も起動・再試行される場合があります",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                        Text(
+                            "過去の記録・戦歴・既存配属の設定値は保持されます",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                        when {
+                            archiveProtectionLoading -> {
+                                Text(
+                                    "受付済みのジョブを確認中…",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = ChatColor.MutedForeground,
+                                )
+                                LinearProgressIndicator(Modifier.fillMaxWidth())
+                            }
+                            archiveProtectionError != null -> {
+                                Text(
+                                    text = archiveProtectionError.orEmpty(),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = ChatColor.StateFailedForeground,
+                                )
+                                Text(
+                                    "受付済みのジョブを確認できないため、非表示にはできません。",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = ChatColor.StateFailedForeground,
+                                )
+                                SecondaryPillButton(
+                                    label = "再取得",
+                                    onClick = { loadArchiveProtection() },
+                                    enabled = !saving,
+                                )
+                            }
+                            archiveProtection != null -> {
+                                val protection = archiveProtection!!
+                                Text(
+                                    text = "受付済み（待機中）：${protection.queued}件　作業中：${protection.working}件",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = ChatColor.Foreground,
+                                )
+                                if (protection.jobs.isEmpty()) {
+                                    Text(
+                                        "現在、受付済み（待機中）または作業中のジョブはありません。",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = ChatColor.MutedForeground,
+                                    )
+                                } else {
+                                    protection.jobs.forEach { job ->
+                                        MemberProtectionJobRow(job)
+                                    }
+                                }
+                            }
+                        }
                     }
-                )
+                }
             },
             confirmButton = {
                 TextButton(
-                    enabled = !saving,
+                    // Archiving stays blocked until the protection jobs have
+                    // actually been fetched; a failed fetch never confirms.
+                    enabled = !saving && (restoring || archiveProtection != null),
                     onClick = {
                         confirmArchive = false
                         holder.setArchived(member, archived = !restoring) { result ->
@@ -1346,6 +1581,59 @@ private fun MemberEditor(
                 }
             },
         )
+    }
+}
+
+@Composable
+private fun MemberProtectionJobRow(job: ProtectionJobDto) {
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = ChatShape.NestedCard,
+        color = ChatColor.Surface,
+        border = BorderStroke(1.dp, ChatColor.Border),
+    ) {
+        Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            Text(
+                job.title,
+                style = MaterialTheme.typography.titleSmall,
+                color = ChatColor.Foreground,
+            )
+            Text(
+                "${job.projectName ?: "メイン会話"} ・ ${job.targetMemberName}",
+                style = MaterialTheme.typography.bodySmall,
+                color = ChatColor.MutedForeground,
+            )
+            Text(
+                text = when (job.status) {
+                    "queued" -> "待機中 ・ 受付 ${memberJobTime(job.createdAt)}"
+                    "running" -> "作業中 ・ 開始 ${memberJobTime(job.startedAt ?: job.createdAt)}"
+                    "handoff" -> "引き継ぎ中 ・ 受付 ${memberJobTime(job.createdAt)}"
+                    else -> "${job.status} ・ 受付 ${memberJobTime(job.createdAt)}"
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = ChatColor.MutedForeground,
+            )
+        }
+    }
+}
+
+private val MemberJobTimeFormatter =
+    java.time.format.DateTimeFormatter.ofPattern("uuuu/MM/dd HH:mm", Locale.ROOT)
+
+private fun memberJobTime(raw: String?): String {
+    if (raw.isNullOrBlank()) return "未確認"
+    return try {
+        val instant = java.time.ZonedDateTime
+            .parse(raw, java.time.format.DateTimeFormatter.ISO_ZONED_DATE_TIME).toInstant()
+        MemberJobTimeFormatter.format(instant.atZone(java.time.ZoneId.systemDefault()))
+    } catch (_: java.time.DateTimeException) {
+        try {
+            MemberJobTimeFormatter.format(
+                java.time.Instant.parse(raw).atZone(java.time.ZoneId.systemDefault())
+            )
+        } catch (_: java.time.DateTimeException) {
+            raw
+        }
     }
 }
 
