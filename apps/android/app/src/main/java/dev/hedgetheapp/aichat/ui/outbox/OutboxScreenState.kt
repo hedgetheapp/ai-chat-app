@@ -1,7 +1,7 @@
 package dev.hedgetheapp.aichat.ui.outbox
 
 import dev.hedgetheapp.aichat.core.outbox.EntryState
-import dev.hedgetheapp.aichat.core.outbox.OutboxEngine
+import dev.hedgetheapp.aichat.background.ScheduledOutbox
 import dev.hedgetheapp.aichat.core.outbox.OutboxEntry
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -35,7 +35,7 @@ internal sealed interface OutboxView {
 
 internal fun snapshot(rows: List<OutboxEntry>) = OutboxView.Ready(rows.groupBy { it.state })
 
-internal class OutboxScreenState(private val engine: OutboxEngine, scope: CoroutineScope) {
+internal class OutboxScreenState(private val engine: ScheduledOutbox, scope: CoroutineScope) {
     val view: StateFlow<OutboxView> = engine.observeEntries()
         .map<List<OutboxEntry>, OutboxView> { snapshot(it) }
         .catch { if (it is CancellationException) throw it else emit(OutboxView.ReadError) }

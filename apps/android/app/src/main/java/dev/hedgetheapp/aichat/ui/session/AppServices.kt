@@ -1,6 +1,7 @@
 package dev.hedgetheapp.aichat.ui.session
 
 import android.content.Context
+import dev.hedgetheapp.aichat.background.ScheduledOutbox
 import dev.hedgetheapp.aichat.background.OutboxWorkSchedule
 import dev.hedgetheapp.aichat.core.outbox.MessageSender
 import dev.hedgetheapp.aichat.BuildConfig
@@ -29,18 +30,20 @@ class AppServices(context: Context, startEngineOnCreate: Boolean = true) {
     val boardJobsApi: BoardJobsApi by lazy { BoardJobsApi(apiClient) }
     internal val boardWriteGuard = dev.hedgetheapp.aichat.ui.board.BoardWriteGuard()
     val webSyncClient: WebSyncClient by lazy { WebSyncClient(apiClient) }
-    val outboxDatabase: OutboxDatabase = OutboxDatabase.open(appContext)
+    private val outboxDatabase: OutboxDatabase = OutboxDatabase.open(appContext)
     private val messageSender by lazy {
         dev.hedgetheapp.aichat.ui.outbox.ApiMessageSender(conversationApi)
     }
-    val outboxEngine: OutboxEngine = OutboxEngine(
+    private val engine: OutboxEngine = OutboxEngine(
         outboxDatabase.outbox(),
         MessageSender { row -> messageSender.send(row) },
         appScope,
     )
     internal val outboxSchedule = OutboxWorkSchedule(
-        appContext, outboxEngine, outboxDatabase.outbox(),
+        appContext, engine, outboxDatabase.outbox(),
     )
+
+    internal val outboxEngine = ScheduledOutbox(engine, outboxSchedule)
 
     init {
         if (startEngineOnCreate) outboxEngine.start()
@@ -59,14 +62,14 @@ class AppServices(context: Context, startEngineOnCreate: Boolean = true) {
                 if (reply is ApiResult.Err && reply.kind != HttpKind.AUTH_REQUIRED)
                     throw IllegalStateException("Remote sign-out was not confirmed")
             },
-            currentAuthGeneration = outboxEngine::currentAuthGeneration,
-            onRelogin = outboxEngine::notifyReloginSuccess,
+            currentAuthGeneration = engine::currentAuthGeneration,
+            onRelogin = engine::notifyReloginSuccess,
             afterOutboxRelogin = {
                 // FIX-B: after a successful sign-in, let WebSync re-verify the
                 // session through its typed check before reconnecting.
                 webSyncClient.resumeAfterAuthentication()
             },
-            onLogout = { outboxEngine.notifyLogout() },
+            onLogout = { engine.notifyLogout() },
         )
     }
 }
