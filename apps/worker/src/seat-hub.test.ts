@@ -242,6 +242,29 @@ describe("SeatHub.notifyJob / notifyJobCancel の送信契約（§2.2）", () =>
     expect(archivedMember.closedWith).toBeNull();
   });
 
+  test("先行照合中に期限が来た次の接続は D1 に触れず、有効な接続には送る", async () => {
+    const start = 1_000_000;
+    let now = start;
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+    const first = createFakeSocket("first", start + 60_000);
+    const second = createFakeSocket("second", start + 10);
+    const { db, readConnectionIds } = createDb((id) => {
+      if (id === "second") throw new Error("expired connection must not be looked up");
+      now = start + 10;
+      return seatRow();
+    });
+    const { hub } = createHub([first, second], db);
+    const signal = wakeup();
+
+    const delivered = await hub.notifyJob(signal);
+    expect(readConnectionIds).toEqual(["first"]);
+    expect(delivered).toBe(1);
+    expect(first.sent).toEqual([JSON.stringify({ type: "seat_job_wakeup", ...signal })]);
+    expect(second.sent).toEqual([]);
+    expect(first.closedWith).toBeNull();
+    expect(second.closedWith).toBeNull();
+  });
+
   test("2本目の接続の D1 読み取りが失敗したら、全件送信ゼロ・切断ゼロ（§2.2 手順3）", async () => {
     const now = Date.now();
     const first = createFakeSocket("connection-1", now + 60_000);

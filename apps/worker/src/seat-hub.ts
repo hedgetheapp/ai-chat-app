@@ -247,13 +247,13 @@ export class SeatHub {
   /** 戻り値は配信できた接続数。呼び出し側は結果に依存しない。 */
   private async deliver(message: string): Promise<number> {
     // 検証フェーズ。ここでは1件も送らず、どの接続も閉じない。
-    const now = Date.now();
     const candidates: SeatCandidate[] = [];
     try {
       for (const socket of this.ctx.getWebSockets()) {
         if (socket.readyState !== WebSocket.OPEN) continue;
         const seat = readConnection(socket);
         if (!seat) continue;
+        const now = Date.now();
         if (seat.expiresAt <= now) continue;
         const row = await this.env.APP_DB.prepare(SELECT_SEAT)
           .bind(seat.connectionId)
