@@ -365,11 +365,14 @@ internal data class ConversationState(
     val quote: Message? = null,
 )
 internal class ConversationHolder(
-    private val conversationId: String, private val port: ConversationPort, private val authExpired: () -> Unit,
+    private val conversationId: String, private val port: ConversationPort,
     // U-28 §5 (mandatory 4): fired with the job snapshot of every fully
     // successful sync — and only on success — so conversation-route
     // approval recovery can (re)fire after a failed first attempt.
+    // Declared BEFORE authExpired so existing trailing-lambda callers keep
+    // binding their lambda to authExpired.
     private val onSyncSuccess: ((List<JobSnapshot>) -> Unit)? = null,
+    private val authExpired: () -> Unit,
 ) {
     private val drafts = port.drafts
     private val initial = drafts?.version?.data ?: DraftData()

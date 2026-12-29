@@ -93,9 +93,9 @@ class ConversationHolderTest {
         p.queue.add(ApiResult.Err(HttpKind.SERVER_ERROR, 503, null))
         p.queue.add(ok(withJob))
         val calls = mutableListOf<List<String>>()
-        val h = ConversationHolder("c", p, {}, onSyncSuccess = { jobs ->
+        val h = ConversationHolder("c", p, onSyncSuccess = { jobs ->
             calls += jobs.map { it.job_id }
-        })
+        }) {}
         h.refresh() // fails: no recovery firing
         assertTrue(calls.isEmpty())
         assertTrue(Operation.SYNC in h.state.value.failures)

@@ -142,8 +142,8 @@ internal fun ConversationScreenActions(
     LaunchedEffect(recoveryDriver) { recoveryDriver.onSyncSuccess(emptyList()) }
     val holder = remember {
         ConversationHolder(conversationId, ConversationServices(services, conversationId),
-            { auth() },
-            onSyncSuccess = { jobs -> recoveryDriver.onSyncSuccess(jobs.map { it.job_id }) })
+            onSyncSuccess = { jobs -> recoveryDriver.onSyncSuccess(jobs.map { it.job_id }) },
+            authExpired = { auth() })
     }
     val s by holder.state.collectAsState()
     // Single Quote route. The existing onQuoteReply hook stays an observer of the action;
