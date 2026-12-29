@@ -11,6 +11,14 @@
 // may only remove the record for its own operation_id. Another tab (or
 // another mounted screen in this tab) may hold the record; callers re-read
 // storage before saving or clearing instead of trusting local state.
+//
+// The check-and-mutate sequences (save: read existing → write; clear: match
+// operation_id → remove) run under a per-job exclusive lock so the check and
+// the mutation cannot be interleaved by another tab (§4-2/§5, review item 3).
+// The Web Locks API provides the cross-tab lock where available; otherwise a
+// module-level FIFO chain serializes callers within this tab (storage itself
+// stays the shared record, so a later caller always re-reads the winner's
+// write before deciding).
 
 export type UnconfirmedApproval = {
   job_id: string;
@@ -20,10 +28,16 @@ export type UnconfirmedApproval = {
   // a verified target existed at send time.
   document_id?: string;
   revision?: number;
+  // Project of the job at send time. A later auto-recovery may succeed before
+  // the detail re-read has revealed the project again; the board refresh for
+  // that success is addressed with this saved value (§4-3, review item 7).
+  project_id?: string;
 };
 
 const keyFor = (jobId: string) => `ai-chat-app:u28:unconfirmed-approval:${jobId}`;
 const KEY_PREFIX = "ai-chat-app:u28:unconfirmed-approval:";
+const RESOLUTION_KEY_PREFIX = "ai-chat-app:u28:approval-resolution:";
+const LOCK_PREFIX = "ai-chat-app:u28:unconfirmed-approval-lock:";
 
 function storage(): Storage | null {
   try {
@@ -69,6 +83,9 @@ export function loadUnconfirmedApproval(jobId: string): UnconfirmedApproval | nu
       record.document_id = row.document_id;
       record.revision = row.revision;
     }
+    if (typeof row.project_id === "string" && row.project_id.length > 0) {
+      record.project_id = row.project_id;
+    }
     return record;
   } catch {
     return null;
@@ -99,8 +116,58 @@ export function unconfirmedApprovalsVersion(): number {
 
 if (typeof window !== "undefined") {
   window.addEventListener("storage", (event) => {
-    if (event.key === null || event.key.startsWith(KEY_PREFIX)) notifyUnconfirmedChanged();
+    if (
+      event.key === null ||
+      event.key.startsWith(KEY_PREFIX) ||
+      event.key.startsWith(RESOLUTION_KEY_PREFIX)
+    )
+      notifyUnconfirmedChanged();
   });
+}
+
+// ---------------------------------------------------------------------------
+// Per-job exclusive lock for the check-and-mutate sequences below.
+//
+// `navigator.locks` (Web Locks API) serializes across tabs of the same
+// origin. Where it is unavailable (older browsers, jsdom), a module-level
+// FIFO promise chain serializes callers in this tab; combined with the
+// re-read inside the lock, a competing save/clear in the same tab can never
+// slip between the check and the mutation.
+type LockManagerLike = {
+  request: (name: string, callback: () => unknown) => Promise<unknown>;
+};
+
+function webLocks(): LockManagerLike | null {
+  try {
+    const locks = (globalThis.navigator as { locks?: LockManagerLike } | undefined)?.locks;
+    return locks && typeof locks.request === "function" ? locks : null;
+  } catch {
+    return null;
+  }
+}
+
+const localChains = new Map<string, Promise<void>>();
+
+export async function withUnconfirmedApprovalLock<T>(
+  jobId: string,
+  fn: () => T | Promise<T>,
+): Promise<T> {
+  const locks = webLocks();
+  if (locks) return (await locks.request(`${LOCK_PREFIX}${jobId}`, fn)) as T;
+  const previous = localChains.get(jobId) ?? Promise.resolve();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const chain = previous.then(() => gate);
+  localChains.set(jobId, chain);
+  await previous;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (localChains.get(jobId) === chain) localChains.delete(jobId);
+  }
 }
 
 /**
@@ -108,41 +175,130 @@ if (typeof window !== "undefined") {
  * Also returns false — without overwriting — when a *different* operation_id
  * is already recorded for this job (§5: never save/send a second ID while an
  * unconfirmed record exists). Re-saving the same operation_id is idempotent.
+ * The existence check and the write are one locked unit: a competing tab
+ * that checked "empty" first cannot overwrite this record afterwards, and
+ * this save cannot overwrite a record a competing tab saved first.
  */
-export function saveUnconfirmedApproval(record: UnconfirmedApproval): boolean {
-  const existing = loadUnconfirmedApproval(record.job_id);
-  if (existing && existing.operation_id !== record.operation_id) return false;
+export async function saveUnconfirmedApproval(record: UnconfirmedApproval): Promise<boolean> {
   const store = storage();
   if (!store) return false;
-  try {
-    store.setItem(keyFor(record.job_id), JSON.stringify(record));
-  } catch {
-    return false;
-  }
-  if (!existing || existing.operation_id !== record.operation_id) notifyUnconfirmedChanged();
-  return true;
+  let changed = false;
+  const saved = await withUnconfirmedApprovalLock(record.job_id, () => {
+    const existing = loadUnconfirmedApproval(record.job_id);
+    if (existing && existing.operation_id !== record.operation_id) return false;
+    try {
+      store.setItem(keyFor(record.job_id), JSON.stringify(record));
+    } catch {
+      return false;
+    }
+    changed = !existing || existing.operation_id !== record.operation_id;
+    return true;
+  });
+  if (saved && changed) notifyUnconfirmedChanged();
+  return saved;
 }
 
 /**
  * Removes the record for this job. When `operationId` is given, only the
  * record carrying that exact operation_id is removed: a late-arriving
  * outcome for an older operation must not erase a newer record saved by
- * another screen (§5). Returns true when a record was actually removed.
+ * another screen (§5). The ID match and the removal are one locked unit, so
+ * a record saved by another tab after the match check survives this clear.
+ * Returns true when a record was actually removed.
  */
-export function clearUnconfirmedApproval(jobId: string, operationId?: string): boolean {
+export async function clearUnconfirmedApproval(
+  jobId: string,
+  operationId?: string,
+): Promise<boolean> {
   const store = storage();
   if (!store) return false;
-  if (operationId !== undefined) {
-    const existing = loadUnconfirmedApproval(jobId);
-    if (!existing || existing.operation_id !== operationId) return false;
-  }
+  const removed = await withUnconfirmedApprovalLock(jobId, () => {
+    if (operationId !== undefined) {
+      const existing = loadUnconfirmedApproval(jobId);
+      if (!existing || existing.operation_id !== operationId) return false;
+    }
+    try {
+      store.removeItem(keyFor(jobId));
+    } catch {
+      // A failed removal leaves the record for a later resend; it must not
+      // turn a confirmed outcome into an error.
+      return false;
+    }
+    return true;
+  });
+  if (removed) notifyUnconfirmedChanged();
+  return removed;
+}
+
+// ---------------------------------------------------------------------------
+// Confirmed-resolution sharing (§5, review item 4): when one screen resolves
+// a record, the terminal outcome is published under the job's key *before*
+// the record is cleared. Other screens (this tab via the listener set, other
+// tabs via the "storage" event) can then adopt the confirmed outcome itself
+// instead of merely observing that the record vanished — a vanished record
+// alone must never re-enable approval on a stale detail.
+
+export type ApprovalResolutionKind = "success" | "refusal" | "target_changed" | "invalid_state";
+
+export type SavedApprovalResolution = {
+  job_id: string;
+  operation_id: string;
+  resolution: ApprovalResolutionKind;
+};
+
+const RESOLUTION_KINDS: ReadonlySet<string> = new Set([
+  "success",
+  "refusal",
+  "target_changed",
+  "invalid_state",
+]);
+
+export function saveApprovalResolution(
+  jobId: string,
+  operationId: string,
+  resolution: ApprovalResolutionKind,
+): void {
+  const store = storage();
+  if (!store) return;
   try {
-    store.removeItem(keyFor(jobId));
+    store.setItem(
+      `${RESOLUTION_KEY_PREFIX}${jobId}`,
+      JSON.stringify({ job_id: jobId, operation_id: operationId, resolution }),
+    );
   } catch {
-    // A failed removal leaves the record for a later resend; it must not turn
-    // a confirmed outcome into an error.
-    return false;
+    return;
   }
   notifyUnconfirmedChanged();
-  return true;
+}
+
+export function loadApprovalResolution(jobId: string): SavedApprovalResolution | null {
+  const store = storage();
+  if (!store) return null;
+  let raw: string | null;
+  try {
+    raw = store.getItem(`${RESOLUTION_KEY_PREFIX}${jobId}`);
+  } catch {
+    return null;
+  }
+  if (!raw) return null;
+  try {
+    const value: unknown = JSON.parse(raw);
+    if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+    const row = value as Record<string, unknown>;
+    if (
+      row.job_id !== jobId ||
+      typeof row.operation_id !== "string" ||
+      row.operation_id.length === 0 ||
+      typeof row.resolution !== "string" ||
+      !RESOLUTION_KINDS.has(row.resolution)
+    )
+      return null;
+    return {
+      job_id: jobId,
+      operation_id: row.operation_id,
+      resolution: row.resolution as ApprovalResolutionKind,
+    };
+  } catch {
+    return null;
+  }
 }

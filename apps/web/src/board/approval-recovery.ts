@@ -7,7 +7,9 @@
 import { approveJobApi } from "../conversation/api";
 import { fetchApprovalTargetState } from "./api";
 import {
+  type ApprovalResolutionKind,
   clearUnconfirmedApproval,
+  saveApprovalResolution,
   type UnconfirmedApproval,
 } from "./approval-unconfirmed";
 
@@ -66,6 +68,18 @@ async function jobTerminal(rec: UnconfirmedApproval): Promise<boolean> {
   }
 }
 
+// A terminal outcome is shared before the record is cleared (§5, review
+// item 4): screens that still hold the record adopt the confirmed outcome
+// from the shared resolution instead of seeing only a vanished record and
+// re-enabling approval on a stale detail.
+async function finishResolution(
+  rec: UnconfirmedApproval,
+  resolution: ApprovalResolutionKind,
+): Promise<void> {
+  saveApprovalResolution(rec.job_id, rec.operation_id, resolution);
+  await clearUnconfirmedApproval(rec.job_id, rec.operation_id);
+}
+
 async function attemptApprovalResolution(rec: UnconfirmedApproval): Promise<ApprovalResolution> {
   try {
     await approveJobApi(rec.job_id, {
@@ -73,19 +87,19 @@ async function attemptApprovalResolution(rec: UnconfirmedApproval): Promise<Appr
       approvalSource: "job_detail",
     });
     // (a) success, including an idempotent replay of the stored response.
-    clearUnconfirmedApproval(rec.job_id, rec.operation_id);
+    await finishResolution(rec, "success");
     return "success";
   } catch (error) {
     const { status, code } = approvalError(error);
     if (status === 409 && code !== null && ACCEPTANCE_REFUSAL_CODES.has(code)) {
       // (b) definitive refusal recorded by the server (§2.6).
-      clearUnconfirmedApproval(rec.job_id, rec.operation_id);
+      await finishResolution(rec, "refusal");
       return "refusal";
     }
     if (status === 409 && code === "approval_target_changed") {
       if (await targetExpired(rec)) {
         // (c) re-checked 409 plus confirmed expiry of the saved target.
-        clearUnconfirmedApproval(rec.job_id, rec.operation_id);
+        await finishResolution(rec, "target_changed");
         return "target_changed";
       }
       return "unconfirmed";
@@ -93,7 +107,7 @@ async function attemptApprovalResolution(rec: UnconfirmedApproval): Promise<Appr
     if (status === 409 && code === "invalid_state") {
       if (await jobTerminal(rec)) {
         // (d) re-checked 409 plus a confirmed terminal job state.
-        clearUnconfirmedApproval(rec.job_id, rec.operation_id);
+        await finishResolution(rec, "invalid_state");
         return "invalid_state";
       }
       return "unconfirmed";
@@ -124,4 +138,25 @@ export function resolveUnconfirmedApproval(
   });
   inFlight.set(key, attempt);
   return attempt;
+}
+
+// Optional item A: an "online" that arrives while a resend is in flight is
+// reserved once per job+operation across *all* screens sharing this module,
+// not once per screen. The first screen whose attempt settles consumes the
+// reservation and performs the single follow-up resend; other screens pick
+// the outcome up from the shared record/resolution notifications.
+const onlineReservations = new Set<string>();
+const reservationKey = (rec: UnconfirmedApproval) => `${rec.job_id}:${rec.operation_id}`;
+
+/** Returns true only for the first reservation of this record. */
+export function reserveOnlineRetry(rec: UnconfirmedApproval): boolean {
+  const key = reservationKey(rec);
+  if (onlineReservations.has(key)) return false;
+  onlineReservations.add(key);
+  return true;
+}
+
+/** Returns true (once) when a reservation is waiting to be acted on. */
+export function consumeOnlineRetry(rec: UnconfirmedApproval): boolean {
+  return onlineReservations.delete(reservationKey(rec));
 }

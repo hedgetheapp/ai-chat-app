@@ -18,8 +18,14 @@ import { Refusal } from "../tasks/api";
 import { useWindows } from "../windows";
 import type { WindowContentProps } from "../windows/types";
 import { fetchJobDetail } from "./api";
-import { resolveUnconfirmedApproval } from "./approval-recovery";
 import {
+  consumeOnlineRetry,
+  reserveOnlineRetry,
+  resolveUnconfirmedApproval,
+  type ApprovalResolution,
+} from "./approval-recovery";
+import {
+  loadApprovalResolution,
   loadUnconfirmedApproval,
   saveUnconfirmedApproval,
   subscribeUnconfirmedApprovals,
@@ -232,7 +238,7 @@ function JobBody({
   // unconfirmed record must stay resolvable even when the job has already
   // reached a terminal state, and its confirmed outcome must stay visible
   // after the waiting-only components unmount.
-  const approval = useApprovalRecovery(route.id, operations, projectRef, detailRefreshRef);
+  const approval = useApprovalRecovery(route.id, operations, projectRef, detailRefreshRef, received);
   const operation = useSyncExternalStore(
     subscribeOperation,
     () => operationFor(route.id),
@@ -309,17 +315,30 @@ function JobBody({
   const { job, conversation, execution_session: session } = detail;
   const sessionReason = publicSessionReason(session?.session_state_reason);
   const conv = job.conversation_id;
-  const waiting = job.status === "waiting_approval";
-  const running = job.status === "running" || job.status === "handoff";
+  // §4-3 (review item 5): a success confirmed by the approve API response
+  // itself makes the job completed for display purposes, even when the
+  // detail re-read afterwards fails and the last fetched detail still says
+  // waiting_approval. The waiting-only status, summary card and guidance
+  // must end with that confirmation, not coexist with "承認しました".
+  const displayJob =
+    approval.outcome === "approved"
+      ? {
+          ...job,
+          status: "completed",
+          status_label: getJobStatusPresentation("completed").label,
+        }
+      : job;
+  const waiting = displayJob.status === "waiting_approval";
+  const running = displayJob.status === "running" || displayJob.status === "handoff";
   const reason = [job.error?.code, job.error?.message].filter(Boolean).join(" / ");
   // Reason UI only; never infer permission or an actionable retry from display text.
   const showReason =
     !waiting &&
     (!!reason ||
-      job.status === "failed" ||
-      job.status === "manual_review" ||
-      job.status === "unresumable" ||
-      (!isMoving(job.status) && job.status_label.includes("認証")));
+      displayJob.status === "failed" ||
+      displayJob.status === "manual_review" ||
+      displayJob.status === "unresumable" ||
+      (!isMoving(displayJob.status) && displayJob.status_label.includes("認証")));
   const history = [...detail.arrival_history].sort(
     (a, b) => Date.parse(a.created_at) - Date.parse(b.created_at) || a.server_seq - b.server_seq,
   );
@@ -340,7 +359,7 @@ function JobBody({
   const origin = () => open(job.message_id, true);
   // Same conversation value the summary receives, so display and the approve
   // button share one eligibility judgement (§3).
-  const eligibility = approvalEligibility(job, error ? null : conversation);
+  const eligibility = approvalEligibility(displayJob, error ? null : conversation);
   return (
     <div
       className="flex h-full min-h-0 flex-col"
@@ -355,7 +374,7 @@ function JobBody({
         {error && <FetchFailure received={received} retry={retry} />}
         <div className="space-y-2">
           <div ref={focus} tabIndex={-1} className="space-y-2">
-            <Status item={job} operations={operations} compact />
+            <Status item={displayJob} operations={operations} compact />
             {changed && <p role="status">状態が更新されました</p>}
             {approval.outcome === "approved" && <p role="status">承認しました</p>}
             {approval.outcome === "state_changed" && !waiting && (
@@ -369,7 +388,7 @@ function JobBody({
         </div>
         {waiting && (
           <ApprovalSummary
-            job={job}
+            job={displayJob}
             boardTitle={titleFor(job.project_id, job.id)}
             conversation={error ? null : conversation}
             noteWriteAllowed={!error}
@@ -1021,6 +1040,7 @@ export function useApprovalRecovery(
   operations: Operations,
   projectRef: { current: string | null },
   detailRefreshRef: { current: () => void },
+  detailReceived: number,
 ) {
   const [record, setRecord] = useState<UnconfirmedApproval | null>(() =>
     loadUnconfirmedApproval(jobId),
@@ -1028,16 +1048,71 @@ export function useApprovalRecovery(
   const [sending, setSending] = useState(false);
   const [outcome, setOutcome] = useState<ApprovalOutcome>(null);
   const [message, setMessage] = useState("");
+  // §5 (review item 4): another screen resolved the record but no confirmed
+  // outcome was shared with this screen. New approvals stay suppressed until
+  // a fresh detail read lands on this screen.
+  const [externalPending, setExternalPending] = useState(false);
   const inFlight = useRef(false);
-  const onlinePending = useRef(false);
   const live = useRef(false);
   const attempted = useRef(new Set<string>());
+  const recordRef = useRef<UnconfirmedApproval | null>(null);
+  const appliedResolution = useRef<string | null>(null);
+  const externalPendingSince = useRef<number | null>(null);
+  // §4-3 (review item 7): a success whose project is not known yet (the
+  // first detail read has not landed) owes the board a refresh; it is paid
+  // as soon as the project becomes known while this detail is mounted. When
+  // the detail is already gone, the project saved in the record itself
+  // addresses the refresh at success time.
+  const pendingBoardProject = useRef(false);
   useLayoutEffect(() => {
     live.current = true;
     return () => {
       live.current = false;
     };
   }, []);
+  useEffect(() => {
+    recordRef.current = record;
+  }, [record]);
+
+  // One place that turns a confirmed resolution into this screen's outcome,
+  // used both for this screen's own attempts and for a resolution another
+  // screen shared after resolving the same record.
+  const handleResult = (result: ApprovalResolution) => {
+    if (result === "success") {
+      setOutcome("approved");
+      setMessage("承認しました");
+      detailRefreshRef.current();
+    } else if (result === "refusal") {
+      setOutcome("refusal");
+      setMessage("条件が変わったため承認できませんでした。元の会話で確認してください。");
+      detailRefreshRef.current();
+    } else if (result === "target_changed") {
+      setOutcome("target_gone");
+      setMessage(
+        "承認対象が変わっていたため、承認は成立していません。最新の対象を確認し、承認できない場合は元の会話で『却下』を選んでから再依頼してください。",
+      );
+      detailRefreshRef.current();
+    } else if (result === "invalid_state") {
+      // The terminal state is confirmed, but this screen still shows the
+      // stale waiting_approval detail. Keep the approval disabled and do
+      // not claim the latest state is displayed until JobBody's detail
+      // actually reflects it; if the display re-read fails, the outcome
+      // stays "state_changed" and the button stays disabled.
+      setOutcome("state_changed");
+      setMessage("状態が変わっていました。最新の状態を取得しています。");
+      detailRefreshRef.current();
+    } else if (result === "fingerprint_mismatch") {
+      setMessage(
+        "承認の状態を照合できませんでした。新しい承認は出さず、状態を確認してから判断してください。",
+      );
+    } else {
+      setMessage(UNCONFIRMED_MESSAGE);
+    }
+  };
+  const handleResultRef = useRef(handleResult);
+  useLayoutEffect(() => {
+    handleResultRef.current = handleResult;
+  });
 
   const attempt = async (rec: UnconfirmedApproval) => {
     if (inFlight.current) return;
@@ -1052,47 +1127,33 @@ export function useApprovalRecovery(
         // §4-3: the board re-read is triggered by the success itself, not by
         // the detail re-read, and must not depend on this detail still being
         // open — the drawer may have been closed before the response arrived.
-        operations.recheck(projectRef.current, jobId, true);
+        // Address it with the project from the detail if known, else with
+        // the project saved in the record at send time (review item 7: an
+        // auto-recovery on revisit can succeed before the first detail
+        // read lands). If neither is known yet, the debt is recorded and
+        // paid when the project becomes known below.
+        const projectId = projectRef.current ?? rec.project_id ?? null;
+        if (projectId) operations.recheck(projectId, jobId, true);
+        else pendingBoardProject.current = true;
       }
       if (!live.current) return;
-      setRecord(loadUnconfirmedApproval(jobId));
-      if (result === "success") {
-        setOutcome("approved");
-        setMessage("承認しました");
-        detailRefreshRef.current();
-      } else if (result === "refusal") {
-        setOutcome("refusal");
-        setMessage("条件が変わったため承認できませんでした。元の会話で確認してください。");
-        detailRefreshRef.current();
-      } else if (result === "target_changed") {
-        setOutcome("target_gone");
-        setMessage(
-          "承認対象が変わっていたため、承認は成立していません。最新の対象を確認し、承認できない場合は元の会話で『却下』を選んでから再依頼してください。",
-        );
-        detailRefreshRef.current();
-      } else if (result === "invalid_state") {
-        // The terminal state is confirmed, but this screen still shows the
-        // stale waiting_approval detail. Keep the approval disabled and do
-        // not claim the latest state is displayed until JobBody's detail
-        // actually reflects it; if the display re-read fails, the outcome
-        // stays "state_changed" and the button stays disabled.
-        setOutcome("state_changed");
-        setMessage("状態が変わっていました。最新の状態を取得しています。");
-        detailRefreshRef.current();
-      } else if (result === "fingerprint_mismatch") {
-        setMessage(
-          "承認の状態を照合できませんでした。新しい承認は出さず、状態を確認してから判断してください。",
-        );
-      } else {
-        setMessage(UNCONFIRMED_MESSAGE);
+      if (
+        result === "success" ||
+        result === "refusal" ||
+        result === "target_changed" ||
+        result === "invalid_state"
+      ) {
+        appliedResolution.current = rec.operation_id;
       }
+      setRecord(loadUnconfirmedApproval(jobId));
+      handleResult(result);
     } finally {
       inFlight.current = false;
       if (live.current) setSending(false);
-      // An "online" that arrived mid-attempt was not a no-op: retry the
+      // An "online" that arrived mid-attempt was not a no-op: one shared
+      // reservation (per job+operation, across screens) retries the
       // still-unconfirmed record once this attempt has settled.
-      if (onlinePending.current) {
-        onlinePending.current = false;
+      if (consumeOnlineRetry(rec)) {
         const current = loadUnconfirmedApproval(jobId);
         if (current) void attemptRef.current(current);
       }
@@ -1103,18 +1164,59 @@ export function useApprovalRecovery(
     attemptRef.current = attempt;
   });
 
+  // Pay the deferred board refresh (review item 7) as soon as the project
+  // is known while this detail is mounted.
+  useEffect(() => {
+    if (pendingBoardProject.current && projectRef.current) {
+      pendingBoardProject.current = false;
+      operations.recheck(projectRef.current, jobId, true);
+    }
+  });
+
   // Keep the local record in step with saves/clears from other screens or
   // tabs sharing this storage (same-tab notifications plus "storage" events).
   useEffect(
     () =>
       subscribeUnconfirmedApprovals(() => {
         const current = loadUnconfirmedApproval(jobId);
+        const held = recordRef.current;
+        if (held && appliedResolution.current !== held.operation_id) {
+          // A resolution another screen confirmed for this very record is
+          // shared ahead of the clear: adopt the outcome itself, so this
+          // screen never treats the vanished record as a fresh start and
+          // re-enables approval on its stale waiting_approval detail.
+          const shared = loadApprovalResolution(jobId);
+          if (shared && shared.operation_id === held.operation_id) {
+            appliedResolution.current = held.operation_id;
+            handleResultRef.current(shared.resolution);
+          } else if (!current) {
+            // Cleared without a shared outcome: suppress new approvals
+            // until this screen's own detail re-read lands.
+            externalPendingSince.current = Date.now();
+            setExternalPending(true);
+            setMessage("他の画面で承認結果が確定しました。最新の状態を確認しています。");
+            detailRefreshRef.current();
+          }
+        }
         setRecord((prev) =>
           prev?.operation_id === current?.operation_id ? prev : current,
         );
       }),
     [jobId],
   );
+
+  // The suppression for an unshared external resolution lifts once a detail
+  // read that started after the resolution has actually landed here.
+  useEffect(() => {
+    if (
+      externalPending &&
+      externalPendingSince.current !== null &&
+      detailReceived > externalPendingSince.current
+    ) {
+      externalPendingSince.current = null;
+      setExternalPending(false);
+    }
+  }, [externalPending, detailReceived]);
 
   // §5 recovery triggers: reopening the detail (any job state) and regaining
   // connectivity resend the same operation_id. A record adopted from another
@@ -1129,7 +1231,7 @@ export function useApprovalRecovery(
       const current = loadUnconfirmedApproval(jobId);
       if (current) {
         setRecord(current);
-        if (inFlight.current) onlinePending.current = true;
+        if (inFlight.current) reserveOnlineRetry(current);
         else void attemptRef.current(current);
       }
     };
@@ -1137,8 +1239,14 @@ export function useApprovalRecovery(
     return () => window.removeEventListener("online", onOnline);
   }, [jobId]);
 
-  const approve = (target: VerifiedApprovalTarget | null) => {
-    if (inFlight.current || outcome === "approved" || outcome === "state_changed") return;
+  const approve = async (target: VerifiedApprovalTarget | null) => {
+    if (
+      inFlight.current ||
+      externalPending ||
+      outcome === "approved" ||
+      outcome === "state_changed"
+    )
+      return;
     // §5 multi-screen rule: if any screen already holds a record for this
     // job, adopt it — never generate, save or send a second operation_id.
     const existing = loadUnconfirmedApproval(jobId);
@@ -1148,13 +1256,16 @@ export function useApprovalRecovery(
     }
     // §4-2 fixed order: generate the ID, persist the record, and only after a
     // successful save send with that same ID. A failed save sends nothing.
+    // The project is saved with the record so a later auto-recovery success
+    // can still address its board refresh (review item 7).
     const rec: UnconfirmedApproval = {
       job_id: jobId,
       operation_id: crypto.randomUUID(),
       approval_source: "job_detail",
       ...(target ? { document_id: target.document_id, revision: target.revision } : {}),
+      ...(projectRef.current ? { project_id: projectRef.current } : {}),
     };
-    if (!saveUnconfirmedApproval(rec)) {
+    if (!(await saveUnconfirmedApproval(rec))) {
       // A record may have appeared between the check and the save; adopt it
       // instead of reporting a plain persistence failure.
       const raced = loadUnconfirmedApproval(jobId);
@@ -1175,7 +1286,7 @@ export function useApprovalRecovery(
     if (current) void attemptRef.current(current);
   };
 
-  return { record, sending, outcome, message, approve, recheckRecord };
+  return { record, sending, outcome, message, approve, recheckRecord, blocked: externalPending };
 }
 
 export function ApprovalActions({
@@ -1193,7 +1304,7 @@ export function ApprovalActions({
   recovery: ApprovalRecovery;
 }) {
   const hint = useId();
-  const { record, sending, outcome, message, approve, recheckRecord } = recovery;
+  const { record, sending, outcome, message, approve, recheckRecord, blocked } = recovery;
   const done = outcome === "approved";
   const targetGone = outcome === "target_gone";
   const stateChanged = outcome === "state_changed";
@@ -1201,7 +1312,9 @@ export function ApprovalActions({
     ? "承認しました。"
     : stateChanged
       ? "状態が変わっていました。最新の状態が表示されるまで、承認はできません。"
-      : record
+      : blocked
+        ? "他の画面で承認結果が確定しました。最新の状態が表示されるまで、承認はできません。"
+        : record
         ? "承認結果が未確認のため、新しい承認とこの画面からの差し戻しはできません。「承認結果を再確認」で同じ操作を再送できます。"
         : targetGone
           ? "承認対象が変わっています。最新の対象を確認し、承認できない場合は元の会話で『却下』を選んでから再依頼してください。"
@@ -1243,7 +1356,9 @@ export function ApprovalActions({
       <Button
         size="sm"
         className="rounded-full bg-blue-700 text-white"
-        disabled={done || sending || !canApprove || !!record || targetGone || stateChanged}
+        disabled={
+          done || sending || !canApprove || !!record || targetGone || stateChanged || blocked
+        }
         aria-describedby={hint}
         onClick={() => approve(target)}
       >

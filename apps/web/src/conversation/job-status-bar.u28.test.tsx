@@ -10,6 +10,12 @@ const mocks = vi.hoisted(() => ({
   reject: vi.fn(),
   recheck: vi.fn(),
   sync: vi.fn(async () => true),
+  targetState: vi.fn(),
+  finishOperation: vi.fn(),
+  // Review item C: the operation guard must be exercised for real — a
+  // beginOperation that always fails would mask a deleted reject guard,
+  // because the reject would stop here instead of at the guard.
+  beginOperation: vi.fn(() => ({ finish: mocks.finishOperation })),
   channelSnapshot: {
     pendingOperations: new Map(),
     jobRefusals: new Map(),
@@ -35,6 +41,7 @@ vi.mock("../board/store", () => ({
   }),
 }));
 vi.mock("../frame", () => ({ useOutboxEngine: () => ({}) }));
+vi.mock("../board/api", () => ({ fetchApprovalTargetState: mocks.targetState }));
 vi.mock("../components/time", () => ({
   ActualDuration: () => null,
   OngoingElapsed: () => null,
@@ -48,7 +55,7 @@ vi.mock("./sync-session", () => ({
   conversationSession: () => ({
     subscribe: () => () => {},
     snapshot: () => mocks.channelSnapshot,
-    beginOperation: () => null,
+    beginOperation: mocks.beginOperation,
   }),
 }));
 vi.mock("./api", () => {
@@ -121,11 +128,11 @@ function seedRecord(operationId = "op-seeded") {
   );
 }
 
-function mountBar() {
+function mountBar(status: SyncJobSnapshot["status"] = "waiting_approval") {
   return render(
     <JobStatusBar
       originMessage={origin}
-      jobs={[waitingJob]}
+      jobs={[{ ...waitingJob, status }]}
       confirmedRows={[]}
       membersById={new Map()}
       projects={[]}
@@ -191,5 +198,86 @@ describe(
       expect.objectContaining({ operationId: "op-online" }),
     );
     await waitFor(() => expect(window.localStorage.getItem(KEY)).toBeNull(), { timeout: 20000 });
+  });
+
+  // Review item 2: recovery must not be limited to waiting_approval. The
+  // approval may already have landed (completed) while its response was
+  // lost; resending the same ID replays the stored success and clears it.
+  it("recovers a seeded record on revisit even though the job is already completed", async () => {
+    seedRecord("op-done");
+    mocks.approve.mockResolvedValue(success);
+    mountBar("completed");
+    await waitFor(() => expect(mocks.approve).toHaveBeenCalledTimes(1), { timeout: 20000 });
+    expect(mocks.approve.mock.calls[0]?.[1]).toEqual(
+      expect.objectContaining({ operationId: "op-done", approvalSource: "job_detail" }),
+    );
+    await waitFor(() => expect(window.localStorage.getItem(KEY)).toBeNull(), { timeout: 20000 });
+  });
+
+  // Review item 2: the job was rejected on another device (cancelled) while
+  // the approval outcome was unconfirmed; the same-ID resend ends the record
+  // via invalid_state plus the confirmed terminal state.
+  it("recovers a seeded record on revisit even though the job is already cancelled", async () => {
+    seedRecord("op-cancelled");
+    mocks.approve.mockRejectedValue(
+      Object.assign(new Error("invalid_state"), { status: 409, code: "invalid_state" }),
+    );
+    mocks.targetState.mockResolvedValue({
+      jobStatus: "cancelled",
+      target: { state: "explicit_null" },
+    });
+    mountBar("cancelled");
+    await waitFor(() => expect(mocks.approve).toHaveBeenCalledTimes(1), { timeout: 20000 });
+    expect(mocks.approve.mock.calls[0]?.[1]).toEqual(
+      expect.objectContaining({ operationId: "op-cancelled" }),
+    );
+    await waitFor(() => expect(window.localStorage.getItem(KEY)).toBeNull(), { timeout: 20000 });
+  });
+
+  // Review item 2: connectivity recovery also applies in a terminal state.
+  it("resends the same ID on online even though the job is already completed", async () => {
+    seedRecord("op-done-online");
+    mocks.approve.mockRejectedValueOnce(new Error("offline")).mockResolvedValue(success);
+    mountBar("completed");
+    await waitFor(() => expect(mocks.approve).toHaveBeenCalledTimes(1), { timeout: 20000 });
+    expect(window.localStorage.getItem(KEY)).not.toBeNull();
+    window.dispatchEvent(new Event("online"));
+    await waitFor(() => expect(mocks.approve).toHaveBeenCalledTimes(2), { timeout: 20000 });
+    expect(mocks.approve.mock.calls[1]?.[1]).toEqual(
+      expect.objectContaining({ operationId: "op-done-online" }),
+    );
+    await waitFor(() => expect(window.localStorage.getItem(KEY)).toBeNull(), { timeout: 20000 });
+  });
+
+  // Review item C: with a beginOperation that would succeed, the unconfirmed
+  // guard itself must stop the reject while the record exists — and after a
+  // definitive refusal clears the record, the reject must actually be sent.
+  it("blocks reject at the action guard while unconfirmed, then sends it after a definitive refusal", async () => {
+    seedRecord("op-guard");
+    mocks.approve.mockImplementation(() => new Promise(() => {}));
+    mountBar();
+    const reject = screen.getByTestId("job-reject-job-wait") as HTMLButtonElement;
+    fireEvent.click(reject);
+    expect(mocks.beginOperation).not.toHaveBeenCalled();
+    expect(mocks.reject).not.toHaveBeenCalled();
+    expect(window.localStorage.getItem(KEY)).not.toBeNull();
+  });
+
+  it("sends the reject once a definitive refusal has cleared the record", async () => {
+    seedRecord("op-refused");
+    mocks.approve.mockRejectedValue(
+      Object.assign(new Error("acceptance_conditions_changed"), {
+        status: 409,
+        code: "acceptance_conditions_changed",
+      }),
+    );
+    mocks.reject.mockResolvedValue({});
+    mountBar();
+    await waitFor(() => expect(window.localStorage.getItem(KEY)).toBeNull(), { timeout: 20000 });
+    const reject = screen.getByTestId("job-reject-job-wait") as HTMLButtonElement;
+    await waitFor(() => expect(reject.disabled).toBe(false), { timeout: 20000 });
+    fireEvent.click(reject);
+    await waitFor(() => expect(mocks.reject).toHaveBeenCalledTimes(1), { timeout: 20000 });
+    expect(mocks.beginOperation).toHaveBeenCalled();
   });
 });

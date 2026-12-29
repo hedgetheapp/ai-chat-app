@@ -1,7 +1,11 @@
 import { Link } from "@tanstack/react-router";
 import { useContext, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { useOpenJobDetail } from "../board";
-import { resolveUnconfirmedApproval } from "../board/approval-recovery";
+import {
+  consumeOnlineRetry,
+  reserveOnlineRetry,
+  resolveUnconfirmedApproval,
+} from "../board/approval-recovery";
 import {
   loadUnconfirmedApproval,
   subscribeUnconfirmedApprovals,
@@ -158,14 +162,14 @@ export function JobStatusBar({
   void unconfirmedVersion;
   const approvalAttempted = useRef(new Map<string, string>());
   const approvalInFlight = useRef(new Set<string>());
-  const approvalOnlinePending = useRef(new Set<string>());
   const recoverApproval = async (job: SyncJobSnapshot, viaOnline = false) => {
     const rec = loadUnconfirmedApproval(job.job_id);
     if (!rec) return;
     if (approvalInFlight.current.has(job.job_id)) {
       // An "online" that arrives mid-attempt must not be swallowed by the
-      // in-flight dedupe: retry once the current attempt settles.
-      if (viaOnline) approvalOnlinePending.current.add(job.job_id);
+      // in-flight dedupe: reserve one shared retry (per job+operation, across
+      // screens) that fires once the current attempt settles.
+      if (viaOnline) reserveOnlineRetry(rec);
       return;
     }
     approvalInFlight.current.add(job.job_id);
@@ -180,7 +184,7 @@ export function JobStatusBar({
       }
     } finally {
       approvalInFlight.current.delete(job.job_id);
-      if (approvalOnlinePending.current.delete(job.job_id)) {
+      if (consumeOnlineRetry(rec)) {
         const current = jobsRef.current.find((item) => item.job_id === job.job_id);
         if (current && loadUnconfirmedApproval(job.job_id)) {
           void recoverApprovalRef.current(current);
@@ -196,9 +200,14 @@ export function JobStatusBar({
   useEffect(() => {
     jobsRef.current = jobs;
   });
+  // §5 (review item 2): recovery is NOT limited to jobs still shown as
+  // waiting_approval. If the approval already landed (completed) or the job
+  // was rejected elsewhere (cancelled) while the response was lost, the
+  // record can only be resolved by resending the same operation_id here —
+  // the resend replays the stored success or ends via invalid_state plus
+  // the confirmed terminal state.
   useEffect(() => {
     for (const job of jobs) {
-      if (job.status !== "waiting_approval") continue;
       const rec = loadUnconfirmedApproval(job.job_id);
       if (!rec || approvalAttempted.current.get(job.job_id) === rec.operation_id) continue;
       approvalAttempted.current.set(job.job_id, rec.operation_id);
@@ -208,7 +217,7 @@ export function JobStatusBar({
   useEffect(() => {
     const onOnline = () => {
       for (const job of jobsRef.current) {
-        if (job.status === "waiting_approval" && loadUnconfirmedApproval(job.job_id)) {
+        if (loadUnconfirmedApproval(job.job_id)) {
           void recoverApprovalRef.current(job, true);
         }
       }

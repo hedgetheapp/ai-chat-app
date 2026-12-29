@@ -978,7 +978,6 @@ export type ApproveJobParams = {
 } & (
   | { readonly approvalMessageId: string; readonly approvalSource?: never }
   | { readonly approvalMessageId?: never; readonly approvalSource: "job_detail" }
-  | { readonly approvalMessageId?: never; readonly approvalSource?: never }
 );
 
 export async function approveJobApi(
@@ -993,6 +992,15 @@ export async function approveJobApi(
   if (params.approvalMessageId !== undefined && params.approvalSource !== undefined) {
     throw new ConversationApiError(
       "approval_message_id and approval_source are exclusive",
+      400,
+      "invalid_approve_input",
+    );
+  }
+  if (params.approvalMessageId === undefined && params.approvalSource === undefined) {
+    // §2.1: one of the two modes must be chosen; omitting both is an input
+    // error the Worker rejects, so fail before sending anything.
+    throw new ConversationApiError(
+      "approval_message_id or approval_source is required",
       400,
       "invalid_approve_input",
     );
