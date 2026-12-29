@@ -5,6 +5,8 @@ import dev.hedgetheapp.aichat.core.network.ApiResult
 import dev.hedgetheapp.aichat.core.network.HttpKind
 import dev.hedgetheapp.aichat.core.outbox.NewMessageDraft
 import dev.hedgetheapp.aichat.core.sync.WebSyncHealth
+import dev.hedgetheapp.aichat.ui.conversation.Member
+import dev.hedgetheapp.aichat.ui.conversation.MembersApi
 import dev.hedgetheapp.aichat.ui.session.AppServices
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
@@ -36,6 +38,8 @@ internal data class ThreadState(
     val paging: Boolean = false, val sending: Boolean = false, val failure: String? = null,
     val sendNotice: String? = null,
     val syncCursor: Long = 0L, val historyEpoch: Long = 0L, val resetFor: String? = null,
+    // Presentation only; never use these records as eligible send recipients.
+    val displayMembers: Map<String, Member> = emptyMap(),
 ) {
     // A retry may re-open the same thread. Its reset obligation survives lifecycle restarts.
     fun emptyHistory(reset: String?) = copy(replies = emptyList(), syncCursor = 0L,
@@ -117,6 +121,7 @@ internal class ThreadHolder(
     private val screenScope: CoroutineScope, private val onAuthExpired: () -> Unit,
 ) {
     private val api = ThreadApi(services.apiClient)
+    private val displayApi = MembersApi(services.apiClient)
     private val mutable = MutableStateFlow(ThreadState())
     val state = mutable.asStateFlow()
     private val s get() = mutable.value
@@ -132,7 +137,8 @@ internal class ThreadHolder(
         val active = CoroutineScope(screenScope.coroutineContext + SupervisorJob(screenScope.coroutineContext[Job]))
         run = active
         val preferred = s.recipient
-        mutable.value = s.copy(busy = true, ready = false, threadId = null, failure = null, paging = false)
+        mutable.value = s.copy(busy = true, ready = false, threadId = null, failure = null, paging = false,
+            displayMembers = emptyMap())
         active.launch {
             val signal = Channel<Unit>(Channel.CONFLATED)
             try {
@@ -153,6 +159,8 @@ internal class ThreadHolder(
                 subscribed = thread.id
                 services.webSyncClient.subscribe(thread.id)
                 signal.trySend(Unit)
+                // Separate child: never wait on color/role enrichment before reading replies.
+                active.launch { loadDisplayMembers(active) }
                 for (ignored in signal) {
                     try {
                         reads.withLock { sync(thread.id) }
@@ -165,6 +173,22 @@ internal class ThreadHolder(
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) { showFailure(active, e, "スレッドを読み込めません") }
             finally { signal.close() }
+        }
+    }
+
+    private suspend fun loadDisplayMembers(owner: CoroutineScope) {
+        val result = try {
+            displayApi.list()
+        } catch (e: CancellationException) { throw e }
+        catch (_: Exception) { return } // Keep neutral styling; do not disable the thread.
+        currentCoroutineContext().ensureActive()
+        if (run !== owner) return
+        when (result) {
+            is ApiResult.Ok -> mutable.value = s.copy(displayMembers = result.value.associateBy { it.id })
+            is ApiResult.Err -> if (result.kind == HttpKind.AUTH_REQUIRED) {
+                // Only an explicit auth error takes the existing, once-only expiry path.
+                showFailure(owner, ReadFailure(true, "認証が期限切れです"), "認証が期限切れです")
+            }
         }
     }
 
