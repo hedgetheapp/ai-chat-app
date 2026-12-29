@@ -1,5 +1,5 @@
 import { Link, useNavigate, useParams, useSearch } from "@tanstack/react-router";
-import { Sparkles } from "lucide-react";
+import { List, Sparkles } from "lucide-react";
 import {
   type MouseEvent,
   type ReactNode,
@@ -1206,7 +1206,7 @@ function DetailView({
                 if (onOpenNoteList) leave.ask(onOpenNoteList);
               }}
             >
-              <span aria-hidden="true">≡</span>
+              <List size={16} strokeWidth={1.75} aria-hidden="true" />
             </button>
           ) : moveTarget ? (
             returnButton

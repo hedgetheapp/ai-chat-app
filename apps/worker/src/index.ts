@@ -131,6 +131,15 @@ export function createApp({
   });
   const verifyOrigin = requireOrigin(failures);
 
+  worker.use("*", async (c, next) => {
+    await next();
+    // 全 API 応答へ MIME スニッフィング防止ヘッダーを付ける（共通経路で1箇所）。
+    // WebSocket の 101 応答はヘッダーを書き換えられないため対象外にする。
+    if (c.req.header("Upgrade")?.toLowerCase() !== "websocket") {
+      c.header("X-Content-Type-Options", "nosniff");
+    }
+  });
+
   worker.use("*", (c, next) => {
     // 全リクエストを全体件数へちょうど1回計上し、/api/v1/ 配下は主体にも分類する。
     // 主体対応：Runner の結果確定（complete）→ result_commit、Runner の実行系
