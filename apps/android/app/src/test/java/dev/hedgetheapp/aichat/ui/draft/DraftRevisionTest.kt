@@ -261,6 +261,23 @@ class DraftRevisionTest {
         }
     }
 
+    @Test fun explicitAllAndInvalidSelectionSurviveTheDraftRoundTrip() {
+        // Thread "all" is an empty recipients list plus the explicit marker;
+        // without the marker it would restore as the origin-only default.
+        val all = DraftData("本文", allSelected = true)
+        val allObj = Json.parseToJsonElement(DraftRecord.encode(all).decodeToString()).jsonObject
+        assertEquals(setOf("text", "all"), allObj.keys)
+        assertEquals(all, DraftRecord.decode(DraftRecord.encode(all)))
+        // A disappeared explicit selection stays marked invalid, and legacy
+        // single-recipient drafts decode as plain explicit selections.
+        val invalid = DraftData("本文", listOf("gone"), recipientsInvalid = true)
+        assertEquals(invalid, DraftRecord.decode(DraftRecord.encode(invalid)))
+        assertEquals(DraftData(recipients = listOf("member")),
+            DraftRecord.decode("""{"recipient":"member"}""".toByteArray(Charsets.UTF_8)))
+        assertEquals(DraftData("本文", allSelected = true),
+            DraftRecord.decode("""{"text":"本文","all":true}""".toByteArray(Charsets.UTF_8)))
+    }
+
     @Test fun malformedKnownFieldTypesAndUnknownFieldAlongsideTextCannotBeOverwritten() {
         val path = folder.newFile("wrong-shapes")
         for ((raw, field) in listOf(

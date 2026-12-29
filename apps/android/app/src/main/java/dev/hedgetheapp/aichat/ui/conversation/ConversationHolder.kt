@@ -74,6 +74,9 @@ internal interface ConversationPort {
     suspend fun sync(after: Long): ApiResult<Sync>
     suspend fun page(before: Long): ApiResult<OlderPage>
     suspend fun members(): ApiResult<List<Member>>
+    // The roster that "all" expands over: a project's active assignments when
+    // this conversation belongs to a project, the global member list otherwise.
+    suspend fun recipientRoster(): ApiResult<List<Member>> = members()
     suspend fun enqueue(text: String, recipientIds: List<String>)
     // Keep existing test ports/callers compatible; never silently drop a non-null quote.
     suspend fun enqueue(text: String, recipientIds: List<String>, quoteMessageId: String?) {
@@ -87,6 +90,21 @@ internal class ConversationServices(private val services: AppServices, private v
     private val memberApi = MembersApi(services.apiClient)
     override suspend fun sync(after: Long) = services.conversationApi.sync(id, afterSeq = after)
     override suspend fun members() = memberApi.list()
+    override suspend fun recipientRoster(): ApiResult<List<Member>> =
+        when (val result = services.apiClient.getJson("/api/v1/conversations/" + segment(id))) {
+            is ApiResult.Err -> result
+            is ApiResult.Ok -> {
+                val binding = confirmationBinding(id, result.value)
+                val projectId = binding?.projectId
+                when {
+                    binding == null -> ApiResult.Err(HttpKind.UNKNOWN, result.status, null)
+                    projectId == null -> memberApi.list()
+                    // Project conversations expand "all" over the project's active
+                    // assignments only; unassigned members must never be included.
+                    else -> memberApi.projectRoster(projectId)
+                }
+            }
+        }
     override suspend fun confirmationBinding(): ConfirmationBinding? =
         when (val result = services.apiClient.getJson("/api/v1/conversations/" + segment(id))) {
             is ApiResult.Ok -> confirmationBinding(id, result.value)
@@ -355,7 +373,12 @@ internal fun quoteJumpIndex(ordered: List<Message>, conversationId: String, id: 
 
 internal data class ConversationState(
     val timeline: Timeline = Timeline(), val recipients: List<Member> = emptyList(),
-    val recipientIds: List<String> = emptyList(), val text: String = "", val syncing: Boolean = false,
+    val recipientIds: List<String> = emptyList(),
+    // True when a saved explicit selection no longer resolves against the
+    // current roster. Sending is blocked until the user picks recipients again;
+    // the saved selection is never silently remapped or shrunk.
+    val recipientsInvalid: Boolean = false,
+    val text: String = "", val syncing: Boolean = false,
     val paging: Boolean = false, val sending: Boolean = false, val initialReady: Boolean = false,
     val failures: Map<Operation, String> = emptyMap(),
     val confirmation: ConversationConfirmation? = null,
@@ -373,6 +396,7 @@ internal class ConversationHolder(
     private var draftConflict = false
     private val mutable = MutableStateFlow(ConversationState(
         text = initial.text, recipientIds = initial.recipients,
+        recipientsInvalid = initial.recipientsInvalid,
         quote = initial.quote?.takeIf { it.conversation_id == conversationId && it.id.isNotBlank() },
     ))
     private fun draftWarning(message: String) = mutable.update {
@@ -391,7 +415,8 @@ internal class ConversationHolder(
         if (expired || mutable.value.sending) return
         val previous = mutable.value
         if (resetQuoteCheck) restoredQuote = null
-        val data = DraftData(next.text, next.recipientIds, next.quote)
+        val data = DraftData(next.text, next.recipientIds, next.quote,
+            recipientsInvalid = next.recipientsInvalid)
         draftConflict = drafts?.change(data) == false
         mutable.value = next.copy(failures = previous.failures)
         if (draftConflict) draftWarning("下書きを保存できません。画面を開き直してください")
@@ -550,14 +575,19 @@ internal class ConversationHolder(
         if (expired || !membersGate.tryLock()) return
         try {
             clear(Operation.MEMBERS)
-            val members = value(port.members(), Operation.MEMBERS) ?: return
+            val members = value(port.recipientRoster(), Operation.MEMBERS) ?: return
             acceptOtherScreenClear()
             val active = members.filterNot { it.is_archived }.distinctBy { it.id }
             mutable.update { s ->
-                val saved = drafts?.version?.data?.recipients.orEmpty()
+                val savedData = drafts?.version?.data
+                val saved = savedData?.recipients.orEmpty()
                 val wanted = s.recipientIds.ifEmpty { saved }
-                val pruned = wanted.filter { id -> active.any { it.id == id } }
-                s.copy(recipients = active, recipientIds = pruned)
+                // Keep the saved selection verbatim. If any of it no longer
+                // resolves, mark the selection invalid instead of pruning it
+                // into a different (smaller or "all") destination.
+                val invalid = (savedData?.recipientsInvalid == true && wanted.isNotEmpty()) ||
+                    wanted.any { id -> active.none { it.id == id } }
+                s.copy(recipients = active, recipientIds = wanted, recipientsInvalid = invalid)
             }
         } catch (e: CancellationException) { throw e }
         catch (_: Exception) { failed(Operation.MEMBERS) }
@@ -567,12 +597,18 @@ internal class ConversationHolder(
         acceptOtherScreenClear()
         val s = mutable.value
         if (s.recipients.none { it.id == id }) return
-        val ids = if (id in s.recipientIds) s.recipientIds.filterNot { it == id } else s.recipientIds + id
-        editDraft(s.copy(recipientIds = ids))
+        // Re-selecting from an invalid selection starts from its resolvable
+        // part; the tap is the explicit new selection replacing the stale one.
+        val base = if (s.recipientsInvalid)
+            s.recipientIds.filter { rid -> s.recipients.any { it.id == rid } } else s.recipientIds
+        val ids = if (id in base) base.filterNot { it == id } else base + id
+        // A fresh explicit pick is the user's re-selection: it clears the
+        // invalid state left by a disappeared saved recipient.
+        editDraft(s.copy(recipientIds = ids, recipientsInvalid = false))
     }
     fun selectAllRecipients() {
         acceptOtherScreenClear()
-        editDraft(mutable.value.copy(recipientIds = emptyList()))
+        editDraft(mutable.value.copy(recipientIds = emptyList(), recipientsInvalid = false))
     }
     fun edit(text: String) {
         val before = mutable.value.text
@@ -598,6 +634,10 @@ internal class ConversationHolder(
         try {
             acceptOtherScreenClear()
             val s = mutable.value
+            if (s.recipientsInvalid) {
+                draftWarning("保存した宛先の一部が無効になりました。宛先を選び直してください")
+                return
+            }
             val targets = s.recipientIds.ifEmpty { s.recipients.map { it.id } }
                 .filter { id -> s.recipients.any { it.id == id } }.distinct()
             if (targets.isEmpty()) return

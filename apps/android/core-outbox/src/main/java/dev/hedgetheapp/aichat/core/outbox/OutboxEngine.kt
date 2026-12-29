@@ -14,6 +14,7 @@ class OutboxEngine(
     private val scope: CoroutineScope,
 ) {
     companion object {
+        const val MAX_RECIPIENTS = 32
         // Single application process. All instances that can send use this
         // lock, held through network completion AND durable settlement.
         private val senderLock = Mutex()
@@ -26,6 +27,10 @@ class OutboxEngine(
         require(conversationId.isNotBlank() && body.contentMd.isNotBlank() &&
             body.recipientMemberIds.isNotEmpty() && body.recipientMemberIds.all { it.isNotBlank() })
         val ids = body.recipientMemberIds.distinct()
+        // Validate the deduplicated count BEFORE persisting: the Worker rejects
+        // more than 32 recipients permanently, so an over-limit row would never
+        // succeed on retry. Throwing here keeps the caller's draft and selection.
+        require(ids.size in 1..MAX_RECIPIENTS) { "recipient count ${ids.size} out of range 1..$MAX_RECIPIENTS" }
         val id = UUID.randomUUID().toString()
         dao.insertNew(OutboxEntry(messageId = id, conversationId = conversationId, contentMd = body.contentMd,
             recipientMemberId = ids.first(), recipientMemberIdsJson = encodeRecipientIds(ids),

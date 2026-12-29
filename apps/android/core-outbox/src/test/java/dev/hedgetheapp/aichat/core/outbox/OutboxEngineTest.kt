@@ -140,6 +140,20 @@ class OutboxEngineTest {
         assertNull(dao.claim(13_999L))
         assertEquals(id,dao.claim(14_000L)?.messageId)
     }
+    @Test fun enqueueRejectsMoreThan32DistinctRecipientsBeforePersisting() = runBlocking {
+        val engine = OutboxEngine(dao, MessageSender { error("should not send") }, scope)
+        val tooMany = (1..33).map { "m$it" }
+        try {
+            engine.enqueue("c", draft.copy(recipientMemberIds = tooMany))
+            fail("33 distinct recipients must be rejected before persisting")
+        } catch (expected: IllegalArgumentException) {
+            // The caller keeps its draft and selection; nothing was stored.
+        }
+        assertTrue(dao.observe().first().isEmpty())
+        // Exactly 32 is accepted, and duplicates are removed before counting.
+        val atLimit = engine.enqueue("c", draft.copy(recipientMemberIds = tooMany.drop(1) + "m2"))
+        assertEquals(32, dao.find(atLimit)!!.recipientIds().size)
+    }
     @Test fun enqueueStoresFirstRecipientAndDeduplicatesInOrder() = runBlocking {
         val engine = OutboxEngine(dao, MessageSender { error("should not send") }, scope)
         val id = engine.enqueue("c", draft.copy(recipientMemberIds = listOf("m2", "m1", "m2", "m3", "m1")))

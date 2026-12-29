@@ -32,6 +32,14 @@ import kotlinx.serialization.json.put
 // A local UI value, not a generated wire model. DraftRecord owns the v1 envelope codec.
 internal data class DraftData(
     val text: String = "", val recipients: List<String> = emptyList(), val quote: Message? = null,
+    // An empty recipients list is ambiguous on its own: it is the thread composer's
+    // initial origin default AND an explicit "all members" choice. Persist the
+    // explicit-all choice so a thread draft restores as all, not as the origin.
+    val allSelected: Boolean = false,
+    // A saved explicit selection whose members have since disappeared (archived
+    // or removed). Distinct from any valid selection: sending stays blocked
+    // until the user picks recipients again. Never silently remap or shrink it.
+    val recipientsInvalid: Boolean = false,
 )
 internal data class DraftVersion(val id: String, val data: DraftData,
     val written: CompletableDeferred<Boolean>,
@@ -145,7 +153,14 @@ internal class DraftEditor(private val cell: DraftCell, private val live: () -> 
 // interpreted as defaults: the malformed record is retained without writes.
 internal object DraftRecord {
     private val json = Json { ignoreUnknownKeys = false }
-    private val keys = setOf("text", "recipients", "recipient", "quote")
+    private val keys = setOf("text", "recipients", "recipient", "quote", "all", "recipients_invalid")
+
+    private fun flag(obj: JsonObject, key: String): Boolean {
+        val raw = obj[key] ?: return false
+        val primitive = raw as? JsonPrimitive ?: throw SerializationException("v1 draft field $key must be a boolean")
+        if (primitive.isString) throw SerializationException("v1 draft field $key must be a boolean")
+        return primitive.booleanOrNull ?: throw SerializationException("v1 draft field $key must be a boolean")
+    }
 
     private fun string(value: JsonElement, key: String): String =
         (value as? JsonPrimitive)?.takeIf { it.isString }?.content
@@ -174,7 +189,8 @@ internal object DraftRecord {
             is JsonObject -> json.decodeFromJsonElement(Message.serializer(), raw)
             else -> throw SerializationException("v1 draft field quote must be an object or null")
         }
-        return DraftData(text, recipients, quote)
+        return DraftData(text, recipients, quote,
+            allSelected = flag(obj, "all"), recipientsInvalid = flag(obj, "recipients_invalid"))
     }
 
     fun open(io: Executor, read: () -> ByteArray?, persist: (DraftData) -> Unit): DraftCell {
@@ -195,6 +211,10 @@ internal object DraftRecord {
             if (data.recipients.isNotEmpty()) {
                 put("recipients", JsonArray(data.recipients.map { JsonPrimitive(it) }))
             }
+            // Explicit-all has an empty recipients list, so it needs its own key;
+            // omitting it would restore the draft as the thread origin default.
+            if (data.allSelected) put("all", true)
+            if (data.recipientsInvalid) put("recipients_invalid", true)
             data.quote?.let { put("quote", json.encodeToJsonElement(Message.serializer(), it)) }
         }
         return json.encodeToString(JsonObject.serializer(), obj).toByteArray(Charsets.UTF_8)
