@@ -475,6 +475,56 @@ class BoardHolderTest {
         assertTrue(h.flow.value.approvalPending)
     }
 
+    @Test fun post409RefetchApplyingDetailBeforeReopenGetRestoresSuppression() {
+        // Mandatory 5-2 (round 10 regression table): A is in flight; the
+        // same job is reopened (GET② starts and stays in flight); A's
+        // approval_target_changed 409 arrives and its refetch GET③
+        // applies a NON-terminating detail (same target, still
+        // waiting_approval) BEFORE GET② returns. Round 9 applied GET③
+        // outside readDetail() without syncPending, so the sheet showed
+        // approvalPending=false while A's record was still
+        // unconfirmed — a tap minted operation B over it (and reject
+        // was re-enabled). Round 10: applying GET③ re-syncs the
+        // unconfirmed state, and GET②'s later stale discard cannot
+        // lift it either.
+        val f = ApproveFixture()
+        val replyA = CompletableDeferred<ApiResult<ApproveReceipt>>()
+        var approveCount = 0
+        f.approveResponse = {
+            if (++approveCount == 1) replyA.await()
+            else ApiResult.Ok(ApproveReceipt("completed", "j", "succ"), 200)
+        }
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val h = f.holder(scope) // GET① applies the default detail
+        h.approve() // A saved and sent; its response is still in flight
+        assertEquals(1, f.approveCalls.size)
+        val opA = f.approveCalls.single()
+        // Reopen the same job: open() resets the sheet flags and starts
+        // GET②, which stays in flight behind a deferred.
+        val get2 = CompletableDeferred<ApiResult<JobDetail>>()
+        f.detailQueue.add { get2.await() } // GET②
+        f.detailQueue.add { ApiResult.Ok(f.detailNow(), 200) } // GET③ (post-409 refetch)
+        h.open("j")
+        assertFalse(h.flow.value.approvalPending) // reset by the reopen
+        // A's 409 arrives; GET③ runs and applies the non-terminating
+        // detail first.
+        replyA.complete(conflict("approval_target_changed"))
+        assertEquals("j", h.flow.value.detail!!.job.id)
+        assertTrue("GET③ must restore the unconfirmed state, sheet was ${h.flow.value}",
+            h.flow.value.approvalPending)
+        assertTrue(f.store.load("j") is PendingApprovalLoad.Present)
+        // Neither a new approval (operation B) nor a rejection may go out.
+        h.approve()
+        assertEquals(listOf(opA), f.approveCalls)
+        h.perform(h.flow.value.detail!!.job.target(), Write.Reject)
+        assertTrue(f.rejectCalls.isEmpty())
+        // GET② finally returns and is discarded as stale; suppression stays.
+        get2.complete(ApiResult.Ok(f.detailNow(), 200))
+        assertTrue(h.flow.value.approvalPending)
+        assertEquals(listOf(opA), f.approveCalls)
+        scope.cancel()
+    }
+
     @Test fun fingerprintMismatchKeepsRecordAndNeverMintsNewOperationId() {
         val f = ApproveFixture()
         f.approveResponse = { conflict("fingerprint_mismatch") }

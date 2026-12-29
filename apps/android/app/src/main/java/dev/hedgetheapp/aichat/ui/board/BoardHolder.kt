@@ -714,6 +714,30 @@ internal class BoardHolder(
             target.document_id, target.revision)
         change { it.copy(approving = true, approvalNotice = null) }
         scope.launch {
+            // Mandatory 5-2 (round 10): the sheet flags are not the only
+            // guard — consult the store itself before minting a new
+            // operation. If an unconfirmed record for this job is still
+            // outstanding (e.g. this sheet was reopened and a post-409
+            // refetch applied a detail without restoring the pending
+            // state), sync the sheet from the store and refuse: a
+            // different operation_id must never replace it. A
+            // known-unsent remnant is cleaned by syncPending first and
+            // the new operation proceeds only once the store is free.
+            when (store.load(job.id)) {
+                is PendingApprovalLoad.Present, PendingApprovalLoad.Unreadable -> {
+                    syncPending(job.id, resume = false)
+                    change { it.copy(approving = false) }
+                    return@launch
+                }
+                is PendingApprovalLoad.FailedUnsent -> {
+                    syncPending(job.id, resume = false)
+                    if (store.load(job.id) !is PendingApprovalLoad.None) {
+                        change { it.copy(approving = false) }
+                        return@launch
+                    }
+                }
+                PendingApprovalLoad.None -> Unit
+            }
             // The record is a few hundred bytes in one small file; the save stays
             // on the holder's confined dispatcher so ordering is deterministic:
             // generate -> save -> only then send.
@@ -854,9 +878,20 @@ internal class BoardHolder(
                         comparison = null, comparisonLoading = false, comparisonError = null,
                         approvalNotice = "状態が変わっていました。最新の状態を表示しています。") }
                 } else if (identity) {
-                    if (isSelected(ctx)) change { it.copy(approving = false,
-                        detail = (fresh as ApiResult.Ok).value,
-                        approvalNotice = "承認結果は未確認です。詳細を開き直すと自動で再確認します。") }
+                    if (isSelected(ctx)) {
+                        change { it.copy(approving = false,
+                            detail = (fresh as ApiResult.Ok).value,
+                            approvalNotice = "承認結果は未確認です。詳細を開き直すと自動で再確認します。") }
+                        // Mandatory 5-2 (round 10): this refetch APPLIED
+                        // a detail outside readDetail(), so the pending
+                        // state must be re-synced from the store here —
+                        // a reopen's GET that is later discarded as stale
+                        // never reaches syncPending, and without this the
+                        // sheet shows the job with approvalPending=false
+                        // while the record is still unconfirmed, letting
+                        // a different operation overwrite it.
+                        syncPending(record.jobId, resume = false)
+                    }
                 } else {
                     if (isSelected(ctx)) change { it.copy(approving = false,
                         approvalNotice = "状態が変わっていましたが、最新の状態を取得できませんでした。承認は無効のままです。") }
@@ -923,6 +958,15 @@ internal class BoardHolder(
                             comparisonError = if (targetChanged) null else it.comparisonError) }
                         // If the target changed, the diff button reappears for
                         // the new target (comparison is null again).
+                        // Mandatory 5-2 (round 10): as in the
+                        // invalid_state branch — this refetch applied a
+                        // detail outside readDetail(), so re-sync the
+                        // unconfirmed state from the store. The record
+                        // was NOT terminated by this detail (that is why
+                        // this branch runs), so syncPending restores
+                        // approvalPending/pendingRecord and the sheet
+                        // cannot mint a different operation over it.
+                        syncPending(record.jobId, resume = false)
                     }
                     if (isSelected(ctx)) change { it.copy(approving = false,
                         approvalNotice = "承認結果は未確認です。詳細を開き直すと自動で再確認します。") }

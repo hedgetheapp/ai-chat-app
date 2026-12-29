@@ -83,6 +83,12 @@ class ApprovalPendingStoreTest {
         // rename does NOT un-commit the save — the previous shape (report
         // failure + delete the main file) left a sendable record behind
         // whenever the delete itself failed.
+        // Round 10 (mandatory 5-2): this test's purpose is the save's own
+        // establishment under a post-rename read fault, NOT permission to
+        // overwrite an unconfirmed prior operation — so the prior
+        // operation is settled (cleared) first, and the read fault is
+        // injected only from the second save on. The prior-protection
+        // side is covered by unconfirmedPresentRefusesDifferentOperationSave.
         val dir = tmp.newFolder()
         var failMainRead = false
         val mainPath = FileApprovalPendingStore(dir, "scope").fileFor("job1")
@@ -91,6 +97,7 @@ class ApprovalPendingStoreTest {
             f.readBytes()
         })
         assertTrue(s.save(PendingApproval("job1", "op1", "doc1", 3)))
+        assertTrue(s.clear("job1", "op1"))
         failMainRead = true
         assertTrue(s.save(PendingApproval("job1", "op2", "doc1", 4)))
         // The save reported success, and what loads later is exactly the
@@ -115,6 +122,12 @@ class ApprovalPendingStoreTest {
             },
             deleteOp = { false }) // every delete fails
         assertTrue(s.save(PendingApproval("job1", "op1", "doc1", 3)))
+        // Round 10 (mandatory 5-2): settle the prior operation first —
+        // this test verifies the rename commit point under read+delete
+        // failure, not overwriting an unconfirmed record (that refusal
+        // is covered separately). Deletion itself always fails here, so
+        // the settle lands through the durable tombstone channel.
+        assertTrue(s.clear("job1", "op1"))
         failMainRead = true
         assertTrue(s.save(PendingApproval("job1", "op2", "doc1", 4)))
         assertEquals(PendingApprovalLoad.Present(PendingApproval("job1", "op2", "doc1", 4)),
@@ -2072,5 +2085,413 @@ class ApprovalPendingStoreTest {
         File(mainPath2.path + ".committed").writeBytes("opA".toByteArray())
         assertEquals(PendingApprovalLoad.Unreadable, probe2.load("job1"))
         assertFalse(probe2.clearFailedUnsent("job1", "opA"))
+    }
+
+    // ---- Review follow-up 10: rounds for mandatories 5/6/9/11/12/13/14/18/19 ----
+
+    @Test fun delayedRestrictionRefusedWhenOnlyBodyOfNewerOperationUnreadable() {
+        // Mandatory 5-1 (round 10 regression table): B's body ALONE is
+        // unreadable (F:B + .committed=B readable, sidecar confirmed
+        // absent). Round 9's exception (a) — identity confirmed by B's
+        // committed evidence — let a delayed restriction update for the
+        // OLDER operation A through, replacing B's evidence. Round 10:
+        // exception (a) never authorises a restriction update for a
+        // different operation.
+        val dir = tmp.newFolder()
+        val recordB = PendingApproval("job1", "opB", "doc1", 3)
+        assertTrue(store(dir).save(recordB))
+        val probe = store(dir)
+        val mainPath = probe.fileFor("job1")
+        val faulty = FileApprovalPendingStore(dir, "scope",
+            readOp = { f ->
+                if (f == mainPath) throw java.io.IOException("body read fault")
+                f.readBytes()
+            })
+        assertEquals(PendingApprovalLoad.Unreadable, faulty.load("job1"))
+        assertFalse(faulty.save(
+            PendingApproval("job1", "opA", "doc1", 3, stateCheckOnly = true)))
+        // B's evidence is untouched once reads recover.
+        assertEquals(PendingApprovalLoad.Present(recordB), store(dir).load("job1"))
+    }
+
+    @Test fun unconfirmedPresentRefusesDifferentOperationSave() {
+        // Mandatory 5-2 (round 10): a Present (possibly-sent, outcome
+        // unconfirmed) record must not be replaced by a different
+        // operation's save at store level either — the holder-side
+        // suppression is the first line, this is the guarantee behind
+        // it. A same-operation restriction update still goes through.
+        val dir = tmp.newFolder()
+        val recordA = PendingApproval("job1", "opA", "doc1", 3)
+        assertTrue(store(dir).save(recordA))
+        assertFalse(store(dir).save(PendingApproval("job1", "opB", "doc1", 4)))
+        assertEquals(PendingApprovalLoad.Present(recordA), store(dir).load("job1"))
+        assertTrue(store(dir).save(recordA.copy(stateCheckOnly = true)))
+        assertEquals(PendingApprovalLoad.Present(recordA.copy(stateCheckOnly = true)),
+            store(dir).load("job1"))
+    }
+
+    @Test fun corruptRestrictionMarkerNeverRestoresUnrestrictedRecord() {
+        // Mandatory 6 (round 10 regression table): only the restriction
+        // F:A update was persisted; the marker's bytes are then damaged
+        // (read succeeds, decode fails). The marker may have held the
+        // restriction, so the unrestricted body A + .committed=A must
+        // not restore a resendable record.
+        val dir = tmp.newFolder()
+        val recordA = PendingApproval("job1", "opA", "doc1", 3)
+        val probe = store(dir)
+        val mainPath = probe.fileFor("job1")
+        mainPath.writeBytes(PendingApprovalRecord.encode(recordA))
+        File(mainPath.path + ".failed").writeBytes(
+            "F:{damaged-restriction".toByteArray())
+        File(mainPath.path + ".committed").writeBytes("opA".toByteArray())
+        val loaded = probe.load("job1")
+        assertTrue("corrupt marker must not restore unrestricted, was $loaded",
+            loaded !is PendingApprovalLoad.Present)
+        assertEquals(PendingApprovalLoad.Unreadable, loaded)
+    }
+
+    @Test fun firstClearPrePersistsSettledEvidenceDespitePairReReadFault() {
+        // Mandatory 9-1 (round 10 regression table): the first load()
+        // succeeds, but the resurrection pair (.failed / .committed)
+        // cannot be re-read during clear(). Round 9 skipped the
+        // pre-persist on exactly that re-read, deleted the body, and
+        // the settled operation resurrected as Present once reads
+        // recovered. Round 10: the pre-persist does not depend on
+        // re-reading the pair.
+        val dir = tmp.newFolder()
+        val recordA = PendingApproval("job1", "opA", "doc1", 3)
+        val probe = store(dir)
+        val mainPath = probe.fileFor("job1")
+        mainPath.writeBytes(PendingApprovalRecord.encode(recordA))
+        File(mainPath.path + ".failed").writeBytes(
+            ("F:" + PendingApprovalRecord.encode(recordA).decodeToString()).toByteArray())
+        File(mainPath.path + ".committed").writeBytes("opA".toByteArray())
+        // The pair re-read inside clear() is the .committed read AFTER
+        // the two loads' reads (the test's load and clear's own load):
+        // it throws from the third read on. The process-death point is
+        // observed through the delete seam: at the moment the body
+        // deletion runs, A's tombstone must ALREADY be durable.
+        var committedReads = 0
+        val clearedPath = File(mainPath.path + ".cleared")
+        var tombstoneExistedAtBodyDelete: Boolean? = null
+        val faulty = FileApprovalPendingStore(dir, "scope",
+            readOp = { f ->
+                if (f.path.endsWith(".committed") && ++committedReads >= 3)
+                    throw java.io.IOException("pair re-read fault")
+                f.readBytes()
+            },
+            deleteOp = { f ->
+                if (f == mainPath) tombstoneExistedAtBodyDelete = clearedPath.exists()
+                f.delete()
+            })
+        assertEquals(PendingApprovalLoad.Present(recordA), faulty.load("job1"))
+        assertTrue(faulty.clear("job1", "opA"))
+        assertEquals("settled evidence must precede the body deletion " +
+            "even when the pair cannot be re-read", true, tombstoneExistedAtBodyDelete)
+        assertEquals("opA", clearedPath.readBytes().decodeToString())
+        val after = store(dir).load("job1")
+        assertTrue("settled operation must not resurrect, was $after",
+            after !is PendingApprovalLoad.Present)
+        assertEquals(PendingApprovalLoad.None, after)
+    }
+
+    @Test fun firstClearWithForeignTombstoneRemnantStillSettlesOwnOperation() {
+        // Mandatory 9-2 (round 10 regression table): a leftover
+        // .cleared=X from an older operation is still on disk. Round 9
+        // read it as "a tombstone exists" and skipped A's pre-persist;
+        // dying right after A's body deletion resurrected A through
+        // F:A + .committed=A. Round 10: X's tombstone is no substitute
+        // for A's own settled evidence (the S: channel carries it).
+        val dir = tmp.newFolder()
+        val recordA = PendingApproval("job1", "opA", "doc1", 3)
+        val probe = store(dir)
+        val mainPath = probe.fileFor("job1")
+        mainPath.writeBytes(PendingApprovalRecord.encode(recordA))
+        File(mainPath.path + ".failed").writeBytes(
+            ("F:" + PendingApprovalRecord.encode(recordA).decodeToString()).toByteArray())
+        File(mainPath.path + ".committed").writeBytes("opA".toByteArray())
+        File(mainPath.path + ".cleared").writeBytes("opX".toByteArray())
+        // Simulate the crash point: channel deletions after the body
+        // deletion all fail.
+        val stuck = FileApprovalPendingStore(dir, "scope",
+            deleteOp = { f -> if (f == mainPath) f.delete() else false })
+        stuck.clear("job1", "opA")
+        assertFalse("body deletion happened", mainPath.exists())
+        val after = store(dir).load("job1")
+        assertTrue("settled A must not resurrect, was $after",
+            after !is PendingApprovalLoad.Present)
+        assertEquals(PendingApprovalLoad.None, after)
+        // X's tombstone was not consumed by A's clear.
+        assertEquals("opX", File(mainPath.path + ".cleared").readBytes().decodeToString())
+    }
+
+    @Test fun settledRemnantPairDoesNotBlockPartialTempRecovery() {
+        // Mandatory 11 (round 10 regression table): .cleared=X +
+        // .committed=X remnants (X settled, its channels' deletions
+        // lagged) plus a partially written temp of a later save that
+        // died before publishing. Round 9 required .committed to be
+        // fully Absent for the temp disposal, so this stayed Unreadable
+        // forever. Round 10 cleans the settled remnants with the temp.
+        val dir = tmp.newFolder()
+        val probe = store(dir)
+        val mainPath = probe.fileFor("job1")
+        File(mainPath.path + ".cleared").writeBytes("opX".toByteArray())
+        File(mainPath.path + ".committed").writeBytes("opX".toByteArray())
+        val tempPath = File(mainPath.path + ".new")
+        tempPath.writeBytes(byteArrayOf(0x7B, 0x22)) // partial write
+        assertEquals(PendingApprovalLoad.None, probe.load("job1"))
+        assertFalse(tempPath.exists())
+        // And the job accepts a genuinely new operation afterwards.
+        val recordA = PendingApproval("job1", "opA", "doc1", 3)
+        assertTrue(probe.save(recordA))
+        assertEquals(PendingApprovalLoad.Present(recordA), store(dir).load("job1"))
+    }
+
+    @Test fun singleCommitChannelAloneKeepsSuppressionWhenBodyLost() {
+        // Mandatory 12 (round 10 regression table): save success is an
+        // OR over the commit channels, so suppression on body loss is
+        // an OR too. Each single-channel shape stays Unreadable.
+        // (i) C:A only.
+        val dir1 = tmp.newFolder()
+        val probe1 = store(dir1)
+        File(probe1.fileFor("job1").path + ".failed").writeBytes("C:opA".toByteArray())
+        assertEquals(PendingApprovalLoad.Unreadable, probe1.load("job1"))
+        // (ii) .committed=A only.
+        val dir2 = tmp.newFolder()
+        val probe2 = store(dir2)
+        File(probe2.fileFor("job1").path + ".committed").writeBytes("opA".toByteArray())
+        assertEquals(PendingApprovalLoad.Unreadable, probe2.load("job1"))
+        // (iii) C:A + .committed read fault.
+        val dir3 = tmp.newFolder()
+        val probe3 = store(dir3)
+        val mainPath3 = probe3.fileFor("job1")
+        File(mainPath3.path + ".failed").writeBytes("C:opA".toByteArray())
+        File(mainPath3.path + ".committed").writeBytes("opA".toByteArray())
+        val faulty = FileApprovalPendingStore(dir3, "scope",
+            readOp = { f ->
+                if (f.path.endsWith(".committed")) throw java.io.IOException("read fault")
+                f.readBytes()
+            })
+        assertEquals(PendingApprovalLoad.Unreadable, faulty.load("job1"))
+    }
+
+    @Test fun mismatchWithRestoreAndEveryFallbackFailingNeverLeavesSendableBody() {
+        // Mandatory 13 (round 10 regression table): the C: rewrite
+        // publishes mismatched bytes; restoring the previous F: bytes
+        // fails; the other commit channel fails; the post-failure
+        // marker re-establishment (atomic and direct) fails; the body
+        // deletion fails. Round 9 deleted the mismatched marker first
+        // and could end with the body standing alone (sendable).
+        // Round 10 never deletes the mismatched bytes without a
+        // replacement: the body is never left marker-less.
+        val dir = tmp.newFolder()
+        val probe = store(dir)
+        val mainPath = probe.fileFor("job1")
+        var fWrites = 0
+        val s = FileApprovalPendingStore(dir, "scope",
+            deleteOp = { f -> if (f == mainPath) false else f.delete() },
+            writeOp = { f, bytes ->
+                // The direct-write fallback on the marker file fails;
+                // every other plain write (temp files) works.
+                if (f.path.endsWith(".failed")) false
+                else try { f.writeBytes(bytes); true } catch (_: Exception) { false }
+            },
+            markerWriteOp = { f, bytes ->
+                when {
+                    f.path.endsWith(".committed") -> false
+                    String(bytes, Charsets.UTF_8).startsWith("C:") -> {
+                        f.writeBytes(bytes.copyOf(4)) // truncated mismatch
+                        true
+                    }
+                    String(bytes, Charsets.UTF_8).startsWith("F:") ->
+                        if (++fWrites <= 1) atomicMarkerWrite(f, bytes) else false
+                    else -> atomicMarkerWrite(f, bytes)
+                }
+            })
+        val record = PendingApproval("job1", "op1", "doc1", 3)
+        assertFalse(s.save(record))
+        assertTrue("body deletion was refused, body remains", mainPath.exists())
+        assertTrue("a marker must remain beside the body",
+            File(mainPath.path + ".failed").exists())
+        val loaded = store(dir).load("job1")
+        assertTrue("failed save must never leave a sendable body, was $loaded",
+            loaded !is PendingApprovalLoad.Present)
+        assertEquals(PendingApprovalLoad.Unreadable, loaded)
+    }
+
+    @Test fun mismatchedMarkerStateMidWriteIsNeverSendable() {
+        // Mandatory 13 (round 10 regression table): the process-death
+        // point right after a mismatched publication, before any
+        // restoration — observed from inside the write seam with a
+        // fresh store (a restarted process). The state at that point
+        // is body + mismatched marker, which must not load sendable.
+        val dir = tmp.newFolder()
+        var observedMidWrite: PendingApprovalLoad? = null
+        val s = FileApprovalPendingStore(dir, "scope",
+            markerWriteOp = { f, bytes ->
+                when {
+                    f.path.endsWith(".committed") -> atomicMarkerWrite(f, bytes)
+                    String(bytes, Charsets.UTF_8).startsWith("C:") -> {
+                        f.writeBytes(bytes.copyOf(4)) // truncated mismatch
+                        observedMidWrite = store(dir).load("job1")
+                        true
+                    }
+                    else -> atomicMarkerWrite(f, bytes)
+                }
+            })
+        val record = PendingApproval("job1", "op1", "doc1", 3)
+        assertTrue(s.save(record))
+        assertTrue("mid-write state must not be sendable, was $observedMidWrite",
+            observedMidWrite != null && observedMidWrite !is PendingApprovalLoad.Present)
+        assertEquals(PendingApprovalLoad.Unreadable, observedMidWrite)
+        assertEquals(PendingApprovalLoad.Present(record), store(dir).load("job1"))
+    }
+
+    @Test fun settledMarkerRecheckReadFailureRefusesNewSaveWhileBodyRemains() {
+        // Mandatory 14 (round 10 regression table): the initial marker
+        // read and the snapshot read fail; load() then recovers and
+        // sees S:A (returning None because the settled body cannot be
+        // deleted); the final re-check before publishing fails again.
+        // Round 9 only refused on a READABLE S: at the re-check, so
+        // F:B was published over S:A and settled A resurrected as
+        // Present. Round 10 refuses while the body remains.
+        val dir = tmp.newFolder()
+        val recordA = PendingApproval("job1", "opA", "doc1", 3)
+        val probe = store(dir)
+        val mainPath = probe.fileFor("job1")
+        mainPath.writeBytes(PendingApprovalRecord.encode(recordA))
+        File(mainPath.path + ".failed").writeBytes("S:opA".toByteArray())
+        File(mainPath.path + ".committed").writeBytes("opA".toByteArray())
+        var failedReads = 0
+        val faulty = FileApprovalPendingStore(dir, "scope",
+            readOp = { f ->
+                if (f.path.endsWith(".failed")) {
+                    val n = ++failedReads
+                    // Reads: 1 = initial marker, 2 = snapshot, 3 = the
+                    // load() classification (succeeds, sees S:A),
+                    // 4 = the final re-check (fails again).
+                    if (n != 3) throw java.io.IOException("marker read fault")
+                }
+                f.readBytes()
+            },
+            deleteOp = { f -> if (f == mainPath) false else f.delete() })
+        assertFalse(faulty.save(PendingApproval("job1", "opB", "doc1", 3)))
+        assertTrue(mainPath.exists())
+        assertEquals("S:opA",
+            File(mainPath.path + ".failed").readBytes().decodeToString())
+        assertEquals(PendingApprovalLoad.None, store(dir).load("job1"))
+    }
+
+    @Test fun clearedTombstoneOutranksCommitEvidenceWhenBodyAbsent() {
+        // Mandatory 18 (round 10 regression table): body absent,
+        // C:A + .committed=A + .cleared=A — clear() had succeeded, so a
+        // new holder/process must read the operation as settled, not
+        // Unreadable forever. The remnants are cleaned up so the job
+        // accepts a new operation.
+        val dir = tmp.newFolder()
+        val probe = store(dir)
+        val mainPath = probe.fileFor("job1")
+        File(mainPath.path + ".failed").writeBytes("C:opA".toByteArray())
+        File(mainPath.path + ".committed").writeBytes("opA".toByteArray())
+        File(mainPath.path + ".cleared").writeBytes("opA".toByteArray())
+        assertEquals(PendingApprovalLoad.None, probe.load("job1"))
+        val recordB = PendingApproval("job1", "opB", "doc1", 3)
+        assertTrue(probe.save(recordB))
+        assertEquals(PendingApprovalLoad.Present(recordB), store(dir).load("job1"))
+    }
+
+    @Test fun firstClearOfFullyCommittedOperationSurvivesDeathAfterBodyDeletion() {
+        // Mandatory 18 (round 10 regression table): a normal save with
+        // BOTH commit channels durable; the first clear then dies
+        // right after the body deletion (every channel deletion
+        // fails). Round 9's pre-persist only covered the F: form, so
+        // C:A + .committed=A remained with no settled evidence and the
+        // next load was Unreadable forever. Round 10 pre-persists the
+        // tombstone for the committed form too.
+        val dir = tmp.newFolder()
+        val recordA = PendingApproval("job1", "opA", "doc1", 3)
+        assertTrue(store(dir).save(recordA))
+        val probe = store(dir)
+        val mainPath = probe.fileFor("job1")
+        val clearedPath = File(mainPath.path + ".cleared")
+        var tombstoneExistedAtBodyDelete: Boolean? = null
+        val stuck = FileApprovalPendingStore(dir, "scope",
+            deleteOp = { f ->
+                if (f == mainPath) {
+                    // The process-death point: if clear() dies right
+                    // here, the tombstone must already be durable.
+                    tombstoneExistedAtBodyDelete = clearedPath.exists()
+                    f.delete()
+                } else false
+            })
+        stuck.clear("job1", "opA")
+        assertFalse("body deletion happened", mainPath.exists())
+        assertEquals("settled evidence must precede the body deletion",
+            true, tombstoneExistedAtBodyDelete)
+        assertEquals("opA", clearedPath.readBytes().decodeToString())
+        assertEquals(PendingApprovalLoad.None, store(dir).load("job1"))
+    }
+
+    @Test fun unreadableTempIsNeverDeletedAndReclassifiesAfterRecovery() {
+        // Mandatory 19 (round 10 regression table): a complete
+        // restricted temp is the ONLY remaining record of an
+        // already-sent operation; its read fails transiently while the
+        // existence oracle confirms it is present. Round 9's temp
+        // disposal treated "cannot decode" and "cannot read" alike
+        // and deleted it. Round 10 keeps suppression and the file, and
+        // re-classifies (still protected) once reads recover.
+        val dir = tmp.newFolder()
+        val restricted = PendingApproval("job1", "opA", "doc1", 3, stateCheckOnly = true)
+        val probe = store(dir)
+        val mainPath = probe.fileFor("job1")
+        val tempPath = File(mainPath.path + ".new")
+        tempPath.writeBytes(PendingApprovalRecord.encode(restricted))
+        val faulty = FileApprovalPendingStore(dir, "scope",
+            readOp = { f ->
+                if (f.path.endsWith(".new")) throw java.io.IOException("temp read fault")
+                f.readBytes()
+            },
+            existenceOp = { f -> if (f.path.endsWith(".new")) true else f.exists() })
+        assertEquals(PendingApprovalLoad.Unreadable, faulty.load("job1"))
+        assertTrue("a read-failed temp must not be deleted", tempPath.exists())
+        // After recovery the same temp is still protected evidence:
+        // never known-unsent, never erasable as such.
+        assertEquals(PendingApprovalLoad.Unreadable, probe.load("job1"))
+        assertTrue(tempPath.exists())
+        assertFalse(probe.clearFailedUnsent("job1", "opA"))
+    }
+
+    @Test fun restrictionTempWithoutAnyCommitEvidenceIsNeverClassifiedUnsent() {
+        // Optional 1 of round 9 / mandatory 17+19 (round 10): the
+        // round-9 test always created .committed, so the existing
+        // committed-channel check classified the load before the new
+        // stateCheckOnly branch was reached. Independent case: a
+        // restricted temp with NO C: marker and NO .committed at all
+        // must still never be classified known-unsent.
+        val dir = tmp.newFolder()
+        val restricted = PendingApproval("job1", "opA", "doc1", 3, stateCheckOnly = true)
+        val probe = store(dir)
+        val tempPath = File(probe.fileFor("job1").path + ".new")
+        tempPath.writeBytes(PendingApprovalRecord.encode(restricted))
+        assertEquals(PendingApprovalLoad.Unreadable, probe.load("job1"))
+        assertFalse(probe.clearFailedUnsent("job1", "opA"))
+        assertTrue(tempPath.exists())
+    }
+
+    @Test fun unrestrictedTempWithCommittedMarkerOnlyIsNeverClassifiedUnsent() {
+        // Optional 1 of round 9 / mandatory 17 (round 10): independent
+        // case — an UNRESTRICTED temp whose operation is named by a
+        // C: marker, with NO .committed file. The round-9 test's
+        // .committed classified this before the new marker branch;
+        // the C:-only shape must be suppressed through the marker
+        // branch itself.
+        val dir = tmp.newFolder()
+        val probe = store(dir)
+        val mainPath = probe.fileFor("job1")
+        File(mainPath.path + ".new").writeBytes(
+            PendingApprovalRecord.encode(PendingApproval("job1", "opA", "doc1", 3)))
+        File(mainPath.path + ".failed").writeBytes("C:opA".toByteArray())
+        assertEquals(PendingApprovalLoad.Unreadable, probe.load("job1"))
+        assertFalse(probe.clearFailedUnsent("job1", "opA"))
     }
 }
