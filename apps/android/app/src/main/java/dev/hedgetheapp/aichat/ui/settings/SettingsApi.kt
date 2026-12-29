@@ -104,6 +104,33 @@ internal data class ProtectionDto(
     val jobs: List<ProtectionJobDto>,
 )
 
+/** Worker `POST /api/v1/jobs/:id/cancel` の受付票（Web cancelJobApi と同じ契約）。 */
+internal data class CancelJobReceiptDto(
+    val status: String,
+    val cancelRequested: Boolean,
+)
+
+private val jobStatuses = setOf(
+    "queued", "running", "handoff", "waiting_approval", "manual_review",
+    "unresumable", "failed", "completed", "cancelled",
+)
+
+internal fun parseCancelJobReceipt(raw: JsonElement): CancelJobReceiptDto? {
+    val obj = raw as? JsonObject ?: return null
+    val status = obj["status"].wireString() ?: return null
+    if (status !in jobStatuses) return null
+    val requested = if (obj.containsKey("cancel_requested")) {
+        obj["cancel_requested"].wireBooleanLiteral() ?: return null
+    } else {
+        false
+    }
+    return CancelJobReceiptDto(status, requested)
+}
+
+/** セッション期限切れとして扱うのは 401 のみ。403 はアクセス拒否であり再ログインでは解決しない。 */
+internal fun isSessionExpiredError(result: ApiResult<*>): Boolean =
+    result is ApiResult.Err && result.kind == HttpKind.AUTH_REQUIRED
+
 internal sealed interface ThemePref {
     object Automatic : ThemePref
     data class Palette(val key: String) : ThemePref
@@ -541,6 +568,12 @@ internal class SettingsApi(private val client: ApiClient) {
         val segment = encodeSegment(providerId) ?: return ApiResult.Err(HttpKind.UNKNOWN, -1, null)
         return client.postJson("/api/v1/providers/$segment/connection-check", buildJsonObject { })
             .decodeBody { raw -> parseConnectionCheck(raw, providerId) }
+    }
+
+    suspend fun cancelJob(jobId: String): ApiResult<CancelJobReceiptDto> {
+        val segment = encodeSegment(jobId) ?: return ApiResult.Err(HttpKind.UNKNOWN, -1, null)
+        return client.postJson("/api/v1/jobs/$segment/cancel", null)
+            .decodeBody(::parseCancelJobReceipt)
     }
 
     suspend fun protectionJobs(kind: String, id: String): ApiResult<ProtectionDto> {
