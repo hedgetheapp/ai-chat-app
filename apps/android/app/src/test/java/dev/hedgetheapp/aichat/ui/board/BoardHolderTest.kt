@@ -1270,7 +1270,11 @@ class BoardHolderTest {
                     if (renames == 1) from.renameTo(to) else false
                 },
                 readOp = { file ->
-                    if (file.name.matches(Regex("pending-approval-v1-[0-9a-f]+"))) {
+                    // Only reads of an EXISTING main file count (round 7:
+                    // save() classifies the prior state first, and its
+                    // read of the still-absent body must not consume the
+                    // mismatching read-back).
+                    if (file.exists() && file.name.matches(Regex("pending-approval-v1-[0-9a-f]+"))) {
                         mainReads++
                         if (mainReads == 1) byteArrayOf(9, 9, 9) // mismatching read-back
                         else file.readBytes()
