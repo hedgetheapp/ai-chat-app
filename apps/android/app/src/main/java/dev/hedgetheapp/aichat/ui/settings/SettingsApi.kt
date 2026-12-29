@@ -20,8 +20,14 @@ internal data class RoleDto(
     val name: String,
     val description: String,
     val prompt: String,
-    val sortOrder: Int,
+    val sortOrder: Long,
     val updatedAt: String,
+)
+
+internal data class EffectiveAdjustmentDto(
+    val field: String,
+    val reason: String,
+    val savedValue: String?,
 )
 
 internal data class ProviderModelDto(
@@ -72,6 +78,7 @@ internal data class MemberDto(
     val effectiveModel: String?,
     val effectiveEffort: String?,
     val effectiveCustomPrompt: String?,
+    val effectiveAdjustments: List<EffectiveAdjustmentDto> = emptyList(),
 )
 
 internal data class ConnectionCheckDto(
@@ -148,6 +155,23 @@ private fun JsonElement?.wireSafeInt(): Int? {
 private fun JsonElement?.wireNonNegativeInt(): Int? =
     wireSafeInt()?.takeIf { it >= 0 }
 
+// Worker validates sort_order with Number.isSafeInteger, so the accepted range
+// is ±(2^53 - 1), far beyond Int. Keep the value as Long and reject anything
+// outside the safe-integer range (or non-integral), matching the Worker.
+internal const val MAX_SAFE_INTEGER: Long = 9_007_199_254_740_991L
+
+private fun JsonElement?.wireSafeLong(): Long? {
+    val token = this as? JsonPrimitive ?: return null
+    if (token.isString || !jsonNumber.matches(token.content)) return null
+    token.content.toLongOrNull()?.let { value ->
+        return value.takeIf { it in -MAX_SAFE_INTEGER..MAX_SAFE_INTEGER }
+    }
+    val number = token.content.toDoubleOrNull() ?: return null
+    if (!number.isFinite() || floor(number) != number) return null
+    if (number < -MAX_SAFE_INTEGER.toDouble() || number > MAX_SAFE_INTEGER.toDouble()) return null
+    return number.toLong()
+}
+
 private fun JsonElement?.wireBinaryFlag(): Boolean? {
     val token = this as? JsonPrimitive ?: return null
     if (token.isString || !jsonNumber.matches(token.content)) return null
@@ -187,7 +211,7 @@ internal fun parseRoleDto(raw: JsonElement): RoleDto? {
     val name = obj["name"].wireNonEmptyString() ?: return null
     val description = obj["description"].wireString() ?: return null
     val prompt = obj["prompt"].wireString() ?: return null
-    val sortOrder = obj["sort_order"].wireSafeInt() ?: return null
+    val sortOrder = obj["sort_order"].wireSafeLong() ?: return null
     val updatedAt = obj["updated_at"].wireString() ?: return null
     return RoleDto(id, name, description, prompt, sortOrder, updatedAt)
 }
@@ -287,6 +311,7 @@ internal fun parseSettingsMember(raw: JsonElement): MemberDto? {
     val isArchived = obj["is_archived"].wireBinaryFlag() ?: return null
     val updatedAt = obj["updated_at"].wireNonEmptyLengthString() ?: return null
     val effectiveElement = obj["effective_settings"]
+    var effectiveAdjustments: List<EffectiveAdjustmentDto> = emptyList()
     val effective = when {
         effectiveElement == null || effectiveElement === JsonNull ->
             Triple<String?, String?, String?>(null, null, null)
@@ -295,6 +320,20 @@ internal fun parseSettingsMember(raw: JsonElement): MemberDto? {
             val effortField = effectiveElement.nullableStringField("effort", allowMissing = true)
             val promptField = effectiveElement.nullableStringField("custom_prompt", allowMissing = true)
             if (!modelField.valid || !effortField.valid || !promptField.valid) return null
+            val adjustmentsElement = effectiveElement["adjustments"]
+            if (adjustmentsElement != null && adjustmentsElement !== JsonNull) {
+                val rows = adjustmentsElement as? JsonArray ?: return null
+                val parsed = mutableListOf<EffectiveAdjustmentDto>()
+                for (row in rows) {
+                    val item = row as? JsonObject ?: return null
+                    val field = item["field"].wireNonEmptyString() ?: return null
+                    val reason = item["reason"].wireNonEmptyString() ?: return null
+                    val savedValueField = item.nullableStringField("savedValue", allowMissing = false)
+                    if (!savedValueField.valid) return null
+                    parsed.add(EffectiveAdjustmentDto(field, reason, savedValueField.value))
+                }
+                effectiveAdjustments = parsed
+            }
             Triple(modelField.value, effortField.value, promptField.value)
         }
         else -> return null
@@ -317,6 +356,7 @@ internal fun parseSettingsMember(raw: JsonElement): MemberDto? {
         effectiveModel = effective.first,
         effectiveEffort = effective.second,
         effectiveCustomPrompt = effective.third,
+        effectiveAdjustments = effectiveAdjustments,
     )
 }
 
@@ -432,7 +472,7 @@ private fun roleEchoes(role: RoleDto, body: JsonObject): Boolean {
     if (body.containsKey("name") && body["name"].wireString() != role.name) return false
     if (body.containsKey("description") && body["description"].wireString() != role.description) return false
     if (body.containsKey("prompt") && body["prompt"].wireString() != role.prompt) return false
-    if (body.containsKey("sort_order") && body["sort_order"].wireSafeInt() != role.sortOrder) return false
+    if (body.containsKey("sort_order") && body["sort_order"].wireSafeLong() != role.sortOrder) return false
     return true
 }
 
@@ -513,6 +553,13 @@ internal class SettingsApi(private val client: ApiClient) {
     suspend fun members(): ApiResult<List<MemberDto>> =
         client.getJson("/api/v1/members?include_archived=1").decodeBody(::parseMemberList)
 
+    suspend fun member(id: String): ApiResult<MemberDto> {
+        val segment = encodeSegment(id) ?: return ApiResult.Err(HttpKind.UNKNOWN, -1, null)
+        return client.getJson("/api/v1/members/$segment").decodeBody { raw ->
+            parseSettingsMember(raw)?.takeIf { it.id == id }
+        }
+    }
+
     suspend fun createMember(body: JsonObject): ApiResult<MemberDto> =
         client.postJson("/api/v1/members", body).decodeBody(::parseSettingsMember)
 
@@ -568,6 +615,56 @@ private fun validationReason(rawBody: String?): String? {
     return first["reason"].wireString()?.takeIf { it.isNotEmpty() }
 }
 
+// Reason texts are the Web explanations map (members-api.ts), which is the
+// contract source for validation errors and effective_settings adjustments.
+internal fun settingsReasonText(reason: String): String = when (reason) {
+    "model_unavailable" -> "このモデルは現在無効です"
+    "default_model_not_unique" -> "既定モデルを特定できません"
+    "no_explicit_efforts" -> "推論レベルの候補がありません"
+    "effort_unavailable" -> "選択中のモデルではこの推論レベルは選択できません"
+    "invalid_allowed_efforts" -> "推論レベルの候補を確認できません"
+    "unsupported" -> "この接続は非対応"
+    "not_set" -> "未設定"
+    "model_unresolved" -> "モデル未解決"
+    "expected_nonempty_string" -> "空欄にできない項目があります"
+    "member_archived" -> "名鑑で復帰後に再配属できます"
+    "project_archived" -> "アーカイブ済みプロジェクトのためメンバー編成は変更できません"
+    "not_assigned_to_member" -> "配属先が変更されました"
+    "not_found" -> "対象が見つかりません"
+    "duplicate" -> "同じ配属が重複しています"
+    "expected_string" -> "文字列を指定してください"
+    "use_switch_provider" -> "接続先の差し替えから変更してください"
+    else -> "入力内容と最新の設定を確認してください"
+}
+
+internal fun adjustmentFieldLabel(field: String): String = when (field) {
+    "model" -> "モデル"
+    "effort" -> "推論レベル"
+    else -> field
+}
+
+// A write whose outcome is not a definite rejection (network loss, 5xx, an
+// unparseable success body) may already be committed on the Worker. Web treats
+// these as "unknown"/"creation" and holds re-sends until the latest state is
+// checked; definite rejections (400/404/409) never hold.
+internal fun isUncertainWriteError(err: ApiResult.Err): Boolean =
+    err.kind == HttpKind.UNKNOWN ||
+        err.kind == HttpKind.SERVER_ERROR ||
+        err.kind == HttpKind.RATE_LIMITED
+
+// Pre-save freshness check equivalent to Web members-screen.tsx: the member
+// must not have been touched (updated_at), re-pointed (provider_id), or
+// archived since the editor was opened.
+internal fun memberSaveBaselineChanged(baseline: MemberDto, latest: MemberDto): Boolean =
+    latest.updatedAt != baseline.updatedAt ||
+        latest.providerId != baseline.providerId ||
+        latest.isArchived
+
+// Switching to a provider without custom-prompt support must drop the prompt
+// from what would be submitted; the disabled field alone keeps the stale value.
+internal fun promptForProviderChange(current: String?, next: ProviderDto?): String? =
+    if (next != null && !next.supportsCustomPrompt) null else current
+
 internal fun settingsErrorMessage(err: ApiResult.Err): String = when (err.kind) {
     HttpKind.AUTH_REQUIRED -> "セッションの有効期限が切れました"
     HttpKind.FORBIDDEN -> "このアカウントでは利用できません"
@@ -578,18 +675,7 @@ internal fun settingsErrorMessage(err: ApiResult.Err): String = when (err.kind) 
         val detail = if (reason == null) {
             "入力内容を確認してください"
         } else {
-            when (reason) {
-                "model_unavailable" -> "このモデルは現在無効です"
-                "effort_unavailable" -> "選択中のモデルではこの推論レベルは選択できません"
-                "unsupported" -> "この接続は非対応"
-                "not_set" -> "未設定"
-                "expected_nonempty_string" -> "空欄にできない項目があります"
-                "member_archived" -> "名鑑で復帰後に再配属できます"
-                "not_found" -> "対象が見つかりません"
-                "duplicate" -> "同じ配属が重複しています"
-                "use_switch_provider" -> "接続先の差し替えから変更してください"
-                else -> "入力内容と最新の設定を確認してください"
-            }
+            settingsReasonText(reason)
         }
         "保存できませんでした：$detail"
     }
