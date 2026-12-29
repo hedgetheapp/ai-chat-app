@@ -35,6 +35,7 @@ import dev.hedgetheapp.aichat.ui.theme.ChatShape
 internal fun DrawerContent(
     state: FrameState, groups: DrawerGroups, destination: AppDestination?, appName: String,
     onSelectProject: (String) -> Unit, onSelectChat: (String) -> Unit, onSettings: () -> Unit,
+    onOpenThreads: () -> Unit,
     retryProjects: () -> Unit, retryChats: () -> Unit,
 ) {
     val chatId = (destination as? AppDestination.Conversation)?.conversationId
@@ -50,6 +51,8 @@ internal fun DrawerContent(
                 style = MaterialTheme.typography.titleMedium)
         }
         HorizontalDivider()
+        DrawerRow("全スレッド", destination is AppDestination.ThreadIndex, LucideIcons.MessagesSquare,
+            onClick = onOpenThreads)
         LazyColumn(Modifier.fillMaxWidth().weight(1f), verticalArrangement = Arrangement.spacedBy(gap)) {
             if (state.projects !is Section.Ready<*>) {
                 item(key = "projectState") { SectionFeedback("プロジェクト", state.projects, retryProjects) }

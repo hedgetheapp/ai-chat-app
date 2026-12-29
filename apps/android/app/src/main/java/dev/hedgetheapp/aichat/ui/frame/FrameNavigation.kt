@@ -14,7 +14,7 @@ internal fun tabFor(d: AppDestination?): FrameTab? = when (d) {
     is AppDestination.Board -> FrameTab.Board
     AppDestination.Notes -> FrameTab.Notes
     AppDestination.Settings, is AppDestination.SettingsDetail, AppDestination.Outbox,
-    is AppDestination.Thread -> null
+    is AppDestination.Thread, AppDestination.ThreadIndex -> null
 }
 
 internal fun settingsDepth(d: AppDestination?): Int = when (d) {

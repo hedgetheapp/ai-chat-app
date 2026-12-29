@@ -25,12 +25,14 @@ import dev.hedgetheapp.aichat.ui.session.SessionHolder
 import dev.hedgetheapp.aichat.ui.session.SessionState
 import dev.hedgetheapp.aichat.ui.theme.AiChatTheme
 import dev.hedgetheapp.aichat.ui.thread.ThreadScreen
+import dev.hedgetheapp.aichat.ui.threadindex.ThreadIndexScreen
 import kotlinx.coroutines.CancellationException
 
 sealed interface AppDestination {
     data class Conversation(val conversationId: String) : AppDestination
     data class Board(val projectId: String) : AppDestination
     data class Thread(val parentConversationId: String, val rootMessageId: String) : AppDestination
+    data object ThreadIndex : AppDestination
     data object Tasks : AppDestination
     data object Notes : AppDestination
     data object Settings : AppDestination
@@ -213,6 +215,9 @@ private fun SignedInFrame(services: AppServices, session: SessionState.SignedIn,
                 onOpenJobConversation = { nav = nav.visit(AppDestination.Conversation(it)) })
             is AppDestination.Thread -> ThreadScreen(services, d.parentConversationId, d.rootMessageId,
                 expire, onBack = { nav = nav.visit(AppDestination.Conversation(d.parentConversationId)) })
+            AppDestination.ThreadIndex -> ThreadIndexScreen(services, nav.conversationId, expire,
+                onOpenThread = { parentId, rootId -> nav = nav.visit(AppDestination.Thread(parentId, rootId)) },
+                onBack = { nav.conversationId?.let { nav = nav.visit(AppDestination.Conversation(it)) } })
             AppDestination.Outbox -> OutboxScreen(services, onRelogin = expire)
             null -> Centered { Text("ドロワーから会話を選んでください", style = MaterialTheme.typography.bodyMedium) }
             AppDestination.Tasks, AppDestination.Notes, AppDestination.Settings,
