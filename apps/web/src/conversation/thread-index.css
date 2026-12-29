@@ -40,8 +40,8 @@
 .g3-choices button {
   padding: 4px 6px;
 }
-.g3-panel button[aria-pressed="true"],
-.g3-head button[aria-pressed="true"] {
+.g3-head button[aria-pressed="true"],
+.g3-choices button[aria-pressed="true"] {
   background: #d3e3fd;
   color: #041e49;
   border-radius: 9999px;

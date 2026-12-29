@@ -69,6 +69,7 @@ export function StateBadge({ state, label, className, style, ...props }: StateBa
         <CircleAlert
           aria-hidden="true"
           size={12}
+          strokeWidth={1.75}
           color="currentColor"
           className="size-3 shrink-0"
         />
