@@ -310,7 +310,7 @@ function BoundNotes({
     if (!createdId || createdId !== opened || !visible) return;
     if (
       scope.locked ||
-      requested ||
+      requested?.adopted ||
       (state.seq === seq && "reason" in state && state.reason === "forbidden")
     ) {
       if (!slot.takeOpen(createdId)) return;
@@ -318,6 +318,9 @@ function BoundNotes({
       setOpenNotice("保存済みです。表示できる状態を確認して一覧から開いてください。");
       return;
     }
+    // A staged (not adopted) drop is refused by the transfer effect below.
+    // Leave the durable ID alone, even if list confirmation arrives in this commit.
+    if (requested) return;
     if (!rows || noticeEpoch.current !== renderEpoch || !slot.takeOpen(createdId)) return;
     setCreatedId(null);
     if (

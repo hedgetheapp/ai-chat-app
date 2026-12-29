@@ -2,9 +2,11 @@ import {
   createContext,
   type ReactNode,
   useContext,
+  useEffect,
   useLayoutEffect,
   useMemo,
   useRef,
+  useState,
   useSyncExternalStore,
 } from "react";
 import { ConversationApiError, fetchConversationDetail } from "../conversation/api";
@@ -95,9 +97,37 @@ export function usePanelCreateSlot() {
 export function usePanelCreateState(slot: PanelCreateSlot) {
   return useSyncExternalStore(slot.listen, slot.read, slot.read);
 }
+// A matching but unreadable/unknown response is not positive evidence of a lock
+// (nor is it permission to save). Keep the three outcomes distinct.
+async function readMembership(
+  conversation: string,
+  project: string | null,
+  signal: AbortSignal,
+): Promise<"writable" | "readOnly" | "unknown"> {
+  const d = await fetchConversationDetail(conversation, signal);
+  if (
+    d.id !== conversation ||
+    d.project_id !== project ||
+    d.scope_type !== (project === null ? "main" : "project_stream")
+  )
+    return "unknown";
+  if (
+    d.is_archived === 1 ||
+    (project !== null && (d.project_status === "archived" || d.project_is_archived === true))
+  )
+    return "readOnly";
+  return d.is_archived === 0 &&
+    (project === null
+      ? d.project_status === null
+      : d.project_status === "active" && d.project_is_archived === false)
+    ? "writable"
+    : "unknown";
+}
 function Owner({ slot, scope }: { slot: PanelCreateSlot; scope: NoteScope }) {
   const { form, target, locked } = usePanelCreateState(slot);
-  const { project } = scope;
+  const { project, conversation } = scope;
+  const [lockedForm, setLockedForm] = useState<number | null>(null);
+  const provedReadOnly = form !== 0 && lockedForm === form;
   const latest = useRef(scope);
   useLayoutEffect(() => {
     latest.current = scope;
@@ -107,12 +137,35 @@ function Owner({ slot, scope }: { slot: PanelCreateSlot; scope: NoteScope }) {
     const state = slot.read();
     return (
       sameOwner() &&
+      !provedReadOnly &&
       !latest.current.locked &&
       !scope.locked &&
       !state.competing &&
       (!state.target || state.hidden)
     );
   };
+  // Merely reopening the pane or receiving a fresh *list* is not a write grant.
+  // While the same form is visible again, renew the detail proof without a POST.
+  useEffect(() => {
+    if (!provedReadOnly || !target || locked || scope.locked) return;
+    const ctl = new AbortController();
+    const current = () => !ctl.signal.aborted && slot.read().form === form;
+    void readMembership(conversation, project, ctl.signal).then(
+      (proof) => {
+        if (current() && !latest.current.locked && !slot.read().locked && proof === "writable")
+          setLockedForm(null);
+      },
+      (e) => {
+        if (
+          current() &&
+          e instanceof ConversationApiError &&
+          (e.status === 401 || e.status === 403)
+        )
+          slot.revoke(true);
+      },
+    );
+    return () => ctl.abort();
+  }, [conversation, project, form, provedReadOnly, target, locked, scope.locked, slot]);
   if (!form) return null;
   return (
     <CreateForm
@@ -120,11 +173,12 @@ function Owner({ slot, scope }: { slot: PanelCreateSlot; scope: NoteScope }) {
       project={project}
       ordinaryOnly
       name={project === null ? "未所属" : "このプロジェクト"}
-      locked={locked}
+      locked={locked || provedReadOnly}
       cancel={() => slot.end(form)}
       onOpenCreated={(id) => slot.end(form, id)}
       placement={{
         target,
+        provedReadOnly,
         retain: (keep) => slot.retain(form, keep),
         refuse: () => {
           if (sameOwner()) slot.revoke(true);
@@ -133,19 +187,10 @@ function Owner({ slot, scope }: { slot: PanelCreateSlot; scope: NoteScope }) {
         confirmHidden: async (signal) => {
           if (!canSaveHidden()) return false;
           try {
-            const d = await fetchConversationDetail(scope.conversation, signal);
-            return (
-              !signal.aborted &&
-              canSaveHidden() &&
-              d.id === scope.conversation &&
-              d.project_id === project &&
-              d.is_archived === 0 &&
-              (project === null
-                ? d.scope_type === "main" && d.project_status === null
-                : d.scope_type === "project_stream" &&
-                  d.project_status === "active" &&
-                  d.project_is_archived === false)
-            );
+            const proof = await readMembership(conversation, project, signal);
+            if (signal.aborted || !sameOwner()) return false;
+            if (proof === "readOnly") setLockedForm(form);
+            return canSaveHidden() && proof === "writable";
           } catch (e) {
             if (e instanceof ConversationApiError && (e.status === 401 || e.status === 403))
               throw new Refusal(e.status, e.code ?? "forbidden", undefined);

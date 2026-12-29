@@ -110,6 +110,7 @@ export function CreateForm({
   locked?: boolean;
   placement?: {
     target: HTMLElement | null;
+    provedReadOnly?: boolean;
     retain: (keep: boolean) => void;
     refuse: () => void;
     canSaveHidden: () => boolean;
@@ -377,13 +378,15 @@ export function CreateForm({
       <button type="button" disabled={busy} onClick={() => leave.ask(cancel)}>
         キャンセル
       </button>
-      <button
-        type="button"
-        disabled={busy || locked || !!match || !title.trim()}
-        onClick={() => void save()}
-      >
-        保存
-      </button>
+      {!placement?.provedReadOnly && (
+        <button
+          type="button"
+          disabled={busy || locked || !!match || !title.trim()}
+          onClick={() => void save()}
+        >
+          保存
+        </button>
+      )}
       <Editor
         title={title}
         body={body}

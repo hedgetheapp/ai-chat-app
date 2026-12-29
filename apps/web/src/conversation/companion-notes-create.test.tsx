@@ -3,10 +3,12 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { useEffect, useLayoutEffect, useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DocumentList } from "../documents/document-list-screen";
+import { createMove, type Pane } from "../documents/note-move-core";
 import { NotesWorkspace } from "../documents/notes-workspace";
 import { PanelCreateHost } from "../frame/panel-create-host";
 import { defaults, layout } from "../frame/v2/panes";
 import { Refusal } from "../tasks/api";
+import { ConversationApiError } from "./api";
 import { CompanionNotes } from "./companion-notes";
 
 const f = vi.hoisted(() => ({
@@ -744,4 +746,233 @@ describe("Fix-V : POSTの証拠・所属の失効・離脱・再展開", () => {
     expect(f.opened).toHaveBeenCalledTimes(1);
     expect(f.posts).toHaveBeenCalledTimes(1);
   });
+});
+
+const reject = vi.fn(),
+  release = vi.fn();
+function Transfer({ locked = false, adopted = false }: { locked?: boolean; adopted?: boolean }) {
+  const [choices] = useState(() => new Map<string, string>());
+  const [consumed, markConsumed] = useState(false);
+  const [pending, incoming] = useState<null | {
+    id: string;
+    project: string;
+    adopted: boolean;
+    t: string;
+  }>(null);
+  const [moves] = useState(() =>
+    createMove({
+      scope: () => "c",
+      token: () => "c-move",
+      check: async () => true,
+      stage: () => incoming({ id: "third", project: "p", adopted: false, t: "c-move" }),
+      cancel: () => incoming(null),
+      changed: () => {},
+      reject,
+      commit: () => incoming({ id: "third", project: "p", adopted: true, t: "c-move" }),
+    }),
+  );
+  return (
+    <PanelCreateHost scope={{ ...scope, locked }}>
+      <button
+        type="button"
+        onClick={() => {
+          const p: Pane = "center";
+          const t = moves.start({
+            pane: p,
+            id: "third",
+            project: "p",
+            valid: () => true,
+            permit: (f) => f(),
+            release,
+          });
+          if (t) void moves.drop("panel", t);
+        }}
+      >
+        中央から右へ
+      </button>
+      <CompanionNotes
+        scope={{ ...scope, locked }}
+        choices={choices}
+        consume={() => {
+          markConsumed(true);
+          incoming(null);
+        }}
+        incoming={
+          adopted && !consumed
+            ? { id: "third", project: "p", adopted: true, t: "already" }
+            : pending
+        }
+        ready={(t) => moves.ready(t)}
+        refuse={(t) => moves.refused(t)}
+      />
+    </PanelCreateHost>
+  );
+}
+
+describe("Fix-V 残件：転送と権限の確定", () => {
+  const captured = () => {
+    let decision: boolean | Promise<boolean> | undefined;
+    act(() => {
+      decision = f.shellGo?.();
+    });
+    return decision;
+  };
+  const detail = {
+    id: "c",
+    scope_type: "project_stream",
+    project_id: "p",
+    is_archived: 0,
+    project_is_archived: false,
+    project_status: "active",
+  };
+
+  it.each([
+    ["会話", { is_archived: 1 }],
+    ["プロジェクト", { project_is_archived: true }],
+    ["非アクティブ", { project_status: "archived" }],
+  ] as const)("確定した読取専用（%s）では保存は消え、取消・保持・破棄は残る", async (_, delta) => {
+    render(<ResponsivePanel />);
+    fireEvent.change(await startPanel(), { target: { value: "保持する本文" } });
+    click("狭幅");
+    f.conversation.mockResolvedValue({ ...detail, ...delta });
+    const leave = captured();
+    click("保存して閉じる");
+    await screen.findByRole("alert");
+    expect(screen.queryByRole("button", { name: "保存して閉じる" })).toBeNull();
+    expect(f.posts).not.toHaveBeenCalled();
+    click("キャンセル");
+    expect(await leave).toBe(true);
+    click("広幅");
+    expect(((await screen.findByLabelText("作成タイトル")) as HTMLInputElement).value).toBe(
+      "保持する本文",
+    );
+    await waitFor(() => expect(f.conversation).toHaveBeenCalledTimes(2));
+    expect(screen.queryByRole("button", { name: "保存" })).toBeNull();
+    click("狭幅");
+    const discard = captured();
+    expect(screen.queryByRole("button", { name: "保存して閉じる" })).toBeNull();
+    click("破棄して閉じる");
+    expect(await discard).toBe(false);
+    expect(f.posts).not.toHaveBeenCalled();
+  });
+  it("再表示だけでは解錠せず、新しい同一所属の有効な詳細が届いて初めて保存を戻す", async () => {
+    render(<ResponsivePanel />);
+    fireEvent.change(await startPanel(), { target: { value: "later" } });
+    click("狭幅");
+    f.conversation.mockResolvedValueOnce({ ...detail, project_status: "archived" });
+    const leave = captured();
+    click("保存して閉じる");
+    await screen.findByRole("alert");
+    click("キャンセル");
+    expect(await leave).toBe(true);
+    let resolve!: (v: typeof detail) => void;
+    f.conversation.mockImplementationOnce(
+      () =>
+        new Promise((r) => {
+          resolve = r;
+        }),
+    );
+    click("広幅");
+    await waitFor(() => expect(f.conversation).toHaveBeenCalledTimes(2));
+    expect(screen.queryByRole("button", { name: "保存" })).toBeNull();
+    await act(async () => resolve(detail));
+    click("保存");
+    await screen.findByLabelText("本文 new");
+    expect(f.posts).toHaveBeenCalledTimes(1);
+  });
+  it.each(["other", "offline", "403"])("確定後の再確認が %s なら解錠しない", async (mode) => {
+    render(<ResponsivePanel />);
+    fireEvent.change(await startPanel(), { target: { value: "証拠待ち" } });
+    click("狭幅");
+    f.conversation.mockResolvedValueOnce({ ...detail, project_is_archived: true });
+    const leave = captured();
+    click("保存して閉じる");
+    await screen.findByRole("alert");
+    click("キャンセル");
+    expect(await leave).toBe(true);
+    if (mode === "other") f.conversation.mockResolvedValueOnce({ ...detail, project_id: "other" });
+    else
+      f.conversation.mockRejectedValueOnce(
+        mode === "403" ? new ConversationApiError("拒否", 403) : Error("offline"),
+      );
+    click("広幅");
+    if (mode === "403") {
+      await screen.findByText("この所属のノートは閲覧できません");
+      expect(screen.queryByLabelText("作成タイトル")).toBeNull();
+    } else {
+      await waitFor(() => expect(f.conversation).toHaveBeenCalledTimes(2));
+      expect((screen.getByLabelText("作成タイトル") as HTMLInputElement).value).toBe("証拠待ち");
+    }
+    expect(screen.queryByRole("button", { name: "保存" })).toBeNull();
+    expect(f.posts).not.toHaveBeenCalled();
+  });
+  it("一過性失敗は保存を消さず、同じ離脱で再確認して1回だけ保存", async () => {
+    render(<ResponsivePanel />);
+    fireEvent.change(await startPanel(), { target: { value: "retry" } });
+    click("狭幅");
+    f.conversation.mockRejectedValueOnce(Error("offline"));
+    const go = captured();
+    click("保存して閉じる");
+    await screen.findByRole("alert");
+    expect(f.posts).not.toHaveBeenCalled();
+    click("保存して閉じる");
+    expect(await go).toBe(false);
+    expect(f.conversation).toHaveBeenCalledTimes(2);
+    expect(f.posts).toHaveBeenCalledTimes(1);
+  });
+  async function pendingList() {
+    f.ids.push("third");
+    const panel = render(<Transfer />);
+    fireEvent.change(await startPanel(), { target: { value: "新しいB" } });
+    const reads: (() => void)[] = [];
+    f.list = () => new Promise<void>((r) => reads.push(r));
+    click("保存");
+    await waitFor(() => expect(reads.length).toBeGreaterThan(0));
+    return {
+      panel,
+      finish: async () => {
+        f.list = null;
+        await act(async () => {
+          for (const resolve of reads.splice(0)) resolve();
+        });
+      },
+    };
+  }
+  it("Bの確定後・一覧待ち中の中央Cを拒否しても、Bは確認後に1回だけ選択", async () => {
+    reject.mockClear();
+    release.mockClear();
+    const { finish } = await pendingList();
+    click("中央から右へ");
+    await waitFor(() => expect(reject).toHaveBeenCalledOnce());
+    expect(release).not.toHaveBeenCalled();
+    expect(f.opened).not.toHaveBeenCalled();
+    await finish();
+    await screen.findByLabelText("本文 new");
+    expect(f.opened).toHaveBeenCalledTimes(1);
+    expect(f.posts).toHaveBeenCalledTimes(1);
+    expect(screen.queryByText(/保存済みです。表示できる状態/)).toBeNull();
+  });
+  it.each(["adopted", "locked", "401", "403"])(
+    "Bの引渡しは正当な終了 %s で保留しない",
+    async (mode) => {
+      const { panel, finish } = await pendingList();
+      if (mode === "adopted" || mode === "locked") {
+        panel.rerender(<Transfer adopted={mode === "adopted"} locked={mode === "locked"} />);
+      } else {
+        f.list = async () => {
+          throw new Refusal(Number(mode), "denied", undefined);
+        };
+        act(() => {
+          window.dispatchEvent(
+            new CustomEvent("notes:document-updated", { detail: { id: "new" } }),
+          );
+        });
+      }
+      await screen.findByText(/保存済みです。表示できる状態/);
+      await finish();
+      if (mode === "adopted") await screen.findByLabelText("本文 third");
+      expect(f.opened).not.toHaveBeenCalled();
+      expect(f.posts).toHaveBeenCalledTimes(1);
+    },
+  );
 });
