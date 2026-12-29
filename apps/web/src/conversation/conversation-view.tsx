@@ -36,6 +36,7 @@ import "./stage-one.css";
 import { InlineThread } from "./inline-thread";
 import { originalRecipient } from "./job-status-bar";
 import { isPublicThreadRoot, locate, matchesThread, reach } from "./landing";
+import { loadMemberRoster } from "./member-load";
 import {
   type ApprovalLandingFailure,
   isBoardApprovalRequest,
@@ -266,48 +267,39 @@ export function ConversationView({
     setProjectCandidates([]);
     setMembersLoading(true);
     setMembersError(null);
-    try {
-      const [members, assignments] = await Promise.all([
-        fetchMembers(true, signal),
-        projectId ? fetchProjectMembers(projectId, signal) : Promise.resolve(null),
-      ]);
-      if (signal?.aborted) return;
-      setAllMembers(members);
-      publishMembers?.(members);
-      if (projectId) {
-        if (!assignments) return;
-        const seen = new Set<string>();
-        const roster: ConversationMember[] = [];
-        for (const a of assignments) {
-          if (
-            a.project_id === projectId &&
-            a.is_active &&
-            a.member_id === a.member.id &&
-            !a.member.is_archived &&
-            !seen.has(a.member.id)
-          ) {
-            seen.add(a.member.id);
-            roster.push(a.member);
-          }
-        }
-        setProjectCandidates(roster);
-        publishDisplayMembers?.({ projectId, members: roster });
-      } else {
-        const activeMembers = members.filter((m) => !m.is_archived);
-        setProjectCandidates(activeMembers);
-        publishDisplayMembers?.({ projectId: null, members: activeMembers });
-      }
-    } catch (err) {
-      if (signal?.aborted) return;
-      setMembersError(
-        err instanceof ConversationApiError ? err.message : "メンバー一覧を取得できませんでした",
-      );
-      publishDisplayMembers?.({ projectId: projectId ?? null, members: [] });
-    } finally {
-      if (!signal?.aborted) {
-        setMembersLoading(false);
-      }
-    }
+    // 全員名簿の反映と割当に基づく候補・エラー・loading の確定は分ける
+    // （member-load.ts。割当だけの失敗で名前解決まで巻き添えにしない）。
+    await loadMemberRoster(
+      projectId,
+      signal,
+      {
+        fetchMembers: (sig) => fetchMembers(true, sig),
+        fetchProjectMembers: (pid, sig) => fetchProjectMembers(pid, sig),
+      },
+      {
+        onMembers: (members) => {
+          setAllMembers(members);
+          publishMembers?.(members);
+        },
+        onCandidates: (pid, roster) => {
+          setProjectCandidates(roster);
+          publishDisplayMembers?.({ projectId: pid, members: roster });
+        },
+        onError: (err) => {
+          setMembersError(
+            err instanceof ConversationApiError
+              ? err.message
+              : "メンバー一覧を取得できませんでした",
+          );
+          setProjectCandidates([]);
+          publishDisplayMembers?.({ projectId: projectId ?? null, members: [] });
+          setMembersLoading(false);
+        },
+        onComplete: () => {
+          setMembersLoading(false);
+        },
+      },
+    );
   }, [projectId, publishMembers, publishDisplayMembers]);
 
   useLayoutEffect(() => {
