@@ -16,6 +16,19 @@ export type SeatConnection = {
 
 export type SeatGrid = { anchorMs: number; nextTickMs: number };
 
+/** 席へ送る起床合図の入力（§2.3 の合図の形のうち、値の部分だけを受け取る）。 */
+export type SeatJobWakeup = {
+  job_id: string;
+  generation: number;
+  request_sha256: string | null;
+};
+
+/** 席へ送る取消合図の入力。 */
+export type SeatJobCancel = { job_id: string };
+
+// 検証を通った候補。送信直前に OPEN・expiresAt・authUntil を再確認する。
+type SeatCandidate = { socket: WebSocket; expiresAt: number; authUntil: number };
+
 type SeatRow = {
   member_id: string;
   status: string;
@@ -208,5 +221,67 @@ export class SeatHub {
       else close(socket, "revoked");
     }
     await this.ctx.storage.setAlarm(next);
+  }
+
+  /**
+   * U1: ジョブ作成の起床合図（§2.2 の送信契約）。合図は権限を持たない起床のヒントであり、
+   * 検証は「全件検証してから送る」を守る。接続を閉じる判断はここでは持たない
+   * （閉じるのは alarm と connect の経路だけ）。
+   */
+  notifyJob(payload: SeatJobWakeup): Promise<number> {
+    return this.deliver(
+      JSON.stringify({
+        type: "seat_job_wakeup",
+        job_id: payload.job_id,
+        generation: payload.generation,
+        request_sha256: payload.request_sha256,
+      }),
+    );
+  }
+
+  /** U2: 取消合図（§2.2 の送信契約は起床と同じ）。 */
+  notifyJobCancel(payload: SeatJobCancel): Promise<number> {
+    return this.deliver(JSON.stringify({ type: "seat_job_cancel", job_id: payload.job_id }));
+  }
+
+  /** 戻り値は配信できた接続数。呼び出し側は結果に依存しない。 */
+  private async deliver(message: string): Promise<number> {
+    // 検証フェーズ。ここでは1件も送らず、どの接続も閉じない。
+    const candidates: SeatCandidate[] = [];
+    try {
+      for (const socket of this.ctx.getWebSockets()) {
+        if (socket.readyState !== WebSocket.OPEN) continue;
+        const seat = readConnection(socket);
+        if (!seat) continue;
+        const now = Date.now();
+        if (seat.expiresAt <= now) continue;
+        const row = await this.env.APP_DB.prepare(SELECT_SEAT)
+          .bind(seat.connectionId)
+          .first<SeatRow>();
+        const authUntil = authorizedUntil(row, seat, now);
+        if (authUntil === undefined) continue;
+        candidates.push({ socket, expiresAt: seat.expiresAt, authUntil });
+      }
+    } catch {
+      // D1 の読み取りが失敗した回は、全件送信ゼロ・切断ゼロで終える。
+      // 認可の持ち越しにはならない（次の alarm／合図が最新の照合をやり直す）。
+      return 0;
+    }
+
+    // 送信フェーズ。送信の直前に OPEN と2つの期限を再確認し、個別の送信例外は握る。
+    let delivered = 0;
+    for (const { socket, expiresAt, authUntil } of candidates) {
+      if (socket.readyState !== WebSocket.OPEN) continue;
+      const sendTime = Date.now();
+      if (expiresAt <= sendTime) continue;
+      if (authUntil <= sendTime) continue;
+      try {
+        socket.send(message);
+        delivered++;
+      } catch {
+        // 個別ソケットへの送信失敗が他の候補に影響しないようにする。
+      }
+    }
+    return delivered;
   }
 }

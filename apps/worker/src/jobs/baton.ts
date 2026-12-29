@@ -10,7 +10,7 @@ import type { AppEnv, WorkerEnv } from "../env";
 import { buildExpCreditStatements } from "../exp";
 import { AUDIT_EVENT_TYPES, auditInsertStatementGuarded } from "../observability/audit";
 import { acceptanceDetail, explanation } from "../observability/diagnostics";
-import { notifyJobQueued } from "../runner-hub";
+import { notifyJobQueued, notifySeatJobQueued } from "../runner-hub";
 import { newId as generateId, invalid, readInput, requiredString } from "../settings/members";
 import { notifyConversationChanged } from "../web-sync-notify";
 import { acceptanceGuard, checkMemberAcceptance, type RouteOptions } from "./acceptance";
@@ -424,6 +424,12 @@ export async function processPendingHandoffs(
             provider_id: outcome.providerId,
             queued_at: outcome.nowIso,
           });
+          // U1: 席宛て（muse_gadget）の後継ジョブ作成を席へも知らせる。
+          await notifySeatJobQueued(env, {
+            job_id: outcome.successorJobId,
+            provider_id: outcome.providerId,
+            queued_at: outcome.nowIso,
+          });
         } catch {
           // 通知失敗はジョブ単位で隔離する（後継は確定済み、Runner はポーリング回復で拾う）。
         }
@@ -686,6 +692,12 @@ export function registerBatonRoutes(
           provider_id: outcome.providerId,
           queued_at: outcome.nowIso,
         });
+        // U1: 席宛て（muse_gadget）の後継ジョブ作成を席へも知らせる。
+        await notifySeatJobQueued(c.env, {
+          job_id: outcome.successorJobId,
+          provider_id: outcome.providerId,
+          queued_at: outcome.nowIso,
+        });
         try {
           await notifyConversationChanged(c.env, [job.conversation_id]);
         } catch {
@@ -896,6 +908,12 @@ export function registerBatonRoutes(
 
     if (committed) {
       await notifyJobQueued(c.env, {
+        job_id: successorJobId,
+        provider_id: checked.member.provider_id,
+        queued_at: nowIso,
+      });
+      // U1: 席宛て（muse_gadget）の後継ジョブ作成を席へも知らせる。
+      await notifySeatJobQueued(c.env, {
         job_id: successorJobId,
         provider_id: checked.member.provider_id,
         queued_at: nowIso,

@@ -7,7 +7,7 @@ import type { Hono } from "hono";
 import { incrementThreadReplyCountStatement } from "../conversations/reply-count";
 import type { AppEnv } from "../env";
 import type { BudgetTracker } from "../observability/budget";
-import { notifyJobQueued } from "../runner-hub";
+import { notifyJobQueued, notifySeatJobQueued } from "../runner-hub";
 import { enqueueSeatEvent } from "../seat-events/outbox";
 import type { AssignmentRow, RouteOptions as SettingsRouteOptions } from "../settings/members";
 import {
@@ -551,6 +551,13 @@ export function registerAcceptanceRoutes(
           provider_id: member.provider_id,
           queued_at: nowIso,
         });
+        // U1: 席宛て（muse_gadget）の時だけ席へ起床合図を送る。保存した本文を渡すので、
+        // 指紋は EV-1a と同じ定義（保存した content の SHA-256）で計算される。
+        await notifySeatJobQueued(
+          c.env,
+          { job_id: jobId, provider_id: member.provider_id, queued_at: nowIso },
+          content,
+        );
         // 発言＋ジョブの確定を証拠（operations 行の新規挿入）で確かめてから通知する。
         try {
           await notifyConversationChanged(
