@@ -131,7 +131,12 @@ internal fun RolesState.withWriteResult(result: ApiResult<*>): RolesState =
         this
     }
 
-/** 一覧の取得成功を受けた状態遷移。最新の状態を確認できたので保留を解除する。 */
+/**
+ * 一覧の取得成功を受けた状態遷移。最新の状態を確認できたので保留を解除する。
+ * 保留中だった場合は、取得結果を本人が一覧で確認できるよう編集画面を閉じる
+ * （Web roles-screen の releaseHold と同じ分離）。以前の作成フォームを保持した
+ * まま保留だけ解くと、同じ入力をそのまま再送して重複登録できてしまう。
+ */
 internal fun RolesState.withRefreshedRoles(fresh: List<RoleDto>): RolesState =
     copy(
         roles = fresh.sortedBy { role -> role.sortOrder },
@@ -139,6 +144,8 @@ internal fun RolesState.withRefreshedRoles(fresh: List<RoleDto>): RolesState =
         loaded = true,
         loadError = null,
         writeUncertain = false,
+        editor = if (writeUncertain) null else editor,
+        editorError = if (writeUncertain) null else editorError,
     )
 
 internal class RolesSettingsHolder(
@@ -307,8 +314,9 @@ internal class RolesSettingsHolder(
  * 並び替えに必要な PATCH 計画（対象 id → 新しい sort_order、送信順）。
  * 移動できない位置なら null、変更不要なら空リスト。
  *
- * 隣と sort_order が異なる通常時は値の交換で足りる。同値の場合は交換しても
- * 順序が変わらないため、移動後の並び全体へ連番（0 始まり）を付け直す。
+ * 隣と sort_order が異なり、その値がどちらも一覧で一意な時だけ値の交換で足りる。
+ * 同値の場合や、どちらかの値を別の役割が共有している場合は交換では意図した
+ * 1行移動を保証できないため、移動後の並び全体へ連番（0 始まり）を付け直す。
  * 交換の途中失敗で同値が残った状態でも、次回の移動で付け直し計画が立つので
  * 復旧できる。Worker は sort_order 同値を許容し、一覧は sort_order, id 順。
  */
@@ -317,7 +325,14 @@ internal fun roleMovePlan(roles: List<RoleDto>, from: Int, delta: Int): List<Pai
     if (from < 0 || to < 0 || to > roles.lastIndex) return null
     val a = roles[from]
     val b = roles[to]
-    if (a.sortOrder != b.sortOrder) {
+    // 単純交換で意図した1行移動になるのは、交換する2つの順位がどちらも
+    // 一覧の中で一意な時だけ。どちらかを別の役割が共有していると、交換後に
+    // その役割まで巻き込んで順序が変わり、対象が2行分移動してしまう。
+    // その場合は移動後の並び全体へ連番を付け直して1行移動を保証する。
+    val swapGuaranteed = a.sortOrder != b.sortOrder &&
+        roles.count { it.sortOrder == a.sortOrder } == 1 &&
+        roles.count { it.sortOrder == b.sortOrder } == 1
+    if (swapGuaranteed) {
         return listOf(a.id to b.sortOrder, b.id to a.sortOrder)
     }
     val desired = roles.toMutableList()

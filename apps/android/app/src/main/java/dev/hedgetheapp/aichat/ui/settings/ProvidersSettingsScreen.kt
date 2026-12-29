@@ -89,6 +89,42 @@ internal fun applyProviderEnabledResult(
     updated: ProviderDto,
 ): List<ProviderDto> = providers.map { if (it.id == updated.id) updated else it }
 
+/**
+ * 無効化を確定できる条件。個別取消の処理中に確定すると、無効化成功で確認画面が
+ * 閉じて取消の失敗が見えなくなるため、処理中は確定を抑止する。
+ */
+internal fun canConfirmDisable(state: ProvidersUiState): Boolean =
+    state.disableTarget != null &&
+        !state.disableSubmitting &&
+        state.protection?.data != null &&
+        state.cancellingJobs.isEmpty()
+
+/**
+ * S4 の再取得で得た最新の一覧を、表示中ターゲットへ反映する状態遷移。
+ * 対象の接続が既に無効になっていたら、確定操作は終了し一覧へ戻す
+ * （Web disable-api の getSnapshot → reached と同じ。ジョブ一覧だけ再取得しても
+ * 接続本体の is_enabled／updated_at は古いまま残る）。
+ */
+internal fun ProvidersUiState.applyProviderListRefresh(fresh: List<ProviderDto>): ProvidersUiState {
+    val target = disableTarget ?: return copy(providers = fresh)
+    val freshTarget = fresh.firstOrNull { it.id == target.id } ?: return copy(providers = fresh)
+    return if (!freshTarget.isEnabled) {
+        copy(
+            providers = fresh,
+            disableTarget = null,
+            protection = null,
+            disableSubmitting = false,
+            disableError = null,
+            cancellingJobs = emptySet(),
+            jobErrors = emptyMap(),
+            notice = "この接続は既に無効になっています",
+            noticeFailed = false,
+        )
+    } else {
+        copy(providers = fresh, disableTarget = freshTarget)
+    }
+}
+
 internal class ProvidersSettingsHolder(
     private val api: SettingsApi,
     private val scope: CoroutineScope,
@@ -256,7 +292,8 @@ internal class ProvidersSettingsHolder(
     }
 
     fun cancelDisable() {
-        if (state.value.disableSubmitting) return
+        // 個別取消の処理中に画面を閉じると、その結果（失敗）を確認できなくなる。
+        if (state.value.disableSubmitting || state.value.cancellingJobs.isNotEmpty()) return
         protectionGeneration++
         state.update {
             it.copy(
@@ -285,15 +322,43 @@ internal class ProvidersSettingsHolder(
             )
         }
         scope.launch {
-            val r = call { api.cancelJob(job.id) }
-            if (handleAuth(r)) return@launch
+            // 送信直前に詳細を取得し、表示時点から状態が変わっていたら送信しない
+            // （承認待ちへ遷移したジョブを古い「停止」で取り消さないため）。
+            val wrapped = call { api.cancelProtectionJob(job) }
             state.update { it.copy(cancellingJobs = it.cancellingJobs - job.id) }
-            when (r) {
-                is ApiResult.Ok -> {
+            val outcome = when (wrapped) {
+                is ApiResult.Ok -> wrapped.value
+                is ApiResult.Err -> {
+                    if (handleAuth(wrapped)) return@launch
+                    JobCancelOutcome.Failed(wrapped)
+                }
+            }
+            when (outcome) {
+                is JobCancelOutcome.Sent -> {
                     // 操作後の状態は一覧の再取得で確認する（Web の observeResults → refresh と同じ）。
                     if (state.value.disableTarget?.id == target.id) reloadProtection()
                 }
-                is ApiResult.Err -> {
+                is JobCancelOutcome.StatusChanged -> {
+                    state.update {
+                        it.copy(
+                            jobErrors = it.jobErrors + (job.id to
+                                "ジョブの状態が変わりました。送信していません。再取得して最新の状態を確認してください"),
+                        )
+                    }
+                    if (state.value.disableTarget?.id == target.id) reloadProtection()
+                }
+                is JobCancelOutcome.PreflightFailed -> {
+                    if (handleAuth(outcome.error)) return@launch
+                    state.update {
+                        it.copy(
+                            jobErrors = it.jobErrors + (job.id to
+                                "ジョブの最新状態を確認できなかったため、送信していません。再取得して確認してください"),
+                        )
+                    }
+                }
+                is JobCancelOutcome.Failed -> {
+                    if (handleAuth(outcome.error)) return@launch
+                    val r = outcome.error
                     val message = if (r.kind == HttpKind.CONFLICT) {
                         "ジョブの状態が変わりました。再取得して確認してください"
                     } else {
@@ -315,6 +380,16 @@ internal class ProvidersSettingsHolder(
     private fun loadProtection(providerId: String) {
         val token = ++protectionGeneration
         scope.launch {
+            // ジョブ一覧だけでなく接続本体の最新状態も取得する。無効化の成否不明後に
+            // ジョブだけ再取得しても、既に無効な接続が「現在：有効」のまま残る。
+            val listResult = call { api.providers() }
+            if (handleAuth(listResult)) return@launch
+            if (token != protectionGeneration || state.value.disableTarget?.id != providerId) return@launch
+            if (listResult is ApiResult.Ok) {
+                state.update { it.applyProviderListRefresh(listResult.value) }
+                // 既に無効だった場合は applyProviderListRefresh が確認操作を終了させる。
+                if (state.value.disableTarget?.id != providerId) return@launch
+            }
             val r = call { api.protectionJobs("providers", providerId) }
             if (handleAuth(r)) return@launch
             if (token != protectionGeneration || state.value.disableTarget?.id != providerId) return@launch
@@ -344,7 +419,8 @@ internal class ProvidersSettingsHolder(
     fun confirmDisable() {
         val current = state.value
         val target = current.disableTarget ?: return
-        if (expired || current.disableSubmitting || current.protection?.data == null) return
+        // 個別取消の処理中は確定しない（取消の失敗が無効化成功で見えなくなるため）。
+        if (expired || !canConfirmDisable(current)) return
         state.update { it.copy(disableSubmitting = true, disableError = null) }
         scope.launch {
             val r = call { api.setProviderEnabled(target, false) }
@@ -758,7 +834,7 @@ private fun DisableConfirmation(
         ) {
             TextButton(
                 onClick = holder::cancelDisable,
-                enabled = !state.disableSubmitting,
+                enabled = !state.disableSubmitting && state.cancellingJobs.isEmpty(),
                 contentPadding = PaddingValues(horizontal = 0.dp, vertical = 4.dp),
             ) {
                 Text("← 接続一覧に戻る")
@@ -858,14 +934,14 @@ private fun DisableConfirmation(
                     SecondaryPillButton(
                         label = "キャンセル",
                         onClick = holder::cancelDisable,
-                        enabled = !state.disableSubmitting,
+                        enabled = !state.disableSubmitting && state.cancellingJobs.isEmpty(),
                         modifier = Modifier.weight(1f),
                     )
                     if (jobs != null && protection?.error == null) {
                         DestructivePillButton(
                             label = if (state.disableSubmitting) "処理中…" else "無効にする",
                             onClick = holder::confirmDisable,
-                            enabled = !state.disableSubmitting && !state.expired,
+                            enabled = canConfirmDisable(state) && !state.expired,
                             modifier = Modifier.weight(1f),
                         )
                     }
