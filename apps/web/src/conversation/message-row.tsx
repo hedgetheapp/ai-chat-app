@@ -270,8 +270,11 @@ export function MessageRow({
     const isFailed = row.entry.state === "failed_permanent";
     const canResend = isFailed && !row.is_conflict_separate && Boolean(onResendLocal);
     const isPausedAuth = row.entry.state === "paused_auth";
-    const recipientId = row.entry.request.recipients[0]?.member_id ?? "";
-    const recipientMember = recipientId ? membersById.get(recipientId) : undefined;
+    const recipientNames = row.entry.request.recipients
+      .map((recipient) => membersById.get(recipient.member_id)?.name)
+      .filter((name): name is string => !!name)
+      .join("、");
+    const recipientMember = recipientNames.length > 0 ? { name: recipientNames } : undefined;
     const copyLocal = () => copyText(row.entry.request.content_md);
 
     const notices = (

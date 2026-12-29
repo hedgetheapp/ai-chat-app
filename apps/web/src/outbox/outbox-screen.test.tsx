@@ -294,7 +294,7 @@ interface RowEligibilityHarnessProps {
   readonly entry: OutboxEntry;
   readonly membersStatus: OutboxLookupStatus;
   readonly activeMembers: readonly OutboxMemberSummary[];
-  readonly memberInfo: ResolvedMemberInfo;
+  readonly memberInfos: readonly ResolvedMemberInfo[];
   readonly onReplaceEntry: (messageId: string, input: OutboxReplaceInput) => Promise<ReplaceResult>;
 }
 
@@ -302,7 +302,7 @@ function RowEligibilityHarness({
   entry,
   membersStatus,
   activeMembers,
-  memberInfo,
+  memberInfos,
   onReplaceEntry,
 }: RowEligibilityHarnessProps) {
   const [editDraft, setEditDraft] = useState<OutboxEditDraft | null>(null);
@@ -314,7 +314,7 @@ function RowEligibilityHarness({
       <OutboxEntryRow
         entry={entry}
         conversationInfo={{ label: "メイン会話", target: null }}
-        memberInfo={memberInfo}
+        memberInfos={memberInfos}
         activeMembers={activeMembers}
         membersStatus={membersStatus}
         conversationsStatus="success"
@@ -336,15 +336,15 @@ function RowEligibilityHarness({
         getEntryOperation={() => null}
         onBeginEntryOperation={() => 1}
         onEndEntryOperation={() => {}}
-        onOpenEditDraft={(targetEntry, initialRecipientId) => {
+        onOpenEditDraft={(targetEntry, initialRecipientIds) => {
           setEditDraft({
             messageId: targetEntry.message_id,
             conversationId: targetEntry.conversation_id,
             enqueueSeq: targetEntry.enqueue_seq,
             originalContent: targetEntry.request.content_md,
-            originalRecipientId: targetEntry.request.recipients[0]?.member_id ?? "",
+            originalRecipientIds: targetEntry.request.recipients.map((r) => r.member_id),
             draftContent: targetEntry.request.content_md,
-            draftRecipientId: initialRecipientId,
+            draftRecipientIds: [...initialRecipientIds],
             feedback: null,
             generation: 1,
           });
@@ -355,7 +355,7 @@ function RowEligibilityHarness({
               ? {
                   ...prev,
                   draftContent: patch.draftContent ?? prev.draftContent,
-                  draftRecipientId: patch.draftRecipientId ?? prev.draftRecipientId,
+                  draftRecipientIds: patch.draftRecipientIds ?? prev.draftRecipientIds,
                   feedback: patch.feedback !== undefined ? patch.feedback : prev.feedback,
                 }
               : null,
@@ -403,9 +403,9 @@ function GenerationGuardHarness({
     conversationId: entry.conversation_id,
     enqueueSeq: entry.enqueue_seq,
     originalContent: entry.request.content_md,
-    originalRecipientId: entry.request.recipients[0]?.member_id ?? "",
+    originalRecipientIds: entry.request.recipients.map((r) => r.member_id),
     draftContent: "世代1の下書き",
-    draftRecipientId: entry.request.recipients[0]?.member_id ?? "",
+    draftRecipientIds: entry.request.recipients.map((r) => r.member_id),
     feedback: null,
     generation: 1,
   });
@@ -419,9 +419,9 @@ function GenerationGuardHarness({
       conversationId: entry.conversation_id,
       enqueueSeq: entry.enqueue_seq,
       originalContent: entry.request.content_md,
-      originalRecipientId: entry.request.recipients[0]?.member_id ?? "",
+      originalRecipientIds: entry.request.recipients.map((r) => r.member_id),
       draftContent: "世代2の新しい下書き",
-      draftRecipientId: entry.request.recipients[0]?.member_id ?? "",
+      draftRecipientIds: entry.request.recipients.map((r) => r.member_id),
       feedback: null,
       generation: 2,
     });
@@ -432,7 +432,7 @@ function GenerationGuardHarness({
       <OutboxEntryRow
         entry={entry}
         conversationInfo={{ label: "メイン会話", target: null }}
-        memberInfo={{ label: "司会 AI", isArchived: false, found: true }}
+        memberInfos={[{ label: "司会 AI", isArchived: false, found: true }]}
         activeMembers={activeMembers}
         membersStatus="success"
         conversationsStatus="success"
@@ -481,7 +481,7 @@ function GenerationGuardHarness({
             return {
               ...prev,
               draftContent: patch.draftContent ?? prev.draftContent,
-              draftRecipientId: patch.draftRecipientId ?? prev.draftRecipientId,
+              draftRecipientIds: patch.draftRecipientIds ?? prev.draftRecipientIds,
               feedback: patch.feedback !== undefined ? patch.feedback : prev.feedback,
             };
           });
@@ -784,12 +784,10 @@ describe("S21 OutboxScreen", () => {
     expect(form1).toHaveTextContent("投稿先の会話（固定）：メイン会話");
 
     await waitFor(() => {
-      const select = within(form1).getByLabelText("指名先メンバー") as HTMLSelectElement;
-      expect(select.options.length).toBeGreaterThanOrEqual(2);
+      expect(within(form1).getByRole("checkbox", { name: "設計 AI" })).toBeTruthy();
     });
-    fireEvent.change(within(form1).getByLabelText("指名先メンバー"), {
-      target: { value: "mem-2" },
-    });
+    fireEvent.click(within(form1).getByRole("checkbox", { name: "司会 AI" }));
+    fireEvent.click(within(form1).getByRole("checkbox", { name: "設計 AI" }));
     fireEvent.change(within(form1).getByLabelText("本文"), {
       target: { value: "修正後の本文" },
     });
@@ -831,6 +829,48 @@ describe("S21 OutboxScreen", () => {
       expect(screen.getByTestId("outbox-row-feedback-m-400-unknown")).toHaveTextContent(
         "変更は反映されていません",
       );
+    });
+  });
+
+  // 4b. U-23: 複数宛先の修正再送では本文だけ直しても全宛先が順序どおり維持される
+  it("4b. keeps all ordered recipients when only the body is edited for resend", async () => {
+    mockOutboxApis();
+    const entry = makeEntry({
+      message_id: "m-400-multi",
+      conversation_id: "conv-main",
+      state: "failed_permanent",
+      last_error_class: "http_400",
+      attempt_count: 1,
+      request: {
+        message_id: "m-400-multi",
+        content_md: "複数宛先の原文",
+        recipients: [{ member_id: "mem-2" }, { member_id: "mem-1" }],
+      },
+    });
+    const stub = new StubOutboxEngine(makeSnapshot({ entries: [entry] }));
+    renderOutboxScreen(stub);
+
+    const row = await screen.findByTestId("outbox-row-m-400-multi");
+    // 行表示でも全宛先が出る（先頭1人だけに切り捨てない）
+    expect(row).toHaveTextContent("設計 AI");
+    expect(row).toHaveTextContent("司会 AI");
+
+    fireEvent.click(within(row).getByRole("button", { name: "修正して再送" }));
+    const form = screen.getByTestId("outbox-edit-form-m-400-multi");
+    await waitFor(() => {
+      expect(within(form).getByRole("checkbox", { name: "設計 AI" })).toBeChecked();
+      expect(within(form).getByRole("checkbox", { name: "司会 AI" })).toBeChecked();
+    });
+    fireEvent.change(within(form).getByLabelText("本文"), {
+      target: { value: "本文だけ修正" },
+    });
+    fireEvent.click(within(form).getByRole("button", { name: "修正して再送を確定" }));
+
+    await waitFor(() => {
+      expect(stub.replaceFailed).toHaveBeenCalledWith("m-400-multi", {
+        content_md: "本文だけ修正",
+        recipients: [{ member_id: "mem-2" }, { member_id: "mem-1" }],
+      });
     });
   });
 
@@ -1782,10 +1822,9 @@ describe("S21 OutboxScreen", () => {
         "遅着検証の下書き",
       );
 
-      // Select another active member (mem-2) -> confirm -> replaceFailed called exactly once for same row
-      fireEvent.change(within(form).getByLabelText("指名先メンバー"), {
-        target: { value: "mem-2" },
-      });
+      // Remove the archived mem-1 and select another active member (mem-2) -> confirm -> replaceFailed called exactly once for same row
+      fireEvent.click(within(form).getByRole("checkbox", { name: /司会 AI/ }));
+      fireEvent.click(within(form).getByRole("checkbox", { name: "設計 AI" }));
       fireEvent.click(within(form).getByRole("button", { name: "修正して再送を確定" }));
       const confirmDialog = await screen.findByTestId("outbox-replace-confirm-dialog-m-i2-late");
       fireEvent.click(within(confirmDialog).getByRole("button", { name: "続ける" }));
@@ -1830,12 +1869,10 @@ describe("S21 OutboxScreen", () => {
 
       // Wait for mem-2 from /api/v1/members even though /api/v1/conversations never resolves
       await waitFor(() => {
-        const select = within(form).getByLabelText("指名先メンバー") as HTMLSelectElement;
-        expect(Array.from(select.options).some((opt) => opt.value === "mem-2")).toBe(true);
+        expect(within(form).getByRole("checkbox", { name: "設計 AI" })).toBeTruthy();
       });
-      fireEvent.change(within(form).getByLabelText("指名先メンバー"), {
-        target: { value: "mem-2" },
-      });
+      fireEvent.click(within(form).getByRole("checkbox", { name: "司会 AI" }));
+      fireEvent.click(within(form).getByRole("checkbox", { name: "設計 AI" }));
       fireEvent.change(within(form).getByLabelText("本文"), {
         target: { value: "会話未完了でも送信可能" },
       });
@@ -1852,7 +1889,7 @@ describe("S21 OutboxScreen", () => {
 
     it("I-2d (重要3③・props更新による同等対照): closes replace confirmation dialog with 0 calls and preserves draft when original recipient becomes archived or missing after confirm opens", async () => {
       // OutboxScreen では membersStatus === "success" 後に確認ダイアログ表示中のまま /api/v1/members を
-      // 再取得する UI 経路がないため、OutboxEntryRow の props（membersStatus / activeMembers / memberInfo）更新で
+      // 再取得する UI 経路がないため、OutboxEntryRow の props（membersStatus / activeMembers / memberInfos）更新で
       // 一覧更新と同等の資格喪失遷移を再現する同等対照として検証する。
       const initialActiveMembers: readonly OutboxMemberSummary[] = [
         { id: "mem-1", name: "司会 AI", is_archived: false },
@@ -1895,7 +1932,7 @@ describe("S21 OutboxScreen", () => {
           entry={archivedTarget}
           membersStatus="success"
           activeMembers={initialActiveMembers}
-          memberInfo={{ label: "司会 AI", isArchived: false, found: true }}
+          memberInfos={[{ label: "司会 AI", isArchived: false, found: true }]}
           onReplaceEntry={onReplaceArchived}
         />,
       );
@@ -1917,7 +1954,7 @@ describe("S21 OutboxScreen", () => {
           entry={archivedTarget}
           membersStatus="success"
           activeMembers={updatedActiveMembers}
-          memberInfo={{ label: "司会 AI", isArchived: true, found: true }}
+          memberInfos={[{ label: "司会 AI", isArchived: true, found: true }]}
           onReplaceEntry={onReplaceArchived}
         />,
       );
@@ -1965,7 +2002,7 @@ describe("S21 OutboxScreen", () => {
           entry={missingTarget}
           membersStatus="success"
           activeMembers={initialActiveMembers}
-          memberInfo={{ label: "司会 AI", isArchived: false, found: true }}
+          memberInfos={[{ label: "司会 AI", isArchived: false, found: true }]}
           onReplaceEntry={onReplaceMissing}
         />,
       );
@@ -1987,7 +2024,7 @@ describe("S21 OutboxScreen", () => {
           entry={missingTarget}
           membersStatus="success"
           activeMembers={updatedActiveMembers}
-          memberInfo={{ label: "mem-1", isArchived: false, found: false }}
+          memberInfos={[{ label: "mem-1", isArchived: false, found: false }]}
           onReplaceEntry={onReplaceMissing}
         />,
       );
@@ -2992,12 +3029,10 @@ describe("S21 OutboxScreen", () => {
       fireEvent.click(within(row).getByRole("button", { name: "修正して再送" }));
       const form = screen.getByTestId("outbox-edit-form-m-i7-keep");
       await waitFor(() => {
-        const select = within(form).getByLabelText("指名先メンバー") as HTMLSelectElement;
-        expect(select.options.length).toBeGreaterThanOrEqual(2);
+        expect(within(form).getByRole("checkbox", { name: "設計 AI" })).toBeTruthy();
       });
-      fireEvent.change(within(form).getByLabelText("指名先メンバー"), {
-        target: { value: "mem-2" },
-      });
+      fireEvent.click(within(form).getByRole("checkbox", { name: "司会 AI" }));
+      fireEvent.click(within(form).getByRole("checkbox", { name: "設計 AI" }));
       fireEvent.change(within(form).getByLabelText("本文"), {
         target: { value: "退避されるべき編集本文" },
       });
@@ -3021,9 +3056,8 @@ describe("S21 OutboxScreen", () => {
       expect((within(restoredForm).getByLabelText("本文") as HTMLTextAreaElement).value).toBe(
         "退避されるべき編集本文",
       );
-      expect(
-        (within(restoredForm).getByLabelText("指名先メンバー") as HTMLSelectElement).value,
-      ).toBe("mem-2");
+      expect(within(restoredForm).getByRole("checkbox", { name: "設計 AI" })).toBeChecked();
+      expect(within(restoredForm).getByRole("checkbox", { name: "司会 AI" })).not.toBeChecked();
     });
 
     it("I-7b: does not reuse draft on another row when the original row disappears or is replaced during read_error", async () => {
@@ -3106,12 +3140,10 @@ describe("S21 OutboxScreen", () => {
       fireEvent.click(openBtn);
       const form = screen.getByTestId("outbox-edit-form-m-i7-reclick");
       await waitFor(() => {
-        const select = within(form).getByLabelText("指名先メンバー") as HTMLSelectElement;
-        expect(select.options.length).toBeGreaterThanOrEqual(2);
+        expect(within(form).getByRole("checkbox", { name: "設計 AI" })).toBeTruthy();
       });
-      fireEvent.change(within(form).getByLabelText("指名先メンバー"), {
-        target: { value: "mem-2" },
-      });
+      fireEvent.click(within(form).getByRole("checkbox", { name: "司会 AI" }));
+      fireEvent.click(within(form).getByRole("checkbox", { name: "設計 AI" }));
       fireEvent.change(within(form).getByLabelText("本文"), {
         target: { value: "編集途中の本文" },
       });
@@ -3122,9 +3154,8 @@ describe("S21 OutboxScreen", () => {
       expect((within(form).getByLabelText("本文") as HTMLTextAreaElement).value).toBe(
         "編集途中の本文",
       );
-      expect((within(form).getByLabelText("指名先メンバー") as HTMLSelectElement).value).toBe(
-        "mem-2",
-      );
+      expect(within(form).getByRole("checkbox", { name: "設計 AI" })).toBeChecked();
+      expect(within(form).getByRole("checkbox", { name: "司会 AI" })).not.toBeChecked();
     });
 
     it("I-7d (従来動作の固定) & 補足の対照: explicit 閉じる discards draft and never invokes replaceFailed", async () => {

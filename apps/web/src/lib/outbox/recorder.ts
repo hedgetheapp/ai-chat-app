@@ -1,5 +1,6 @@
 import { generateUuidV7 } from "@ai-chat-app/shared";
 import { appendDeletionTombstones, idbRequestToPromise, type OutboxDb, OutboxDbError } from "./db";
+import { normalizeRecipients } from "./recipients";
 import {
   type CancelResult,
   createInitialMetaRecord,
@@ -57,10 +58,8 @@ function isValidMessageInput(input: OutboxReplaceInput): boolean {
   if (!input.content_md || input.content_md.trim().length === 0) {
     return false;
   }
-  if (!Array.isArray(input.recipients) || input.recipients.length === 0) {
-    return false;
-  }
-  return input.recipients.every((r) => !!r?.member_id && r.member_id.trim().length > 0);
+  // U-23: 重複除去後の宛先が 1〜32 件であることを保存前に検証する
+  return normalizeRecipients(input.recipients) !== null;
 }
 
 function buildFixedRequestPayload(
@@ -77,7 +76,8 @@ function buildFixedRequestPayload(
   } = {
     message_id: messageId,
     content_md: input.content_md,
-    recipients: input.recipients.map((r) => ({ member_id: r.member_id })),
+    // U-23: 順序を保つ重複除去をしてから固定する
+    recipients: normalizeRecipients(input.recipients) ?? [],
   };
   if (input.job_type !== undefined) {
     payload.job_type = input.job_type;
