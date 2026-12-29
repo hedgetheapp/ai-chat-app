@@ -234,9 +234,12 @@ internal class FileApprovalPendingStore(
      */
     private fun readRaw(f: File): ReadResult<ByteArray> = try {
         ReadResult.Ok(readOp(f))
-    } catch (_: java.io.FileNotFoundException) {
+    } catch (_: Exception) {
+        // The existence oracle is authoritative for existence: ANY read
+        // failure on a confirmed-absent file is absence; a failure on an
+        // existing (or unconfirmable) file is Failed.
         if (confirmedAbsent(f)) ReadResult.Absent else ReadResult.Failed
-    } catch (_: Exception) { ReadResult.Failed }
+    }
 
     /**
      * True when neither resurrection channel still names [operationId]:
@@ -971,7 +974,17 @@ internal class FileApprovalPendingStore(
                     committedNow !is ReadResult.Failed &&
                     readRestrictedResult(record.jobId) !is ReadResult.Failed &&
                     readClearedResult(record.jobId) !is ReadResult.Failed
-                if (!(channelsReadable && identityConfirmed)) return false
+                // A RESTRICTION save is the exception for the sidecar
+                // channel: the unreadability may be exactly the
+                // unreadable sidecar, and this save re-persists the
+                // restriction evidence through the marker channel
+                // (which load() evaluates before the sidecar judgement).
+                // Every other channel must still be confirmable.
+                val restrictionSave = record.stateCheckOnly &&
+                    markerNow !is FailedMarker.ReadFailed &&
+                    committedNow !is ReadResult.Failed &&
+                    readClearedResult(record.jobId) !is ReadResult.Failed
+                if (!restrictionSave && !(channelsReadable && identityConfirmed)) return false
             } else {
                 priorLoad = reloaded
             }
