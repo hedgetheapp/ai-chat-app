@@ -36,6 +36,7 @@ import dev.hedgetheapp.aichat.ui.session.AppServices
 import dev.hedgetheapp.aichat.ui.settings.AccountScreen
 import dev.hedgetheapp.aichat.ui.settings.PreparingScreen
 import dev.hedgetheapp.aichat.ui.settings.SettingsScreen
+import dev.hedgetheapp.aichat.ui.tasks.TasksScreen
 import dev.hedgetheapp.aichat.ui.thread.ThreadScreen
 import dev.hedgetheapp.aichat.ui.thread.LocalThreadBackIntercept
 import dev.hedgetheapp.aichat.ui.threadindex.ThreadIndexScreen
@@ -257,7 +258,7 @@ internal fun NavigationFrame(
                                     else -> PreparingScreen()
                                 }
                                 AppDestination.Notes -> dev.hedgetheapp.aichat.ui.notes.NotesScreen(services, onAuthExpired)
-                                AppDestination.Tasks -> PreparingScreen()
+                                AppDestination.Tasks -> TasksScreen(services, onAuthExpired)
                                 else -> CompositionLocalProvider(LocalThreadBackIntercept provides drawerBack::consumeTop) {
                                     hostContent(dest)
                                 }

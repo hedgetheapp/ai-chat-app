@@ -34,6 +34,7 @@ class AppServices(context: Context, startEngineOnCreate: Boolean = true) {
     // One-shot request to open a note (e.g. from a note chip in a message bubble).
     // The notes screen consumes and clears it.
     val noteOpenRequest = kotlinx.coroutines.flow.MutableStateFlow<String?>(null)
+    val tasksApi: TasksApi by lazy { TasksApi(apiClient) }
     internal val boardWriteGuard = dev.hedgetheapp.aichat.ui.board.BoardWriteGuard()
     val webSyncClient: WebSyncClient by lazy { WebSyncClient(apiClient) }
     private val outboxDatabase: OutboxDatabase = OutboxDatabase.open(appContext)
