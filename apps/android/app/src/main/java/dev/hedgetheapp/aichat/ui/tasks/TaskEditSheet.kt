@@ -32,7 +32,7 @@ private val SheetHandleColor = androidx.compose.ui.graphics.Color(0xFFCFD7E3)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun TaskEditSheet(
+internal fun TaskEditSheet(
     task: TaskDto,
     projects: List<ProjectSummary>,
     saving: Boolean,
@@ -128,11 +128,11 @@ fun TaskEditSheet(
                         },
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        SecondaryPillButton("日付を外す", enabled = !saving) {
+                        SecondaryPillButton("日付を外す", enabled = !saving, onClick = {
                             day = null
                             calendarOpen = false
-                        }
-                        SecondaryPillButton("閉じる", enabled = !saving) { calendarOpen = false }
+                        })
+                        SecondaryPillButton("閉じる", enabled = !saving, onClick = { calendarOpen = false })
                     }
                 }
                 Box {
@@ -176,13 +176,13 @@ fun TaskEditSheet(
                 Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                DestructivePillButton("削除", enabled = !saving) { confirmDelete = true }
+                DestructivePillButton("削除", enabled = !saving, onClick = { confirmDelete = true })
                 Spacer(Modifier.weight(1f))
-                SecondaryPillButton("キャンセル", enabled = !saving) { onDismiss() }
+                SecondaryPillButton("キャンセル", enabled = !saving, onClick = { onDismiss() })
                 Spacer(Modifier.width(8.dp))
-                PrimaryPillButton("保存", enabled = !saving && title.isNotBlank()) {
+                PrimaryPillButton("保存", enabled = !saving && title.isNotBlank(), onClick = {
                     onSave(TaskEdit(title.trim(), description, projectId, day, deferred))
-                }
+                })
             }
         }
     }
