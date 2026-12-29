@@ -1,4 +1,4 @@
-import { Pin, Sparkles } from "lucide-react";
+import { List, Pin, Sparkles } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useModalDialog } from "../components/ui/use-modal-dialog";
 import { DocumentDetail, type PanelEditorControl } from "../documents/document-detail-screen";
@@ -526,7 +526,7 @@ function BoundNotes({
         ? "この所属のノートは閲覧できません"
         : "ノート一覧を確認できません";
   return (
-    <section className="u21-notes" aria-label="コンパニオンのノート">
+    <section className="u21-notes" aria-label="ノート">
       <header className="u21-note-bar">
         <button
           type="button"
@@ -540,7 +540,7 @@ function BoundNotes({
             draw("open");
           }}
         >
-          ≡
+          <List size={16} strokeWidth={1.75} aria-hidden="true" />
         </button>
         {rows && selected && <NoteGrip attrs={attrs(selected.id, true)} />}
         <span>ノート</span>

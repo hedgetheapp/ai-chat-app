@@ -134,7 +134,7 @@ describe("通常ルートのフレーム", () => {
       screen.getByTestId("screen-s8-main-conversation"),
     );
     expect(within(frame).queryByTestId("window-host")).toBeNull();
-    const right = within(frame).getByRole("complementary", { name: "コンパニオン" });
+    const right = within(frame).getByRole("complementary", { name: "右パネル" });
     const sidebar = screen.getByTestId("c1-sidebar");
     // U-31: VM details have left the frame; the title dot and failure banner remain.
     // D-04: VM state is expressed via the dot tooltip, not duplicated text in topbar/summary.
@@ -257,7 +257,7 @@ describe("通常ルートのフレーム", () => {
       cells.push([pane.getByTestId("c1-work-area"), "minmax(0,1fr)"]);
       if (right) {
         cells.push([pane.getByRole("separator", { name: "右ペインの幅" }), "10px"]);
-        cells.push([pane.getByRole("complementary", { name: "コンパニオン" }), "392px"]);
+        cells.push([pane.getByRole("complementary", { name: "右パネル" }), "392px"]);
       }
       const tracks = frame.style.gridTemplateColumns
         .replace(/minmax\(0(?:px)?,\s*1fr\)/g, "minmax(0,1fr)")

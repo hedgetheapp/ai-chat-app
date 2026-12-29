@@ -1769,7 +1769,7 @@ describe("Conversation screen & component tests (T-23)", () => {
         conversationSessionStore.setActiveTab("proj-alpha", "board");
       });
       await waitFor(() => {
-        const companion = screen.getByRole("complementary", { name: "コンパニオン" });
+        const companion = screen.getByRole("complementary", { name: "右パネル" });
         expect(within(companion).getByTestId("s14-board")).toBeVisible();
       });
       expect(screen.getByTestId("s9-conversation-pane")).not.toHaveClass("hidden");
@@ -1886,7 +1886,7 @@ describe("Conversation screen & component tests (T-23)", () => {
       });
 
       await waitFor(() => {
-        const companion = screen.getByRole("complementary", { name: "コンパニオン" });
+        const companion = screen.getByRole("complementary", { name: "右パネル" });
         expect(within(companion).getByTestId("s14-board")).toBeVisible();
       });
       expect(screen.getByTestId("s9-board-pane")).not.toBeVisible();

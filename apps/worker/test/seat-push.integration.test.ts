@@ -135,6 +135,24 @@ describe("seat push / public Worker and real Miniflare DO alarms", () => {
   );
 
   test(
+    "01b nosniff is set on a rejected handshake but not on a successful 101",
+    () =>
+      isolated(async (h) => {
+        // Upgrade を要求したが認証で拒否された通常 HTTP 応答には付く。
+        const denied = await h.dispatchFetch(seatUrl, { headers: { Upgrade: "websocket" } });
+        expect(denied.status).toBe(401);
+        expect(denied.headers.get("X-Content-Type-Options")).toBe("nosniff");
+        // 実際に 101 へ切り替わった応答は加工しない。
+        const ok = await upgrade(h);
+        expect(ok.status).toBe(101);
+        expect(ok.headers.get("X-Content-Type-Options")).toBeNull();
+        ok.webSocket?.accept();
+        ok.webSocket?.close();
+      }),
+    timeout,
+  );
+
+  test(
     "02 wrong Origin cannot replace an existing seat; no-Origin Bearer works",
     () =>
       isolated(async (h) => {

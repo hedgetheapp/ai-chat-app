@@ -262,7 +262,7 @@ function BoardCard({
             </Link>
           )}
           <button type="button" className={bluePill} disabled={!conv} onClick={conversation}>
-            会話で確認 ›
+            会話で確認 <ChevronRight size={14} aria-hidden="true" />
           </button>
         </div>
       ) : (
@@ -452,7 +452,7 @@ function CompletedSection({
           className="flex min-h-8 w-full items-center gap-2 text-left text-sm font-semibold"
         >
           <span className="bt4-chevron" data-open={open} aria-hidden="true">
-            ›
+            <ChevronRight size={14} aria-hidden="true" />
           </span>
           完了
         </button>

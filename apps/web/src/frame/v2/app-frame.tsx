@@ -1169,7 +1169,7 @@ function Workspace({ pathname }: { pathname: string }) {
               {seam("right")}
               <aside
                 id="c1-right"
-                aria-label="コンパニオン"
+                aria-label="右パネル"
                 className={moveApi ? "v2-side u21-zone" : "v2-side"}
                 onDragOver={(e) => moveApi?.over("panel", e)}
                 onDrop={(e) => moveApi?.drop("panel", e)}
