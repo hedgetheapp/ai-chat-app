@@ -320,6 +320,23 @@ internal fun ConversationScreenActions(
                                 var taskProjectNames by remember(parsed) {
                                     mutableStateOf<Map<String, String>>(emptyMap())
                                 }
+                                // Project id -> name, for the ADD /
+                                // DELEGATE candidate rows themselves
+                                // (required 9, round 5).
+                                var proposalProjectNames by remember(parsed) {
+                                    mutableStateOf<Map<String, String>>(emptyMap())
+                                }
+                                // Required 14 (round 5): the store needs
+                                // to know which member ids actually exist
+                                // to classify `member_not_available`. An
+                                // empty (not yet loaded) directory stays
+                                // "unknown" (null), never an empty set.
+                                LaunchedEffect(storeKey, members) {
+                                    proposalStore.updateKnownMembers(
+                                        storeKey,
+                                        members.keys.takeIf { it.isNotEmpty() }
+                                    )
+                                }
                                 LaunchedEffect(parsed) {
                                     // Each resolution is independent
                                     // (required 24): one bad reference
@@ -336,6 +353,9 @@ internal fun ConversationScreenActions(
                                                     (services.projectsApi.list() as? ApiResult.Ok)
                                                         ?.value?.projects?.associate { it.id to it.name }
                                                         ?: emptyMap()
+                                                if (projectNames.isNotEmpty()) {
+                                                    proposalProjectNames = projectNames
+                                                }
                                                 taskProjectNames = ok.value.tasks.mapNotNull { task ->
                                                     task.project_id?.let { pid ->
                                                         projectNames[pid]?.let { task.id to it }
@@ -358,6 +378,9 @@ internal fun ConversationScreenActions(
                                     taskTitles = taskTitles,
                                     documentTitles = documentTitles,
                                     taskProjectNames = taskProjectNames,
+                                    projectNames = proposalProjectNames,
+                                    memberNames = memberNames,
+                                    knownMemberIds = cardState.knownMemberIds,
                                     selection = proposalStore.effectiveSelection(storeKey, parsed),
                                     onToggle = { itemKey, checked ->
                                         proposalStore.toggle(storeKey, parsed, itemKey, checked)

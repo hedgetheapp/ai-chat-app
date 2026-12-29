@@ -95,6 +95,26 @@ class QuickAddStoreTest {
         assertEquals(emptyList<QuickAddRemoval>(), store.removals.value)
     }
 
+    // ---- Required 25: new subscribers start after processed history ----
+
+    @Test
+    fun currentRemovalSequenceTracksPublishedRemovals() {
+        val store = QuickAddStore()
+        assertEquals(0L, store.currentRemovalSequence())
+        val a = PendingQuickAdd("task A", day1, "op-a")
+        val b = PendingQuickAdd("task B", day1, "op-b")
+        store.add(a)
+        store.add(b)
+        store.removeConfirmed("op-a")
+        assertEquals(1L, store.currentRemovalSequence())
+        store.removeFailed("op-b")
+        assertEquals(2L, store.currentRemovalSequence())
+        // A holder created NOW starts at 2: neither removal is replayed
+        // to it (each replay used to cost a list fetch).
+        store.removeConfirmed("op-missing")
+        assertEquals(2L, store.currentRemovalSequence())
+    }
+
     @Test
     fun reAddingSameOperationReplacesInsteadOfDuplicating() {
         val store = QuickAddStore()
