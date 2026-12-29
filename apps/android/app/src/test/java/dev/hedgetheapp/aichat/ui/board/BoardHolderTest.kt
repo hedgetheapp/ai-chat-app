@@ -1600,11 +1600,161 @@ class BoardHolderTest {
         }
     }
 
+    // ---- Review follow-up 7: rounds for mandatories 6/7/14 ----
+
+    @Test fun getStartedBefore409CannotEndRecordEvenWithTerminatingPayload() {
+        // Mandatory 7 (round 7 regression table): GET(1) starts BEFORE
+        // the 409 is received; the 409 handler's own GET(2) is delayed
+        // and then fails. GET(1) finally arrives carrying an explicit
+        // null target — a payload that WOULD satisfy termination (c) —
+        // but it started before the 409, so it is not post-409 evidence:
+        // the record must NOT end on it. Only a GET started after the
+        // 409 (GET(3)) may end the record.
+        val f = ApproveFixture()
+        val h = f.holder()
+        val post = CompletableDeferred<ApiResult<ApproveReceipt>>()
+        f.approveResponse = { post.await() }
+        h.approve() // POST in flight
+        assertEquals(1, f.approveCalls.size)
+        // GET(1): a manual refetch started while the POST is in flight.
+        val get1 = CompletableDeferred<ApiResult<JobDetail>>()
+        f.detailQueue.add { get1.await() }
+        h.reread()
+        // The 409 arrives; the handler's GET(2) starts and stalls.
+        val get2 = CompletableDeferred<ApiResult<JobDetail>>()
+        f.detailQueue.add { get2.await() }
+        post.complete(conflict("approval_target_changed"))
+        assertTrue(f.store.load("j") is PendingApprovalLoad.Present)
+        // GET(1) arrives with the terminating payload (explicit null).
+        f.targetField = ApprovalTargetField.ExplicitNull
+        get1.complete(ApiResult.Ok(f.detailNow(), 200))
+        // NOT ended: GET(1) predates the 409.
+        assertTrue("pre-409 GET must not end the record, was ${f.store.load("j")}",
+            f.store.load("j") is PendingApprovalLoad.Present)
+        assertTrue(h.flow.value.approvalPending)
+        // GET(2) fails: still nothing may end the record.
+        get2.complete(ApiResult.Err(HttpKind.UNKNOWN, 0, null))
+        assertTrue(f.store.load("j") is PendingApprovalLoad.Present)
+        // GET(3), started after the 409, with the same payload: ends it.
+        h.reread()
+        assertEquals(PendingApprovalLoad.None, f.store.load("j"))
+        assertFalse(h.flow.value.approvalPending)
+        assertFalse(h.flow.value.approvalUnreadable)
+    }
+
+    @Test fun getStartedBeforeInvalidState409CannotEndRecordWithTerminalPayload() {
+        // Mandatory 7 (round 7, invalid_state variant): same ordering as
+        // above, with a terminal-status payload on the pre-409 GET.
+        val f = ApproveFixture()
+        val h = f.holder()
+        val post = CompletableDeferred<ApiResult<ApproveReceipt>>()
+        f.approveResponse = { post.await() }
+        h.approve()
+        assertEquals(1, f.approveCalls.size)
+        val get1 = CompletableDeferred<ApiResult<JobDetail>>()
+        f.detailQueue.add { get1.await() }
+        h.reread() // GET(1) started before the 409
+        val get2 = CompletableDeferred<ApiResult<JobDetail>>()
+        f.detailQueue.add { get2.await() }
+        post.complete(conflict("invalid_state")) // handler GET(2) stalls
+        // GET(1) arrives showing a terminal status.
+        f.status = "cancelled"; f.targetField = ApprovalTargetField.ExplicitNull
+        get1.complete(ApiResult.Ok(f.detailNow(), 200))
+        assertTrue("pre-409 GET must not end the record, was ${f.store.load("j")}",
+            f.store.load("j") is PendingApprovalLoad.Present)
+        assertTrue(h.flow.value.approvalPending)
+        get2.complete(ApiResult.Err(HttpKind.UNKNOWN, 0, null))
+        assertTrue(f.store.load("j") is PendingApprovalLoad.Present)
+        // A post-409 GET with the terminal status ends the record.
+        h.reread()
+        assertEquals(PendingApprovalLoad.None, f.store.load("j"))
+        assertFalse(h.flow.value.approvalPending)
+    }
+
+    @Test fun settledRemnantAllowsNewApprovalOnSameHolderAfterStorageRecovers() {
+        // Mandatory 14 (round 7 regression table): A is definitively
+        // rejected; the body deletion and the tombstone write fail, so
+        // the S: fallback settles it while body + S:A remain on disk.
+        // After storage recovers, pressing approve AGAIN on the SAME
+        // holder (no refetch, no recreation) must go through with a new
+        // operation_id — save() completes the settled cleanup itself.
+        val dir = java.nio.file.Files.createTempDirectory("u28-settled14").toFile()
+        try {
+            val probe = FileApprovalPendingStore(dir, "scope")
+            val mainPath = probe.fileFor("j")
+            fun atomic(f: java.io.File, bytes: ByteArray): Boolean {
+                val tmpF = java.io.File(f.path + ".tmp")
+                tmpF.writeBytes(bytes); return tmpF.renameTo(f)
+            }
+            val faulty = FileApprovalPendingStore(dir, "scope",
+                deleteOp = { file -> if (file == mainPath) false else file.delete() },
+                markerWriteOp = { file, bytes ->
+                    if (file.path.endsWith(".cleared")) false else atomic(file, bytes)
+                })
+            val swap = SwappableStore(faulty)
+            val f = ApproveFixture(swap)
+            f.approveResponse = { conflict("member_not_nominatable") }
+            val h = f.holder()
+            h.approve()
+            assertEquals(1, f.approveCalls.size)
+            assertFalse(h.flow.value.approvalPending) // settled via S:
+            assertTrue(mainPath.exists()) // body remnant still on disk
+            assertTrue(java.io.File(mainPath.path + ".failed").readBytes()
+                .decodeToString().startsWith("S:"))
+            // Storage recovers; the SAME holder approves again.
+            swap.delegate = FileApprovalPendingStore(dir, "scope")
+            f.approveResponse = { ApiResult.Ok(ApproveReceipt("completed", "j", "succ"), 200) }
+            h.approve()
+            assertEquals(2, f.approveCalls.size)
+            assertTrue("the retry must use a NEW operation_id",
+                f.approveCalls[0] != f.approveCalls[1])
+            assertTrue(h.flow.value.approved)
+            assertEquals(PendingApprovalLoad.None, swap.load("j"))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test fun restrictionSurvivesHolderRecreationWhenEveryPersistentChannelFails() {
+        // Mandatory 6 (round 7): the fingerprint_mismatch restriction
+        // cannot be persisted through ANY channel (restricted save,
+        // marker evidence and sidecar all fail, and loads keep returning
+        // the original resendable record). The restriction must still
+        // bind a REPLACEMENT holder in the same process (the
+        // conversation recovery route): the record is reconciled as
+        // state-check-only, never resent.
+        val backing = MemoryApprovalPendingStore()
+        val store = object : ApprovalPendingStore {
+            override fun load(jobId: String) = backing.load(jobId)
+            override fun save(record: PendingApproval) =
+                if (record.stateCheckOnly) false else backing.save(record)
+            override fun clear(jobId: String, operationId: String) =
+                backing.clear(jobId, operationId)
+            override fun markRestricted(record: PendingApproval) = false
+        }
+        val f1 = ApproveFixture(store)
+        f1.approveResponse = { conflict("fingerprint_mismatch") }
+        val h1 = f1.holder()
+        h1.approve()
+        assertEquals(1, f1.approveCalls.size)
+        // A different holder (conversation route) over the same store:
+        // the record loads as the unrestricted original, yet it must
+        // not be resent.
+        val f2 = ApproveFixture(store)
+        val h2 = f2.bareHolder()
+        h2.resumePendingForJobs(listOf("j"))
+        assertTrue("restricted record must not be resent by a new holder",
+            f2.approveCalls.isEmpty())
+        assertTrue(f2.store.load("j") is PendingApprovalLoad.Present)
+    }
+
     /** A store whose delegate can be swapped mid-test (fault -> recovered). */
     private class SwappableStore(var delegate: ApprovalPendingStore) : ApprovalPendingStore {
         override fun load(jobId: String) = delegate.load(jobId)
         override fun save(record: PendingApproval) = delegate.save(record)
         override fun clear(jobId: String, operationId: String) = delegate.clear(jobId, operationId)
+        override fun clearFailedUnsent(jobId: String, operationId: String) =
+            delegate.clearFailedUnsent(jobId, operationId)
         override fun markRestricted(record: PendingApproval) = delegate.markRestricted(record)
     }
 

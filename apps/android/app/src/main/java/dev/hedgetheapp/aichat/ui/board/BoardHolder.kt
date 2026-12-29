@@ -132,6 +132,30 @@ internal class BoardIo(
     )
 }
 
+/**
+ * Process-wide registry of fingerprint-mismatch restrictions (mandatory 6,
+ * round 7). When EVERY persistent channel for the restriction fails
+ * (restricted save, marker evidence, sidecar), the restriction otherwise
+ * survives only in the memory of the one holder that received the
+ * mismatch — a replacement holder (e.g. the conversation recovery route)
+ * would then reload the original record and resend it. The registry is
+ * the in-process backstop: any holder in this process coerces a
+ * registered operation back to state-check-only. Entries are removed
+ * when the operation settles (endRecord / success). Durable channels
+ * remain the cross-process mechanism; this only closes the
+ * holder-recreation gap inside one process lifetime.
+ */
+internal object ApprovalRestrictionRegistry {
+    private val byOperation = mutableMapOf<String, PendingApproval>()
+    @Synchronized fun put(record: PendingApproval) {
+        byOperation[record.operationId] = record.copy(stateCheckOnly = true)
+    }
+    @Synchronized fun get(operationId: String): PendingApproval? = byOperation[operationId]
+    @Synchronized fun forJob(jobId: String): PendingApproval? =
+        byOperation.values.firstOrNull { it.jobId == jobId }
+    @Synchronized fun remove(operationId: String) { byOperation.remove(operationId) }
+}
+
 internal class BoardHolder(
     private val api: BoardIo, private val projectId: String,
     private val guard: BoardWriteGuard,
@@ -157,16 +181,23 @@ internal class BoardHolder(
     // holder's lifetime; a non-terminating outcome is not retried until a
     // genuinely new reopen creates a new holder or detail open.
     private val conversationResumeAttempted = mutableSetOf<String>()
-    // Mandatory 7 (round 6): operation_ids for which this holder has
+    // Mandatory 7 (round 6/7): operation_ids for which this holder has
     // RECEIVED a §2.6 termination-class 409 (approval_target_changed /
-    // invalid_state). The 409 alone does not end the record — but once a
-    // detail GET started after that 409 is APPLIED and itself satisfies
-    // termination condition (c)/(d), the record may end on that detail's
-    // evidence even if the 409 handler's own refetch was overtaken by the
-    // ordering barrier. A GET with no preceding 409 for the operation
-    // never ends anything here (mandatory 8 stays intact: state-check-only
-    // records are excluded, and fingerprint_mismatch is not recorded).
-    private val termination409 = mutableMapOf<String, String>()
+    // invalid_state), together with the detail-fetch sequence counter AT
+    // THE MOMENT OF RECEIPT. The 409 alone does not end the record — only
+    // a detail GET that was STARTED after that receipt (its sequence
+    // number exceeds the receipt sequence) and is then APPLIED may end it
+    // when it satisfies termination condition (c)/(d). A GET started
+    // before the 409 — however convincing its payload — is not
+    // post-409 evidence (round 7). A GET with no preceding 409 for the
+    // operation never ends anything here (mandatory 8 stays intact:
+    // state-check-only records are excluded, and fingerprint_mismatch is
+    // not recorded). The per-job ordering barriers are unaffected.
+    private data class Termination409(val code: String, val receiptSeq: Long)
+    private val termination409 = mutableMapOf<String, Termination409>()
+    // The fetch sequence of the detail currently applied, per job: the
+    // evidence endRecordOnCurrentDetail() is allowed to act on.
+    private val appliedDetailSeqs = mutableMapOf<String, Long>()
 
     /**
      * Attribution of one approve send: ONLY the job (optional 2: the
@@ -319,6 +350,7 @@ internal class BoardHolder(
             // (started earlier) could still overwrite a NEWER detail that
             // a normal/manual GET had already applied for the same job.
             raiseBarrier(id, seq)
+            appliedDetailSeqs[id] = seq
             change { it.copy(detail = r.value, detailError = null,
                 comparison = null, comparisonLoading = false, comparisonError = null) }
             syncPending(id, resume)
@@ -360,7 +392,8 @@ internal class BoardHolder(
                 // Mandatory 6: a restriction whose persistence failed is
                 // still in force in memory; never let a reloaded original
                 // record lift it back to resendable.
-                val effective = if (loaded.record.operationId in restrictedOps)
+                val effective = if (loaded.record.operationId in restrictedOps ||
+                    ApprovalRestrictionRegistry.get(loaded.record.operationId) != null)
                     loaded.record.copy(stateCheckOnly = true) else loaded.record
                 if (effective.stateCheckOnly) restrictedRecords[id] = effective
                 pendingRecord = effective; pendingUnreadable = false
@@ -405,7 +438,10 @@ internal class BoardHolder(
                 // clean it up and leave the job free for a NEW explicit
                 // user operation (approve with a fresh operation_id, or
                 // rejection) once the user chooses one.
-                store.clear(id, loaded.record.operationId)
+                // Mandatory 12 (round 7): unsent cleanup goes through
+                // the purpose-specific entry point, which re-verifies
+                // the classification before erasing anything.
+                store.clearFailedUnsent(id, loaded.record.operationId)
                 if (pendingRecord?.operationId == loaded.record.operationId) pendingRecord = null
                 if (settledJobOps[id] == loaded.record.operationId) settledJobOps.remove(id)
                 pendingUnreadable = false
@@ -420,6 +456,7 @@ internal class BoardHolder(
                 // open() resets pendingRecord, so the record is looked up in
                 // restrictedRecords, which a reopen does not clear.
                 val kept = restrictedRecords[id]?.takeIf { it.operationId in restrictedOps }
+                    ?: ApprovalRestrictionRegistry.forJob(id)
                     ?: pendingRecord?.takeIf {
                         it.jobId == id && it.operationId in restrictedOps
                     }
@@ -447,7 +484,7 @@ internal class BoardHolder(
      */
     private fun detailTerminates(record: PendingApproval, detail: JobDetail): Boolean {
         if (detail.job.id != record.jobId || detail.job.project_id != projectId) return false
-        return when (termination409[record.operationId]) {
+        return when (termination409[record.operationId]?.code) {
             "approval_target_changed" -> when (val field = detail.job.verified_approval_target) {
                 ApprovalTargetField.ExplicitNull -> true
                 is ApprovalTargetField.Present ->
@@ -469,8 +506,16 @@ internal class BoardHolder(
      */
     private fun endRecordOnCurrentDetail(record: PendingApproval): Boolean {
         val detail = now.detail ?: return false
+        // Mandatory 7 (round 7): the applied detail only counts as
+        // termination evidence when its GET was STARTED after this
+        // operation's 409 was received. A GET that was already in flight
+        // at receipt time — even one applied afterwards — proves nothing
+        // about the post-409 state.
+        val term = termination409[record.operationId] ?: return false
+        val appliedSeq = appliedDetailSeqs[record.jobId] ?: return false
+        if (appliedSeq <= term.receiptSeq) return false
         if (!detailTerminates(record, detail)) return false
-        val code = termination409[record.operationId]
+        val code = term.code
         endRecord(record)
         if (now.selected == record.jobId) {
             val notice = when {
@@ -537,8 +582,9 @@ internal class BoardHolder(
         for (jobId in jobIds.distinct()) {
             val loaded = store.load(jobId)
             if (loaded is PendingApprovalLoad.FailedUnsent) {
-                // Mandatory 11: known-unsent — clean up, never send.
-                store.clear(jobId, loaded.record.operationId)
+                // Mandatory 11/12: known-unsent — clean up through the
+                // purpose-specific entry point, never send.
+                store.clearFailedUnsent(jobId, loaded.record.operationId)
                 continue
             }
             if (loaded is PendingApprovalLoad.Present) {
@@ -552,7 +598,8 @@ internal class BoardHolder(
                 // Mandatory 6: an in-memory restriction (whose persistence
                 // failed in the holder that received the mismatch) applies
                 // on this route too — the record is reconciled, not resent.
-                val effective = if (loaded.record.operationId in restrictedOps)
+                val effective = if (loaded.record.operationId in restrictedOps ||
+                    ApprovalRestrictionRegistry.get(loaded.record.operationId) != null)
                     loaded.record.copy(stateCheckOnly = true) else loaded.record
                 if (effective.stateCheckOnly) restrictedRecords[jobId] = effective
                 resumeApproval(effective)
@@ -586,6 +633,7 @@ internal class BoardHolder(
                     // Mandatory 7: an applied reconciliation fetch is an
                     // applied fetch — it advances the job's barrier too.
                     raiseBarrier(record.jobId, seq)
+                    appliedDetailSeqs[record.jobId] = seq
                     change { it.copy(detail = fresh.value,
                         approvalNotice = "承認の状態を照合しましたが、結果はまだ確定していません。新しい承認は送信していません。") }
                 }
@@ -680,6 +728,7 @@ internal class BoardHolder(
                 clearWithRetry(record.jobId, record.operationId)
                 restrictedOps.remove(record.operationId)
                 restrictedRecords.remove(record.jobId)
+                ApprovalRestrictionRegistry.remove(record.operationId)
                 if (pendingRecord?.operationId == record.operationId) pendingRecord = null
                 // Mandatory 9-1: keep the internal suppression flag in
                 // sync with the settled sheet state for this job.
@@ -711,7 +760,10 @@ internal class BoardHolder(
         // this operation, so a detail applied later (started after this
         // 409) can end the record when it satisfies (c)/(d).
         if (code == "invalid_state" || code == "approval_target_changed") {
-            termination409[record.operationId] = code
+            // Mandatory 7 (round 7): pin the receipt to the fetch
+            // sequence counter NOW — only GETs started after this moment
+            // (higher sequence numbers) can serve as termination evidence.
+            termination409[record.operationId] = Termination409(code, detailFetchSeq)
         }
         when {
             code == "invalid_state" -> {
@@ -736,7 +788,10 @@ internal class BoardHolder(
                     }
                     return
                 }
-                if (fresh is ApiResult.Ok) raiseBarrier(record.jobId, freshSeq)
+                if (fresh is ApiResult.Ok) {
+                    raiseBarrier(record.jobId, freshSeq)
+                    appliedDetailSeqs[record.jobId] = freshSeq
+                }
                 val identity = fresh is ApiResult.Ok && fresh.value.job.id == record.jobId &&
                     fresh.value.job.project_id == projectId
                 if (identity && isTerminalJobStatus((fresh as ApiResult.Ok).value.job.status)) {
@@ -774,7 +829,10 @@ internal class BoardHolder(
                     }
                     return
                 }
-                if (fresh is ApiResult.Ok) raiseBarrier(record.jobId, freshSeq)
+                if (fresh is ApiResult.Ok) {
+                    raiseBarrier(record.jobId, freshSeq)
+                    appliedDetailSeqs[record.jobId] = freshSeq
+                }
                 val field = (fresh as? ApiResult.Ok)?.value?.job?.verified_approval_target
                 val expired = when (field) {
                     ApprovalTargetField.ExplicitNull -> true
@@ -847,6 +905,11 @@ internal class BoardHolder(
                 val restricted = record.copy(stateCheckOnly = true)
                 restrictedOps.add(record.operationId)
                 restrictedRecords[record.jobId] = restricted
+                // Mandatory 6 (round 7): also register the restriction
+                // process-wide, so a replacement holder in this process
+                // still honours it even if every persistent channel for
+                // it failed below.
+                ApprovalRestrictionRegistry.put(restricted)
                 // Mandatory 6: if saving the restricted record fails, fall
                 // back to the store's independent restriction channel
                 // (sidecar), which survives holder recreation and process
@@ -909,6 +972,7 @@ internal class BoardHolder(
         }
         clearWithRetry(record.jobId, record.operationId)
         restrictedOps.remove(record.operationId)
+        ApprovalRestrictionRegistry.remove(record.operationId)
         if (restrictedRecords[record.jobId]?.operationId == record.operationId) {
             restrictedRecords.remove(record.jobId)
         }
