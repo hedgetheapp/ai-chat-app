@@ -30,13 +30,13 @@ internal data class FrameState(
 )
 
 internal data class DrawerGroup(val project: ProjectSummary, val conversations: List<Conversation>)
-internal data class DrawerGroups(val projects: List<DrawerGroup>, val outside: List<Conversation>)
+internal data class DrawerGroups(val projects: List<DrawerGroup>, val archived: List<Conversation>)
 
 internal fun groupDrawer(projects: List<ProjectSummary>, conversations: List<Conversation>): DrawerGroups {
     val visible = conversations.filter { it.is_archived == 0 }.groupBy { it.project_id }
     return DrawerGroups(
         projects.map { DrawerGroup(it, visible[it.id].orEmpty()) },
-        visible[null].orEmpty(),
+        conversations.filter { it.is_archived != 0 },
     )
 }
 
@@ -55,6 +55,10 @@ internal fun destinationTitle(
     is AppDestination.Board -> projects.firstOrNull { it.id == destination.projectId }
         ?.name?.takeIf { it.isNotBlank() } ?: "ボード"
     is AppDestination.Thread -> "スレッド"
+    AppDestination.Tasks -> "タスク"
+    AppDestination.Notes -> "ノート"
+    AppDestination.Settings -> "設定"
+    is AppDestination.SettingsDetail -> destination.category.title
     AppDestination.Outbox -> "送信箱"
 }
 

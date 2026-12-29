@@ -16,7 +16,8 @@ import dev.hedgetheapp.aichat.ui.board.BoardScreen
 import dev.hedgetheapp.aichat.ui.cfaccess.CfAccessGate
 import dev.hedgetheapp.aichat.ui.cfaccess.CfAccessSettingsScreen
 import dev.hedgetheapp.aichat.ui.conversation.ConversationScreen
-import dev.hedgetheapp.aichat.ui.frame.AppFrame
+import dev.hedgetheapp.aichat.ui.frame.FrameNavigation
+import dev.hedgetheapp.aichat.ui.frame.NavigationFrame
 import dev.hedgetheapp.aichat.ui.login.LoginScreen
 import dev.hedgetheapp.aichat.ui.outbox.OutboxScreen
 import dev.hedgetheapp.aichat.ui.session.AppServices
@@ -30,7 +31,15 @@ sealed interface AppDestination {
     data class Conversation(val conversationId: String) : AppDestination
     data class Board(val projectId: String) : AppDestination
     data class Thread(val parentConversationId: String, val rootMessageId: String) : AppDestination
+    data object Tasks : AppDestination
+    data object Notes : AppDestination
+    data object Settings : AppDestination
+    data class SettingsDetail(val category: SettingsCategory) : AppDestination
     data object Outbox : AppDestination
+}
+
+enum class SettingsCategory(val title: String) {
+    Members("メンバー"), Roles("役割"), AiConnections("AI接続"), Account("アカウント"),
 }
 
 private enum class AccessGateState { Checking, Required, Ready }
@@ -161,7 +170,7 @@ private fun Centered(content: @Composable ColumnScope.() -> Unit) {
 @Composable
 private fun SignedInFrame(services: AppServices, session: SessionState.SignedIn, holder: SessionHolder,
                           onAccessSettings: (() -> Unit)?) {
-    var destination by remember { mutableStateOf<AppDestination?>(null) }
+    var nav by remember { mutableStateOf(FrameNavigation()) }
     val expire = remember(holder, session) { { holder.onAuthExpired(session) } }
 
     LaunchedEffect(services, session) {
@@ -170,42 +179,28 @@ private fun SignedInFrame(services: AppServices, session: SessionState.SignedIn,
             catch (_: Exception) { return@LaunchedEffect } // keep the drawer available
         if (holder.state.value !== session) return@LaunchedEffect
         when (main) {
-            is ApiResult.Ok -> if (destination == null && main.value.id.isNotBlank()) {
-                destination = AppDestination.Conversation(main.value.id)
-            }
+            is ApiResult.Ok -> { nav = nav.withMain(main.value.id) }
             is ApiResult.Err -> if (main.kind == HttpKind.AUTH_REQUIRED) expire()
         }
         Unit
     }
 
-    AppFrame(
-        services = services, user = session.user, destination = destination,
-        onSelectConversation = { destination = AppDestination.Conversation(it) },
-        onSelectBoard = { destination = AppDestination.Board(it) },
-        onOpenOutbox = { destination = AppDestination.Outbox },
-        onLogout = { holder.signOut() },
-        onAuthExpired = expire,
-        onAccessSettings = onAccessSettings,
-        content = {
-            when (val d = destination) {
-                is AppDestination.Conversation -> key(d) {
-                    ConversationScreen(services, d.conversationId, expire, onOpenThread = { rootMessageId ->
-                        destination = AppDestination.Thread(d.conversationId, rootMessageId)
-                    })
-                }
-                is AppDestination.Board -> key(d) {
-                    BoardScreen(services, d.projectId, expire, onOpenJobConversation = {
-                        destination = AppDestination.Conversation(it)
-                    })
-                }
-                is AppDestination.Thread -> key(d) {
-                    ThreadScreen(services, d.parentConversationId, d.rootMessageId, expire, onBack = {
-                        destination = AppDestination.Conversation(d.parentConversationId)
-                    })
-                }
-                AppDestination.Outbox -> OutboxScreen(services, onRelogin = expire)
-                null -> Centered { Text("ドロワーから会話を選んでください", style = MaterialTheme.typography.bodyMedium) }
-            }
-        },
-    )
+    NavigationFrame(
+        services = services, user = session.user, nav = nav,
+        onVisit = { nav = nav.visit(it) }, onBack = { nav = nav.back() },
+        onLogout = { holder.signOut() }, onAuthExpired = expire, onAccessSettings = onAccessSettings,
+    ) { d ->
+        when (d) {
+            is AppDestination.Conversation -> ConversationScreen(services, d.conversationId, expire,
+                onOpenThread = { nav = nav.visit(AppDestination.Thread(d.conversationId, it)) })
+            is AppDestination.Board -> BoardScreen(services, d.projectId, expire,
+                onOpenJobConversation = { nav = nav.visit(AppDestination.Conversation(it)) })
+            is AppDestination.Thread -> ThreadScreen(services, d.parentConversationId, d.rootMessageId,
+                expire, onBack = { nav = nav.visit(AppDestination.Conversation(d.parentConversationId)) })
+            AppDestination.Outbox -> OutboxScreen(services, onRelogin = expire)
+            null -> Centered { Text("ドロワーから会話を選んでください", style = MaterialTheme.typography.bodyMedium) }
+            AppDestination.Tasks, AppDestination.Notes, AppDestination.Settings,
+            is AppDestination.SettingsDetail -> error("Frame-owned destination reached host content")
+        }
+    }
 }

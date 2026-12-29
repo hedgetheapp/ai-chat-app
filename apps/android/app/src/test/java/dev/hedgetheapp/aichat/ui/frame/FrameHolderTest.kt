@@ -3,6 +3,7 @@ package dev.hedgetheapp.aichat.ui.frame
 import dev.hedgetheapp.aichat.core.model.*
 import dev.hedgetheapp.aichat.core.network.*
 import dev.hedgetheapp.aichat.ui.AppDestination
+import dev.hedgetheapp.aichat.ui.SettingsCategory
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
@@ -25,7 +26,11 @@ class FrameHolderTest {
         assertEquals(listOf("b", "a"), grouped.projects.map { it.project.id })
         assertTrue(grouped.projects.first().conversations.isEmpty())
         assertEquals(listOf("1", "5"), grouped.projects.last().conversations.map { it.id })
-        assertEquals(listOf("main"), grouped.outside.map { it.id })
+        assertEquals(listOf("3", "4"), grouped.archived.map { it.id })
+        val allShown = grouped.projects.flatMap { it.conversations } + grouped.archived
+        assertEquals(listOf("1", "5", "3", "4"), allShown.map { it.id })
+        assertFalse(allShown.any { it.id == "main" || it.id == "2" })
+        assertTrue(groupDrawer(projects, chats.filter { it.is_archived == 0 }).archived.isEmpty())
         assertEquals("（無題）", rowTitle(chats[1]))
         assertEquals("メイン", rowTitle(chats.first()))
     }
@@ -41,6 +46,53 @@ class FrameHolderTest {
         assertEquals("ボード", title(AppDestination.Board("missing")))
         assertEquals("スレッド", title(AppDestination.Thread("main", "message")))
         assertEquals("送信箱", title(AppDestination.Outbox))
+        assertEquals("タスク", title(AppDestination.Tasks))
+        assertEquals("ノート", title(AppDestination.Notes))
+        assertEquals("設定", title(AppDestination.Settings))
+        assertEquals(listOf("メンバー", "役割", "AI接続", "アカウント"),
+            SettingsCategory.values().map { title(AppDestination.SettingsDetail(it)) })
+    }
+
+    @Test fun boardUsesCurrentProjectThenFirstButEmptyProjectsDoNotChangeDestination() {
+        val n = FrameNavigation().visit(AppDestination.Conversation("1")).visit(AppDestination.Notes)
+        assertEquals(AppDestination.Board("a"), n.target(FrameTab.Board, projects, chats))
+        assertEquals(AppDestination.Notes, n.target(FrameTab.Board, emptyList(), chats))
+        for (id in listOf("main", "2", "absent")) {
+            val other = n.visit(AppDestination.Conversation(id)).visit(AppDestination.Tasks)
+            assertEquals(AppDestination.Board("b"), other.target(FrameTab.Board, projects, chats))
+            assertEquals(AppDestination.Conversation(id), other.target(FrameTab.Conversation, projects, chats))
+        }
+    }
+
+    @Test fun mainCanArriveWhileElsewhereButCannotReplaceTheViewOrAnExplicitChat() {
+        assertEquals(AppDestination.Conversation("main"), FrameNavigation().withMain("main").destination)
+        assertNull(FrameNavigation().withMain(" ").destination)
+        val early = FrameNavigation().visit(AppDestination.Tasks).withMain("main")
+        assertEquals(AppDestination.Tasks, early.destination)
+        assertEquals(AppDestination.Conversation("main"), early.target(FrameTab.Conversation, projects, chats))
+        val picked = FrameNavigation().visit(AppDestination.Conversation("5")).visit(AppDestination.Notes)
+        assertEquals(picked, picked.withMain("main"))
+    }
+
+    @Test fun settingsReturnsToItsOriginAndOnlyFourTabRootsHaveATab() {
+        for (origin in listOf(AppDestination.Notes, AppDestination.Board("a"), AppDestination.Thread("1", "m"))) {
+            val n = FrameNavigation().visit(origin).visit(AppDestination.Settings)
+            for (child in listOf(AppDestination.Outbox, AppDestination.SettingsDetail(SettingsCategory.Account))) {
+                val sub = n.visit(child)
+                assertNull(tabFor(sub.destination))
+                assertEquals(AppDestination.Settings, sub.back().destination)
+                assertEquals(origin, sub.back().back().destination)
+            }
+        }
+        val late = FrameNavigation().visit(AppDestination.Settings).withMain("main")
+        assertEquals(AppDestination.Conversation("main"), late.back().destination)
+        assertNull(tabFor(AppDestination.Settings))
+        assertNull(tabFor(AppDestination.Thread("1", "m")))
+        assertEquals(FrameTab.Conversation, tabFor(null))
+        assertEquals(FrameTab.Conversation, tabFor(AppDestination.Conversation("1")))
+        assertEquals(FrameTab.Board, tabFor(AppDestination.Board("a")))
+        assertEquals(FrameTab.Tasks, tabFor(AppDestination.Tasks))
+        assertEquals(FrameTab.Notes, tabFor(AppDestination.Notes))
     }
 
     @Test fun sectionsRetryIndependentlyAndBadgeTracksLatestCount() = runBlocking {
