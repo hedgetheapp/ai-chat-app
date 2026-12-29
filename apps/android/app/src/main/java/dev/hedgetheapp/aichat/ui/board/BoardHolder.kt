@@ -146,14 +146,26 @@ internal class BoardIo(
  * holder-recreation gap inside one process lifetime.
  */
 internal object ApprovalRestrictionRegistry {
-    private val byOperation = mutableMapOf<String, PendingApproval>()
-    @Synchronized fun put(record: PendingApproval) {
-        byOperation[record.operationId] = record.copy(stateCheckOnly = true)
+    // Entries are scoped by the owning store's identity: for the file
+    // store, the record file's path (stable across store instances over
+    // the same directory — DeviceApprovals.store() creates a fresh
+    // instance per call); for any other store, the instance itself.
+    // Unscoped entries would leak restrictions between unrelated stores
+    // (and between independent test fixtures) that share a job_id.
+    private val byKey = mutableMapOf<String, PendingApproval>()
+    private fun key(scope: String, operationId: String) = "$scope\n$operationId"
+    @Synchronized fun put(scope: String, record: PendingApproval) {
+        byKey[key(scope, record.operationId)] = record.copy(stateCheckOnly = true)
     }
-    @Synchronized fun get(operationId: String): PendingApproval? = byOperation[operationId]
-    @Synchronized fun forJob(jobId: String): PendingApproval? =
-        byOperation.values.firstOrNull { it.jobId == jobId }
-    @Synchronized fun remove(operationId: String) { byOperation.remove(operationId) }
+    @Synchronized fun get(scope: String, operationId: String): PendingApproval? =
+        byKey[key(scope, operationId)]
+    @Synchronized fun forJob(scope: String, jobId: String): PendingApproval? =
+        byKey.entries.firstOrNull { (k, v) ->
+            k.substringBefore('\n') == scope && v.jobId == jobId
+        }?.value
+    @Synchronized fun remove(scope: String, operationId: String) {
+        byKey.remove(key(scope, operationId))
+    }
 }
 
 internal class BoardHolder(
@@ -198,6 +210,15 @@ internal class BoardHolder(
     // The fetch sequence of the detail currently applied, per job: the
     // evidence endRecordOnCurrentDetail() is allowed to act on.
     private val appliedDetailSeqs = mutableMapOf<String, Long>()
+    // Registry scope for this holder's store (mandatory 6, round 7): the
+    // file store is identified by the record file path for the job (the
+    // same directory yields the same scope for every holder), any other
+    // store by its instance.
+    private fun restrictionScope(jobId: String): String? {
+        val store = pendingStore ?: return null
+        return if (store is FileApprovalPendingStore) "file:" + store.fileFor(jobId).absolutePath
+        else "store:" + System.identityHashCode(store)
+    }
 
     /**
      * Attribution of one approve send: ONLY the job (optional 2: the
@@ -393,7 +414,7 @@ internal class BoardHolder(
                 // still in force in memory; never let a reloaded original
                 // record lift it back to resendable.
                 val effective = if (loaded.record.operationId in restrictedOps ||
-                    ApprovalRestrictionRegistry.get(loaded.record.operationId) != null)
+                    restrictionScope(loaded.jobId)?.let { ApprovalRestrictionRegistry.get(it, loaded.record.operationId) } != null)
                     loaded.record.copy(stateCheckOnly = true) else loaded.record
                 if (effective.stateCheckOnly) restrictedRecords[id] = effective
                 pendingRecord = effective; pendingUnreadable = false
@@ -456,7 +477,7 @@ internal class BoardHolder(
                 // open() resets pendingRecord, so the record is looked up in
                 // restrictedRecords, which a reopen does not clear.
                 val kept = restrictedRecords[id]?.takeIf { it.operationId in restrictedOps }
-                    ?: ApprovalRestrictionRegistry.forJob(id)
+                    ?: restrictionScope(id)?.let { ApprovalRestrictionRegistry.forJob(it, id) }
                     ?: pendingRecord?.takeIf {
                         it.jobId == id && it.operationId in restrictedOps
                     }
@@ -599,7 +620,7 @@ internal class BoardHolder(
                 // failed in the holder that received the mismatch) applies
                 // on this route too — the record is reconciled, not resent.
                 val effective = if (loaded.record.operationId in restrictedOps ||
-                    ApprovalRestrictionRegistry.get(loaded.record.operationId) != null)
+                    restrictionScope(loaded.jobId)?.let { ApprovalRestrictionRegistry.get(it, loaded.record.operationId) } != null)
                     loaded.record.copy(stateCheckOnly = true) else loaded.record
                 if (effective.stateCheckOnly) restrictedRecords[jobId] = effective
                 resumeApproval(effective)
@@ -728,7 +749,7 @@ internal class BoardHolder(
                 clearWithRetry(record.jobId, record.operationId)
                 restrictedOps.remove(record.operationId)
                 restrictedRecords.remove(record.jobId)
-                ApprovalRestrictionRegistry.remove(record.operationId)
+                restrictionScope(record.jobId)?.let { ApprovalRestrictionRegistry.remove(it, record.operationId) }
                 if (pendingRecord?.operationId == record.operationId) pendingRecord = null
                 // Mandatory 9-1: keep the internal suppression flag in
                 // sync with the settled sheet state for this job.
@@ -909,7 +930,7 @@ internal class BoardHolder(
                 // process-wide, so a replacement holder in this process
                 // still honours it even if every persistent channel for
                 // it failed below.
-                ApprovalRestrictionRegistry.put(restricted)
+                restrictionScope(record.jobId)?.let { ApprovalRestrictionRegistry.put(it, restricted) }
                 // Mandatory 6: if saving the restricted record fails, fall
                 // back to the store's independent restriction channel
                 // (sidecar), which survives holder recreation and process
@@ -972,7 +993,7 @@ internal class BoardHolder(
         }
         clearWithRetry(record.jobId, record.operationId)
         restrictedOps.remove(record.operationId)
-        ApprovalRestrictionRegistry.remove(record.operationId)
+        restrictionScope(record.jobId)?.let { ApprovalRestrictionRegistry.remove(it, record.operationId) }
         if (restrictedRecords[record.jobId]?.operationId == record.operationId) {
             restrictedRecords.remove(record.jobId)
         }

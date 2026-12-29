@@ -803,6 +803,19 @@ internal class FileApprovalPendingStore(
         // or restriction/settled evidence that cannot be read) refuses
         // the new save untouched: prior evidence is never overwritten on
         // a guess.
+        // Snapshot ONLY the prior marker bytes (a single file, replaced
+        // atomically by the marker channel), taken BEFORE any retirement
+        // below. If the new save fails before its commit point, restoring
+        // this one file re-establishes the prior classification for
+        // whatever body the atomic rename left in place — the body
+        // itself is never rewritten by hand, so no mismatched
+        // body/marker pair can be manufactured here (mandatory 15).
+        // Restriction saves are exempt from the restore: their marker
+        // evidence IS the restriction and must stay (mandatory 6).
+        val markerSnapshot = when (val raw = readRaw(failedFile(record.jobId))) {
+            is ReadResult.Ok -> raw.value
+            else -> null
+        }
         val priorLoad = load(record.jobId)
         if (priorLoad is PendingApprovalLoad.Unreadable) {
             // Mandatory 5/6/9 (round 7): refusal is required when the
@@ -825,18 +838,6 @@ internal class FileApprovalPendingStore(
             // Mandatory 14/15: a provably-unsent prior is retired (body
             // first, verified) before the new save starts.
             return false
-        }
-        // Snapshot ONLY the prior marker bytes (a single file, replaced
-        // atomically by the marker channel). If the new save fails before
-        // its commit point, restoring this one file re-establishes the
-        // prior classification for whatever body the atomic rename left
-        // in place — the body itself is never rewritten by hand, so no
-        // mismatched body/marker pair can be manufactured here
-        // (mandatory 15). Restriction saves are exempt: their marker
-        // evidence IS the restriction and must stay (mandatory 6).
-        val markerSnapshot = when (val raw = readRaw(failedFile(record.jobId))) {
-            is ReadResult.Ok -> raw.value
-            else -> null
         }
         val ok = saveInternal(record)
         if (!ok && !record.stateCheckOnly && markerSnapshot != null) {

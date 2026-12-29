@@ -1218,8 +1218,10 @@ class ApprovalPendingStoreTest {
         val loaded = store(dir).load("job1")
         assertTrue("handover failure must not leave a sendable record, was $loaded",
             loaded !is PendingApprovalLoad.Present)
+        // B was never sent and left no body behind; the single-file
+        // marker restore re-establishes A's prior unsent evidence.
         assertEquals(
-            PendingApprovalLoad.FailedUnsent(PendingApproval("job1", "opB", "doc1", 3)),
+            PendingApprovalLoad.FailedUnsent(PendingApproval("job1", "opA", "doc1", 3)),
             loaded)
     }
 
