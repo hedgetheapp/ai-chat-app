@@ -945,6 +945,7 @@ private fun MemberEditor(
     // 取り直す）。ローカル関数の前方参照はできないため、本体取得側は
     // この参照経由で呼ぶ。
     val refreshArchiveTargetRef = remember { arrayOfNulls<() -> Unit>(1) }
+    val loadArchiveProtectionRef = remember { arrayOfNulls<() -> Unit>(1) }
 
     // メンバー本体を取り直し、版照合に使う対象を最新化する。失敗は握りつぶさず、
     // 未確認のまま確定できない状態にする（必須20）。
@@ -958,7 +959,7 @@ private fun MemberEditor(
                 "対象ジョブが作業中でなくなってから、メンバー本体を再取得してください。"
             // 停止完了は保護ジョブの再取得でしか確認できないため、そちらを
             // 取り直す。成功すれば継続で本体取得まで進む（必須20・27）。
-            loadArchiveProtection()
+            loadArchiveProtectionRef[0]?.invoke()
             return
         }
         holder.loadMember(target.id) { result ->
@@ -970,7 +971,7 @@ private fun MemberEditor(
                         archiveTargetVerified = false
                         archiveMemberError = "停止の完了をまだ確認できていません。" +
                             "対象ジョブが作業中でなくなってから、メンバー本体を再取得してください。"
-                        loadArchiveProtection()
+                        loadArchiveProtectionRef[0]?.invoke()
                         return@loadMember
                     }
                     archiveTarget = result.value
@@ -1025,6 +1026,7 @@ private fun MemberEditor(
     }
 
     refreshArchiveTargetRef[0] = { refreshArchiveTarget() }
+    loadArchiveProtectionRef[0] = { loadArchiveProtection() }
 
     fun cancelArchiveProtectionJob(job: ProtectionJobDto) {
         if (job.id in archiveCancellingJobs || saving) return
