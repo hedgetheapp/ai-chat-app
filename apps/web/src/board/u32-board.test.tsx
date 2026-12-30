@@ -1,4 +1,3 @@
-import { webcrypto } from "node:crypto";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { BoardView } from "./board-view";
@@ -167,7 +166,10 @@ test("changed job evidence prevents confirmation and never writes", async () => 
 });
 
 test("retry quotes the original in a fresh turn only after confirmation, with the same message id after an uncertain response", async () => {
-  vi.stubGlobal("crypto", webcrypto);
+  // jsdom has no SubtleCrypto; the production implementation uses browser SHA-256.
+  vi.stubGlobal("crypto", {
+    subtle: { digest: vi.fn(async () => new Uint8Array(32).fill(7).buffer) },
+  });
   try {
     const data = board("@all"),
       src = data.sections?.[0]?.cards[0];
