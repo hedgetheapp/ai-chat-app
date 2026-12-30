@@ -246,6 +246,9 @@ async function seed(db: Db): Promise<void> {
     "manual_review",
   ])
     await addJob(db, status, { ...base, turn_seq: 9, status });
+  // Dedicated rows for same-job before/after projection contrasts.
+  await addJob(db, "version_terminal", { ...base, turn_seq: 9, status: "completed" });
+  await addJob(db, "version_queued", base);
 }
 
 function object(x: unknown): JsonObject {
@@ -253,6 +256,93 @@ function object(x: unknown): JsonObject {
     throw new Error("expected a JSON object");
   }
   return x as JsonObject;
+}
+
+type FixtureTable = { name: string; sql: string | null };
+const auditTable = "fixture_signalstate_write_audit";
+
+async function fixtureTables(db: Db): Promise<FixtureTable[]> {
+  return (
+    await db
+      .prepare("SELECT name,sql FROM sqlite_master WHERE type='table' ORDER BY name")
+      .all<FixtureTable>()
+  ).results;
+}
+
+/** Full visible table data; sort rows canonically without assuming every table has a PK. */
+async function allTableSnapshot(db: Db) {
+  // D1's own _cf_ metadata tables are outside this comparison: D1 prohibits
+  // reading them (SQLITE_AUTH on _cf_METADATA.key), and the tool's D1 SQL
+  // interface cannot write to them either. Every other table is compared.
+  const tables = (await fixtureTables(db)).filter(({ name }) => !name.startsWith("_cf_"));
+  return Promise.all(
+    tables.map(async ({ name, sql }) => {
+      const rows = (await db.prepare("SELECT * FROM " + ident(name)).all()).results;
+      const stableRows = rows.map((row) =>
+        JSON.stringify(Object.entries(row).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))),
+      );
+      return { name, sql, rows: stableRows.sort() };
+    }),
+  );
+}
+
+async function installWriteAudit(db: Db) {
+  const tables = await fixtureTables(db);
+  // Only ordinary application tables accept these fixture-only DML triggers.
+  // SQLite internals that remain readable are still covered by the full
+  // snapshot comparison; _cf_ tables are excluded from both (see
+  // allTableSnapshot). Do not claim row-operation coverage for them.
+  const targets = tables.filter(
+    ({ name, sql }) =>
+      !name.startsWith("sqlite_") &&
+      !name.startsWith("_cf_") &&
+      !/^\s*CREATE\s+VIRTUAL\s+TABLE\b/i.test(sql ?? ""),
+  );
+  expect(targets.map(({ name }) => name)).toEqual(expect.arrayContaining(["ai_jobs", "messages"]));
+  await db
+    .prepare(
+      "CREATE TABLE " + ident(auditTable) + " (table_name TEXT NOT NULL, operation TEXT NOT NULL)",
+    )
+    .run();
+
+  const triggers: string[] = [];
+  // Row-operation observation: INSERT, UPDATE (including same-value changes),
+  // DELETE on every target. Not a statement trace: zero-row or rolled-back DML,
+  // DDL and system/virtual-table writes are not detected by these triggers.
+  // All-target trigger installation is mandatory; a failure must fail the test.
+  for (const [i, { name }] of targets.entries()) {
+    const table = ident(name);
+    for (const operation of ["INSERT", "UPDATE", "DELETE"]) {
+      const trigger = "fixture_signalstate_audit_" + i + "_" + operation.toLowerCase();
+      await db
+        .prepare(
+          "CREATE TRIGGER " +
+            ident(trigger) +
+            " AFTER " +
+            operation +
+            " ON " +
+            table +
+            " BEGIN INSERT INTO " +
+            ident(auditTable) +
+            " (table_name,operation) VALUES ('" +
+            name +
+            "','" +
+            operation +
+            "'); END",
+        )
+        .run();
+      triggers.push(trigger);
+    }
+  }
+  return triggers;
+}
+
+async function auditRows(db: Db) {
+  return (
+    await db
+      .prepare("SELECT table_name,operation FROM " + ident(auditTable))
+      .all<{ table_name: string; operation: string }>()
+  ).results;
 }
 
 let serial = 0;
@@ -290,14 +380,24 @@ describe("MCP read_job_signal_state", () => {
   afterAll(async () => {
     await h?.dispose();
   }, hookTimeout);
-  async function read(id: string) {
+  async function readView(id: string) {
     const res = await callRaw(h, tool, { job_id: id });
     expect(res.isError).toBe(false);
     // A plain marker catches leaks even inside the JSON-encoded text form of the envelope.
     expect(JSON.stringify(res)).not.toContain("BIZ5信号");
     const env = object(res.structuredContent);
-    expect(object(env.snapshot).objects).toHaveLength(1);
-    return object(env.data);
+    const rawObjects = object(env.snapshot).objects;
+    if (!Array.isArray(rawObjects)) throw new Error("expected snapshot objects");
+    const objects = rawObjects.map(object);
+    expect(objects).toHaveLength(1);
+    const entry = objects[0];
+    if (!entry || typeof entry.version !== "string" || typeof entry.fingerprint !== "string")
+      throw new Error("expected snapshot version and fingerprint");
+    expect(entry.id).toBe(id);
+    return { data: object(env.data), objects, version: entry.version };
+  }
+  async function read(id: string) {
+    return (await readView(id)).data;
   }
   it("returns only the scoped queued fields, using exact stored UTF-8 bytes", async () => {
     for (const [id, gen, cancel, value] of [
@@ -353,21 +453,91 @@ describe("MCP read_job_signal_state", () => {
         structuredContent: { error: { code: "validation_error" } },
       });
   });
-  it("does not change job or message rows", async () => {
-    const snapshot = async () =>
-      Promise.all(
-        ["ai_jobs", "messages"].map(
-          async (table) =>
-            (
-              await h.appDb
-                .prepare("SELECT id,updated_at FROM " + ident(table) + " ORDER BY id")
-                .all()
-            ).results,
-        ),
-      );
-    const before = await snapshot();
-    await read("ready");
-    await read("running");
-    expect(await snapshot()).toEqual(before);
+  it("terminal metadata depends only on the public projection of the same job", async () => {
+    const id = "version_terminal";
+    const before = await readView(id);
+    expect(before.data).toEqual({ job_id: id, state: "terminal" });
+    await h.appDb
+      .prepare("UPDATE ai_jobs SET status='failed',attempt_generation=9,updated_at=? WHERE id=?")
+      .bind("2026-12-24T00:00:00.000Z", id)
+      .run();
+    const after = await readView(id);
+    expect(after.data).toEqual(before.data);
+    expect(after.objects).toEqual(before.objects);
   });
+  it("queued metadata ignores hidden timestamps but versions public generation changes", async () => {
+    const id = "version_queued";
+    const before = await readView(id);
+    expect(before.data).toEqual({
+      job_id: id,
+      state: "queued",
+      attempt_generation: 1,
+      origin_fingerprint: sha(body),
+      cancel_requested: false,
+    });
+    await h.appDb
+      .prepare("UPDATE ai_jobs SET updated_at=? WHERE id=?")
+      .bind("2026-12-24T00:00:00.000Z", id)
+      .run();
+    const timeOnly = await readView(id);
+    expect(timeOnly.data).toEqual(before.data);
+    expect(timeOnly.objects).toEqual(before.objects);
+
+    await h.appDb.prepare("UPDATE ai_jobs SET attempt_generation=2 WHERE id=?").bind(id).run();
+    const changed = await readView(id);
+    expect(changed.data).toEqual({ ...timeOnly.data, attempt_generation: 2 });
+    expect(changed.version).not.toBe(timeOnly.version);
+  });
+  it(
+    "preserves all visible table data and records no committed row DML for success and refusal",
+    async () => {
+      const db = h.appDb;
+      const triggers = await installWriteAudit(db);
+      try {
+        // Positive controls must detect actual same-value UPDATEs on both principal
+        // tables. Setup/control/cleanup are outside the read-call observation window.
+        await db.prepare("UPDATE ai_jobs SET updated_at=updated_at WHERE id='ready'").run();
+        await db
+          .prepare("UPDATE messages SET updated_at=updated_at WHERE id='msg-j-conv-j1-5'")
+          .run();
+        expect(await auditRows(db)).toEqual(
+          expect.arrayContaining([
+            { table_name: "ai_jobs", operation: "UPDATE" },
+            { table_name: "messages", operation: "UPDATE" },
+          ]),
+        );
+        await db.prepare("DELETE FROM " + ident(auditTable)).run();
+        expect(await auditRows(db)).toEqual([]);
+
+        const before = await allTableSnapshot(db);
+        const cases: Array<{ args: JsonObject; credential?: string; error?: string }> = [
+          { args: { job_id: "ready" } },
+          { args: { job_id: "cancelling" } },
+          { args: { job_id: "running" } },
+          { args: { job_id: "completed" } },
+          { args: { job_id: "absent" }, error: "not_found" },
+          { args: { job_id: "no_grant" }, error: "not_found" },
+          { args: { job_id: "ready", extra: true }, error: "validation_error" },
+          { args: { job_id: "ready" }, credential: actorSecret, error: "not_found" },
+        ];
+        for (const { args, credential, error } of cases) {
+          const res = await callRaw(h, tool, args, credential);
+          if (error) {
+            expect(res).toMatchObject({
+              isError: true,
+              structuredContent: { error: { code: error } },
+            });
+          } else {
+            expect(res.isError).toBe(false);
+          }
+          expect(await auditRows(db)).toEqual([]);
+          expect(await allTableSnapshot(db)).toEqual(before);
+        }
+      } finally {
+        for (const trigger of triggers) await db.prepare("DROP TRIGGER " + ident(trigger)).run();
+        await db.prepare("DROP TABLE " + ident(auditTable)).run();
+      }
+    },
+    hookTimeout,
+  );
 });

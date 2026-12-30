@@ -58,9 +58,9 @@ export function runReadJobSignalState(c: C, raw: unknown) {
             : "other";
       data = { job_id: id, state };
     }
-    // Version the job on all three fields without exposing the raw generation or
-    // underlying status in snapshot.objects for a classification-only response.
-    const version = await sha(JSON.stringify([row.status, row.attempt_generation, row.updated_at]));
+    // The public projection alone determines the snapshot version. The data object's
+    // keys are assembled above in a fixed order; hidden row changes cannot alter it.
+    const version = await sha(JSON.stringify(data));
     return result(c, [await snap("job", id, version, data)], data, null);
   });
 }
