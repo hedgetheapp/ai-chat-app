@@ -792,6 +792,17 @@ export function registerBoardRoutes(
       : db.prepare("SELECT id,name FROM projects WHERE id=?").bind(projectId)
     ).all<{ id: string; name: string }>();
     const labels = new Map(projects.results.map((row) => [row.id, row.name]));
+    // Seat activity and case status are independent; expose no unrelated job id or content.
+    const busy = await db
+      .prepare(
+        "SELECT target_member_id AS member_id,count(*) AS n,min(started_at) AS started_at FROM ai_jobs WHERE status IN ('running','handoff') GROUP BY target_member_id",
+      )
+      .all<{ member_id: string; n: number; started_at: string | null }>();
+    const seats = new Map(busy.results.map((x) => [x.member_id, x]));
+    const seat = (id: string | null) => {
+      const value = id ? seats.get(id) : undefined;
+      return { active: !!value, started_at: value?.n === 1 ? value.started_at : null };
+    };
     const buckets = Object.fromEntries(sections.map((key) => [key, []])) as unknown as Record<
       Section,
       BoardCard[]
@@ -808,6 +819,7 @@ export function registerBoardRoutes(
         )
         .map((card) => ({
           ...stripSortKey(card),
+          seat: seat(card.member_id),
           project_name: card.project_id ? (labels.get(card.project_id) ?? null) : null,
           member_name: card.member_id ? (memberMap.get(card.member_id)?.name ?? null) : null,
         })),

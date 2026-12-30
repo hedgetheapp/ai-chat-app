@@ -238,6 +238,12 @@ function Row({
     }
   }
   const live = c.card_type === "job" && (c.status === "running" || c.status === "handoff"),
+    seatLive = c.seat?.active ?? live,
+    seatElapsed = c.seat?.started_at
+      ? Math.max(0, Math.floor((received - Date.parse(c.seat.started_at)) / 1000))
+      : live
+        ? c.elapsed_sec
+        : null,
     w = waiting(c);
   const condition =
     c.case_info?.condition_text ??
@@ -267,7 +273,12 @@ function Row({
       });
   };
   return (
-    <article className="u32-card" data-card={c.card_key} data-section={c.section} data-live={live}>
+    <article
+      className="u32-card"
+      data-card={c.card_key}
+      data-section={c.section}
+      data-live={seatLive && c.section !== "completed"}
+    >
       <div className="u32-meta">
         <b className="u32-badge">
           {c.section === "awaiting_action"
@@ -296,15 +307,15 @@ function Row({
       <div className="u32-foot">
         <small>
           {c.member_name ?? "担当未設定"} ·{" "}
-          {live
+          {seatLive
             ? "作業中"
             : c.section === "stopped"
               ? "停止"
               : c.section === "completed"
                 ? "終了"
                 : "待機中"}{" "}
-          {live && c.elapsed_sec !== null && (
-            <CompactClock base={c.elapsed_sec} received={received} ticking={!stale} />
+          {seatLive && seatElapsed !== null && (
+            <CompactClock base={seatElapsed} received={received} ticking={!stale} />
           )}
         </small>
         <div className="u32-actions">

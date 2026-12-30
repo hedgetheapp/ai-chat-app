@@ -135,6 +135,24 @@ test("case HTTP entry, replay, revision conflicts, scope, true section states, b
   assert.equal(global.sections[3].cards[0].card_key, "job");
   const project = await (await req("/projects/p/board")).json();
   assert.equal(project.action_required_total, 1);
+  assert.equal(project.all_action_required_total, 2);
+  sql.exec(
+    "INSERT INTO tasks(id,owner_type,owner_member_id,project_id,title,status,created_at,updated_at) VALUES('ai-task','ai_member','member','p','AI','todo','t','t'), ('private-task','user',NULL,'p','Private','todo','t','t')",
+  );
+  for (const [state, section] of Object.entries({
+    in_progress: "working",
+    todo: "working",
+    deferred: "working",
+    done: "completed",
+    cancelled: "completed",
+  })) {
+    sql.prepare("UPDATE tasks SET status=? WHERE id='ai-task'").run(state);
+    const head = await (await req("/projects/p/board")).json();
+    assert.ok(
+      head.sections.find((x) => x.section === section).cards.some((c) => c.card_key === "ai-task"),
+    );
+    assert.ok(!head.sections.some((x) => x.cards.some((c) => c.card_key === "private-task")));
+  }
   for (const [status, section] of Object.entries({
     waiting_approval: "awaiting_action",
     failed: "failed",
@@ -148,7 +166,11 @@ test("case HTTP entry, replay, revision conflicts, scope, true section states, b
   })) {
     sql.prepare("UPDATE ai_jobs SET status=? WHERE id='job'").run(status);
     const head = await (await req("/projects/p/board")).json();
-    assert.equal(head.sections.find((b) => b.section === section).cards[0].card_key, "job");
+    assert.ok(
+      head.sections.find((b) => b.section === section).cards.some((c) => c.card_key === "job"),
+    );
+    if (status === "running")
+      assert.equal(head.sections[5].cards.find((c) => c.card_key === "ai-task").seat.active, true);
   }
   calls = 0;
   await req("/board");

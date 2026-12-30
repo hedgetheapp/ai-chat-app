@@ -194,6 +194,7 @@ function sectionCard(raw: unknown) {
     project_id: text(value.project_id),
     project_name: text(value.project_name),
     member_name: text(value.member_name),
+    seat: nullable(shape({ active: flag, started_at: nullable(date) }))(value.seat),
     case_info: parsed.card_type === "case" ? caseInfo(value.case_info) : null,
   };
 }
