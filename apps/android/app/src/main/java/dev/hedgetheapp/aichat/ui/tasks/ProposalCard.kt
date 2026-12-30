@@ -17,7 +17,9 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import dev.hedgetheapp.aichat.core.model.AddUserTaskItem
 import dev.hedgetheapp.aichat.core.model.ApplyOrganizationItemResult
+import dev.hedgetheapp.aichat.core.model.DelegateAiTaskItem
 import dev.hedgetheapp.aichat.core.model.LinkDocumentItem
 import dev.hedgetheapp.aichat.core.model.ProposalTaskRef
 import dev.hedgetheapp.aichat.core.model.ReorderProposalItem
@@ -54,7 +56,16 @@ fun ProposalCard(
     // referenced tasks share a title, the project name (or, failing that,
     // the full id) is shown alongside so same-named targets stay
     // distinguishable.
-    taskProjectNames: Map<String, String> = emptyMap()
+    taskProjectNames: Map<String, String> = emptyMap(),
+    // Project name per project id and member name per member id
+    // (required 9, round 5): the ADD / DELEGATE candidate rows themselves
+    // carry a project_id / owner_member_id, so same-named candidates are
+    // told apart by those names (and by item_key when names cannot).
+    projectNames: Map<String, String> = emptyMap(),
+    memberNames: Map<String, String> = emptyMap(),
+    // Ids of members that actually exist (required 14, round 5); null
+    // while the directory is unknown.
+    knownMemberIds: Set<String>? = null
 ) {
     // While an outcome-unknown operation is pending, the checkboxes show
     // THAT operation's selection and cannot be changed (required 16), so
@@ -63,8 +74,10 @@ fun ProposalCard(
     val selectionLocked = pendingSelection != null
     // Items this proposal can never resolve are excluded from the send
     // selection (they need a fresh proposal on the latest state).
-    val sendSelection = sendableProposalSelection(proposal, displaySelection, appliedKeys, failures)
-    val blockedKeys = nonRetryableBlockedKeys(proposal, failures, appliedKeys)
+    val sendSelection = sendableProposalSelection(
+        proposal, displaySelection, appliedKeys, failures, knownMemberIds
+    )
+    val blockedKeys = nonRetryableBlockedKeys(proposal, failures, appliedKeys, knownMemberIds)
     val allApplied = proposal.allItemKeys().isNotEmpty() &&
         appliedKeys.containsAll(proposal.allItemKeys().toSet())
     val applyEnabled = !applying && (pendingSelection != null || sendSelection.isNotEmpty())
@@ -100,7 +113,7 @@ fun ProposalCard(
                     failure = failures[item.item_key],
                     blockedByNonRetryable = item.item_key in blockedKeys,
                     onToggle = onToggle,
-                    title = item.title,
+                    title = addCandidateTitle(proposal, item, projectNames),
                     label = "タスク追加"
                 )
             }
@@ -114,7 +127,7 @@ fun ProposalCard(
                     failure = failures[item.item_key],
                     blockedByNonRetryable = item.item_key in blockedKeys,
                     onToggle = onToggle,
-                    title = item.title,
+                    title = delegateCandidateTitle(proposal, item, projectNames, memberNames),
                     label = "AIへ依頼"
                 )
             }
@@ -128,7 +141,9 @@ fun ProposalCard(
                     failure = failures[item.item_key],
                     blockedByNonRetryable = item.item_key in blockedKeys,
                     onToggle = onToggle,
-                    title = reorderItemTitle(proposal, item, taskTitles, taskProjectNames),
+                    title = reorderItemTitle(
+                        proposal, item, taskTitles, taskProjectNames, projectNames, memberNames
+                    ),
                     label = "並び替え"
                 )
             }
@@ -142,7 +157,10 @@ fun ProposalCard(
                     failure = failures[item.item_key],
                     blockedByNonRetryable = item.item_key in blockedKeys,
                     onToggle = onToggle,
-                    title = linkItemTitle(proposal, item, taskTitles, documentTitles, taskProjectNames),
+                    title = linkItemTitle(
+                        proposal, item, taskTitles, documentTitles, taskProjectNames,
+                        projectNames, memberNames
+                    ),
                     label = "ノート紐づけ"
                 )
             }
@@ -157,7 +175,10 @@ fun ProposalCard(
                 // count alone does not say WHAT will be sent.
                 Text(
                     text = "再送対象：" + pendingSelection.joinToString("、") { itemKey ->
-                        proposalItemDisplayTitle(proposal, itemKey, taskTitles, documentTitles, taskProjectNames)
+                        proposalItemDisplayTitle(
+                            proposal, itemKey, taskTitles, documentTitles, taskProjectNames,
+                            projectNames, memberNames
+                        )
                     },
                     style = MaterialTheme.typography.bodySmall,
                     color = ChatColor.StateFailedForeground
@@ -165,8 +186,12 @@ fun ProposalCard(
             }
 
             if (failures.isNotEmpty()) {
-                val retryable = failures.values.any { isRetryableApplyFailure(proposal, it, appliedKeys) }
-                val nonRetryable = failures.values.any { isNonRetryableApplyFailure(proposal, it, appliedKeys) }
+                val retryable = failures.values.any {
+                    isRetryableApplyFailure(proposal, it, appliedKeys, knownMemberIds)
+                }
+                val nonRetryable = failures.values.any {
+                    isNonRetryableApplyFailure(proposal, it, appliedKeys, knownMemberIds)
+                }
                 val guidance = buildString {
                     append("未反映の項目があります。")
                     if (retryable) append("再試行できる項目は、必要な項目だけ選んで再送できます。")
@@ -338,20 +363,18 @@ internal fun proposalTaskRefLabel(
     proposal: TaskOrganizeProposal,
     ref: ProposalTaskRef,
     taskTitles: Map<String, String> = emptyMap(),
-    taskProjectNames: Map<String, String> = emptyMap()
+    taskProjectNames: Map<String, String> = emptyMap(),
+    projectNames: Map<String, String> = emptyMap(),
+    memberNames: Map<String, String> = emptyMap()
 ): String {
     ref.item_key?.let { itemKey ->
-        val newTaskTitles = proposal.add_user_tasks.map { it.item_key to it.title } +
-            proposal.delegate_ai_tasks.map { it.item_key to it.title }
-        val title = newTaskTitles.firstOrNull { it.first == itemKey }?.second
+        // Required 9 (round 5): a reference to a new-task candidate uses
+        // the SAME labelling as the candidate's own checkbox row
+        // (project / assignee names, item_key as the last resort), so a
+        // link or reorder target can be matched to its candidate row.
+        val candidate = proposalCandidates(proposal).firstOrNull { it.itemKey == itemKey }
             ?: return "新規タスク（${shortId(itemKey)}）"
-        // Another new-task item with the same title: the item_key is the
-        // only thing that separates them in this proposal.
-        return if (newTaskTitles.count { it.second == title } > 1) {
-            "「${title}」（${shortId(itemKey)}）"
-        } else {
-            "「${title}」"
-        }
+        return "「${candidateTitle(proposal, candidate, projectNames, memberNames)}」"
     }
     ref.task_id?.let { taskId ->
         val title = taskTitles[taskId] ?: return "タスク（ID: ${shortId(taskId)}）"
@@ -377,7 +400,9 @@ internal fun linkItemTitle(
     item: LinkDocumentItem,
     taskTitles: Map<String, String> = emptyMap(),
     documentTitles: Map<String, String> = emptyMap(),
-    taskProjectNames: Map<String, String> = emptyMap()
+    taskProjectNames: Map<String, String> = emptyMap(),
+    projectNames: Map<String, String> = emptyMap(),
+    memberNames: Map<String, String> = emptyMap()
 ): String {
     val noteTitle = documentTitles[item.document_id]
     val note = when {
@@ -388,7 +413,9 @@ internal fun linkItemTitle(
             "ノート「${noteTitle}」（ID: ${shortId(item.document_id)}）"
         else -> "ノート「${noteTitle}」"
     }
-    return note + "を" + proposalTaskRefLabel(proposal, item.task, taskTitles, taskProjectNames) + "に紐づけ"
+    return note + "を" + proposalTaskRefLabel(
+        proposal, item.task, taskTitles, taskProjectNames, projectNames, memberNames
+    ) + "に紐づけ"
 }
 
 /** Reorder rows must show the resulting order, not just a count. */
@@ -396,14 +423,97 @@ internal fun reorderItemTitle(
     proposal: TaskOrganizeProposal,
     item: ReorderProposalItem,
     taskTitles: Map<String, String> = emptyMap(),
-    taskProjectNames: Map<String, String> = emptyMap()
+    taskProjectNames: Map<String, String> = emptyMap(),
+    projectNames: Map<String, String> = emptyMap(),
+    memberNames: Map<String, String> = emptyMap()
 ): String {
     if (item.ordered_tasks.isEmpty()) return "タスクの並び替え（0件）"
     val order = item.ordered_tasks.joinToString(" → ") {
-        proposalTaskRefLabel(proposal, it, taskTitles, taskProjectNames)
+        proposalTaskRefLabel(proposal, it, taskTitles, taskProjectNames, projectNames, memberNames)
     }
     return "並び替え後の順序：$order"
 }
+
+/**
+ * Required 9 (round 5): the ADD / DELEGATE candidate rows themselves —
+ * not only the reorder / link reference labels — must identify WHICH
+ * candidate is meant when several candidates share a title. The
+ * distinguishing parts come from the candidate's own fields: its
+ * project name for adds, its project and assignee (member) name for
+ * delegates, and the item_key when names still cannot separate them.
+ * The re-send target list goes through the same functions, so a row and
+ * its re-send entry always read identically.
+ */
+private data class CandidateIdentity(
+    val itemKey: String,
+    val title: String,
+    val projectId: String?,
+    val ownerMemberId: String?
+)
+
+private fun proposalCandidates(proposal: TaskOrganizeProposal): List<CandidateIdentity> =
+    proposal.add_user_tasks.map {
+        CandidateIdentity(it.item_key, it.title, it.project_id, null)
+    } + proposal.delegate_ai_tasks.map {
+        CandidateIdentity(it.item_key, it.title, it.project_id, it.owner_member_id)
+    }
+
+private fun candidateTitle(
+    proposal: TaskOrganizeProposal,
+    self: CandidateIdentity,
+    projectNames: Map<String, String>,
+    memberNames: Map<String, String>
+): String {
+    val sameTitle = proposalCandidates(proposal)
+        .filter { it.itemKey != self.itemKey && it.title == self.title }
+    if (sameTitle.isEmpty()) return self.title
+    // Parts that may separate this candidate from the same-named ones:
+    // resolved NAMES only. An unresolved project/member falls through
+    // to the item_key below — the identifier the reference labels use.
+    fun partsOf(candidate: CandidateIdentity): List<String> {
+        val parts = mutableListOf<String>()
+        projectNames[candidate.projectId]?.let { parts += "プロジェクト：$it" }
+        candidate.ownerMemberId?.let { memberId ->
+            memberNames[memberId]?.let { parts += "担当AI：$it" }
+        }
+        return parts
+    }
+    val ownParts = partsOf(self)
+    val separated = sameTitle.all { partsOf(it) != ownParts }
+    return if (separated && ownParts.isNotEmpty()) {
+        self.title + "（" + ownParts.joinToString("、") + "）"
+    } else {
+        // Names cannot separate them (same project AND same assignee,
+        // or no names resolved): the item_key is the only identifier,
+        // exactly like the reference labels use.
+        self.title + "（" + shortId(self.itemKey) + "）"
+    }
+}
+
+/** Row title for an add candidate (required 9, round 5). */
+internal fun addCandidateTitle(
+    proposal: TaskOrganizeProposal,
+    item: AddUserTaskItem,
+    projectNames: Map<String, String> = emptyMap()
+): String = candidateTitle(
+    proposal,
+    CandidateIdentity(item.item_key, item.title, item.project_id, null),
+    projectNames,
+    emptyMap()
+)
+
+/** Row title for a delegate candidate (required 9, round 5). */
+internal fun delegateCandidateTitle(
+    proposal: TaskOrganizeProposal,
+    item: DelegateAiTaskItem,
+    projectNames: Map<String, String> = emptyMap(),
+    memberNames: Map<String, String> = emptyMap()
+): String = candidateTitle(
+    proposal,
+    CandidateIdentity(item.item_key, item.title, item.project_id, item.owner_member_id),
+    projectNames,
+    memberNames
+)
 
 /** Display title of any proposal item, for per-item lists (e.g. re-send targets). */
 internal fun proposalItemDisplayTitle(
@@ -411,14 +521,18 @@ internal fun proposalItemDisplayTitle(
     itemKey: String,
     taskTitles: Map<String, String> = emptyMap(),
     documentTitles: Map<String, String> = emptyMap(),
-    taskProjectNames: Map<String, String> = emptyMap()
+    taskProjectNames: Map<String, String> = emptyMap(),
+    projectNames: Map<String, String> = emptyMap(),
+    memberNames: Map<String, String> = emptyMap()
 ): String {
-    proposal.add_user_tasks.firstOrNull { it.item_key == itemKey }?.let { return "タスク追加「${it.title}」" }
-    proposal.delegate_ai_tasks.firstOrNull { it.item_key == itemKey }?.let { return "AIへ依頼「${it.title}」" }
+    proposal.add_user_tasks.firstOrNull { it.item_key == itemKey }
+        ?.let { return "タスク追加「${addCandidateTitle(proposal, it, projectNames)}」" }
+    proposal.delegate_ai_tasks.firstOrNull { it.item_key == itemKey }
+        ?.let { return "AIへ依頼「${delegateCandidateTitle(proposal, it, projectNames, memberNames)}」" }
     proposal.reorder_user_tasks.firstOrNull { it.item_key == itemKey }
-        ?.let { return reorderItemTitle(proposal, it, taskTitles, taskProjectNames) }
+        ?.let { return reorderItemTitle(proposal, it, taskTitles, taskProjectNames, projectNames, memberNames) }
     proposal.link_documents.firstOrNull { it.item_key == itemKey }
-        ?.let { return linkItemTitle(proposal, it, taskTitles, documentTitles, taskProjectNames) }
+        ?.let { return linkItemTitle(proposal, it, taskTitles, documentTitles, taskProjectNames, projectNames, memberNames) }
     return "項目（${shortId(itemKey)}）"
 }
 

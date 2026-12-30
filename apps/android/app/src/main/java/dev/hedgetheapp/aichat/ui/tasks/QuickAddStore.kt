@@ -47,6 +47,15 @@ internal class QuickAddStore {
 
     fun snapshot(): List<PendingQuickAdd> = _pendings.value
 
+    /**
+     * The sequence of the most recent removal published so far
+     * (required 25). A NEW subscriber starts from here: removals at or
+     * below this sequence were already processed by earlier holders and
+     * must not be replayed (each replay used to trigger a list fetch).
+     */
+    @Synchronized
+    fun currentRemovalSequence(): Long = removalSequence
+
     /** Records [pending]; an entry with the same operation_id is replaced, never duplicated. */
     @Synchronized
     fun add(pending: PendingQuickAdd) {

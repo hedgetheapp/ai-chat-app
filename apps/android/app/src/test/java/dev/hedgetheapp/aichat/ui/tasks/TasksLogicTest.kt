@@ -250,6 +250,70 @@ class TasksLogicTest {
         )
     }
 
+    // ---- Required 18 (round 5): 409 current date drives recovery ----
+
+    @Test
+    fun editorReloadDateUsesRecoveredCurrentDate() {
+        val editing = task("A").copy(scheduled_date = "2026-01-01", revision = 1)
+        // No committed move, but a 409 reported the task now lives on
+        // 2026-01-05 (moved on the Web): recovery fetches THAT date.
+        assertEquals(
+            "2026-01-05",
+            editorReloadDate(editing, null, recoveredDay = "2026-01-05", hasRecoveredDay = true),
+        )
+        // Known-undated beats the stale row date too.
+        assertNull(
+            editorReloadDate(editing, null, recoveredDay = null, hasRecoveredDay = true)
+        )
+        // Without the knowledge flag, the row date is used as before.
+        assertEquals(
+            "2026-01-01",
+            editorReloadDate(editing, null, recoveredDay = "2026-01-05", hasRecoveredDay = false),
+        )
+    }
+
+    @Test
+    fun parseConflictCurrentDayReadsStaleStateCurrent() {
+        val body = """{"error":"stale_state","current":{"id":"A","scheduled_date":"2026-01-05","revision":5}}"""
+        assertEquals("2026-01-05", parseConflictCurrentDay(body)?.date)
+        // Current task without a date: known-undated (date null, result non-null).
+        val undated = """{"error":"stale_state","current":{"id":"A","scheduled_date":null,"revision":5}}"""
+        val parsedUndated = parseConflictCurrentDay(undated)
+        org.junit.Assert.assertNotNull(parsedUndated)
+        assertNull(parsedUndated?.date)
+        // No current at all / unparseable: no hint.
+        assertNull(parseConflictCurrentDay("""{"error":"stale_state"}"""))
+        assertNull(parseConflictCurrentDay("not json"))
+        assertNull(parseConflictCurrentDay(null))
+    }
+
+    // ---- Required 22 (round 5): draft↔request binding by generation ----
+
+    @Test
+    fun quickAddDraftBelongsOnlyToItsSubmittingGeneration() {
+        val day = LocalDate.of(2026, 12, 29)
+        val pending = PendingQuickAdd("日報", day, "op-1")
+        // The exact input the request was submitted from.
+        org.junit.Assert.assertTrue(
+            quickAddDraftBelongsToRequest(pending, "日報", day, "op-1", 3L, 3L)
+        )
+        // Same title + day, but the user typed since (generation moved
+        // on — e.g. re-typed the same text in a new holder): NOT the
+        // request's draft, so its confirmation must not clear it.
+        org.junit.Assert.assertFalse(
+            quickAddDraftBelongsToRequest(pending, "日報", day, "op-1", 3L, 4L)
+        )
+        // A different request's confirmation never claims the draft.
+        org.junit.Assert.assertFalse(
+            quickAddDraftBelongsToRequest(pending, "日報", day, "op-2", 3L, 3L)
+        )
+        // No recorded source (draft typed in a holder that never
+        // submitted): never cleared by a confirmation.
+        org.junit.Assert.assertFalse(
+            quickAddDraftBelongsToRequest(pending, "日報", day, null, -1L, 0L)
+        )
+    }
+
     // ---- Required 22: only the matching confirmed add clears the draft ----
 
     @Test

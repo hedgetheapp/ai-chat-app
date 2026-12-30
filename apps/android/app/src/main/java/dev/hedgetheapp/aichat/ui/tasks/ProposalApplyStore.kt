@@ -33,8 +33,13 @@ fun isNonRetryableApplyFailure(failure: ApplyOrganizationItemResult): Boolean =
         // `project_not_found` for an item's project). Re-sending the
         // same proposal re-sends the same nonexistent id, so the failure
         // repeats verbatim; only a fresh proposal can fix the reference.
+        // Required 14 (round 5): `document_archived` joins this set —
+        // neither the Web nor Android can un-archive the note, and the
+        // saved proposal's document id never changes, so a re-send can
+        // never link it either.
         (failure.status == "invalid_item" &&
-            (failure.reason == "document_not_found" || failure.reason == "project_not_found"))
+            (failure.reason == "document_not_found" || failure.reason == "project_not_found" ||
+                failure.reason == "document_archived"))
 
 /**
  * Kind-aware variant (required 14): `invalid_item / project_mismatch`
@@ -59,15 +64,41 @@ fun isNonRetryableApplyFailure(failure: ApplyOrganizationItemResult): Boolean =
 fun isNonRetryableApplyFailure(
     proposal: TaskOrganizeProposal,
     failure: ApplyOrganizationItemResult,
-    appliedKeys: Set<String> = emptySet()
+    appliedKeys: Set<String> = emptySet(),
+    knownMemberIds: Set<String>? = null
 ): Boolean {
     if (isNonRetryableApplyFailure(failure)) return true
+    // Required 14 (round 5): `conflict / member_not_available` on a
+    // delegate item splits in two. When the saved `owner_member_id` is
+    // NOT a real member at all (an invented placeholder id such as
+    // `assistant-1`), no settings change can ever make it available —
+    // creating a member mints a NEW id — so the delegation (and, via
+    // [nonRetryableBlockedKeys], its dependents) needs a fresh proposal.
+    // A member that EXISTS in the directory may only be temporarily
+    // unavailable (archived, assignment inactive, provider disabled,
+    // settings pending adjustment): those CAN be fixed, so the item
+    // stays retryable. While the directory is unknown ([knownMemberIds]
+    // is null) the failure stays retryable — never blanket-ban it.
+    if (failure.status == "conflict" && failure.reason == "member_not_available" &&
+        knownMemberIds != null
+    ) {
+        val delegate = proposal.delegate_ai_tasks.firstOrNull { it.item_key == failure.item_key }
+        if (delegate != null && delegate.owner_member_id !in knownMemberIds) return true
+    }
     if (failure.status != "invalid_item" || failure.reason != "project_mismatch") return false
     if (proposal.delegate_ai_tasks.any { it.item_key == failure.item_key }) return true
     val link = proposal.link_documents.firstOrNull { it.item_key == failure.item_key }
         ?: return false
     val referencedKey = link.task.item_key
-    if (referencedKey != null && referencedKey in appliedKeys) return false
+    if (referencedKey != null && referencedKey in appliedKeys) {
+        // Required 26 (round 5): the round-4 retryable verdict only
+        // holds for a USER-owned added task, whose project the owner can
+        // fix (PATCH). An AI-owned task's project CANNOT be changed —
+        // the Worker refuses every edit with `ai_task_not_editable` —
+        // so a link onto an already-applied DELEGATE item repeats the
+        // same `project_mismatch` forever and needs a fresh proposal.
+        return proposal.delegate_ai_tasks.any { it.item_key == referencedKey }
+    }
     return true
 }
 
@@ -87,8 +118,9 @@ fun isRetryableApplyFailure(failure: ApplyOrganizationItemResult): Boolean =
 fun isRetryableApplyFailure(
     proposal: TaskOrganizeProposal,
     failure: ApplyOrganizationItemResult,
-    appliedKeys: Set<String> = emptySet()
-): Boolean = !isNonRetryableApplyFailure(proposal, failure, appliedKeys)
+    appliedKeys: Set<String> = emptySet(),
+    knownMemberIds: Set<String>? = null
+): Boolean = !isNonRetryableApplyFailure(proposal, failure, appliedKeys, knownMemberIds)
 
 /**
  * Item keys this proposal can no longer send: items with a
@@ -99,10 +131,11 @@ fun isRetryableApplyFailure(
 fun nonRetryableBlockedKeys(
     proposal: TaskOrganizeProposal,
     failures: Map<String, ApplyOrganizationItemResult>,
-    appliedKeys: Set<String> = emptySet()
+    appliedKeys: Set<String> = emptySet(),
+    knownMemberIds: Set<String>? = null
 ): Set<String> {
     val direct = failures.values
-        .filter { isNonRetryableApplyFailure(proposal, it, appliedKeys) }
+        .filter { isNonRetryableApplyFailure(proposal, it, appliedKeys, knownMemberIds) }
         .map { it.item_key }
     val blocked = direct.toMutableSet()
     for (key in direct) blocked += proposal.dependentsOf(key)
@@ -118,9 +151,10 @@ fun sendableProposalSelection(
     proposal: TaskOrganizeProposal,
     selected: Set<String>,
     alreadyApplied: Set<String>,
-    failures: Map<String, ApplyOrganizationItemResult>
+    failures: Map<String, ApplyOrganizationItemResult>,
+    knownMemberIds: Set<String>? = null
 ): Set<String> {
-    val blocked = nonRetryableBlockedKeys(proposal, failures, alreadyApplied)
+    val blocked = nonRetryableBlockedKeys(proposal, failures, alreadyApplied, knownMemberIds)
     return resolveSendSelection(proposal, selected, alreadyApplied) - blocked
 }
 
@@ -162,7 +196,12 @@ class ProposalApplyStore(
         val appliedKeys: Set<String> = emptySet(),
         val failures: Map<String, ApplyOrganizationItemResult> = emptyMap(),
         val pending: PendingOperation? = null,
-        val error: String? = null
+        val error: String? = null,
+        // Required 14 (round 5): ids of members that actually exist in
+        // the directory (null while it has not been loaded). Only used
+        // to tell a nonexistent delegate target apart from a temporarily
+        // unavailable real member for `member_not_available`.
+        val knownMemberIds: Set<String>? = null
     )
 
     private val _states = MutableStateFlow<Map<String, CardState>>(emptyMap())
@@ -172,6 +211,14 @@ class ProposalApplyStore(
         conversationId + "\u0000" + messageId
 
     fun stateFor(key: String): CardState = _states.value[key] ?: CardState()
+
+    /** Records which member ids actually exist (required 14, round 5). */
+    @Synchronized
+    fun updateKnownMembers(key: String, memberIds: Set<String>?) {
+        val current = stateFor(key)
+        if (current.knownMemberIds == memberIds) return
+        _states.value = _states.value + (key to current.copy(knownMemberIds = memberIds))
+    }
 
     /** The selection to display: the stored one, or all items before any toggle. */
     fun effectiveSelection(key: String, proposal: TaskOrganizeProposal): Set<String> =
@@ -210,7 +257,8 @@ class ProposalApplyStore(
             return pending
         }
         val send = sendableProposalSelection(
-            proposal, effectiveSelection(key, proposal), current.appliedKeys, current.failures
+            proposal, effectiveSelection(key, proposal), current.appliedKeys, current.failures,
+            current.knownMemberIds
         )
         if (send.isEmpty()) return null
         val pending = PendingOperation(UUID.randomUUID().toString(), send)
