@@ -1,12 +1,12 @@
 import { generateUuidV7 } from "@ai-chat-app/shared";
 import { Check, Clock, Hourglass, Zap } from "lucide-react";
 import { type ReactNode, useEffect, useRef, useState, useSyncExternalStore } from "react";
-import { approveJobApi, retryBoardTurn } from "../conversation/api";
+import { ConversationApiError, approveJobApi, retryBoardTurn } from "../conversation/api";
 import { fetchBoard, fetchJobDetail } from "./api";
 import { useGoToConversation } from "./landing";
 import { useOpenJobDetail } from "./open-job-detail";
 import { CancelControl, CompactClock } from "./parts";
-import type { BoardStore } from "./store";
+import type { Action, Approval, BoardActions, BoardStore, Retry } from "./store";
 import type { Board, BoardSection, Column, SectionCard } from "./types";
 import "./case-board.css";
 
@@ -31,51 +31,6 @@ function projectColor(id: string | null) {
     : "#9AA0A6";
 }
 
-// The board owns the action ledger. Rows are just projections: filtering, moving
-// between sections, or a late response must not create a new user operation.
-type Approval = {
-  kind: "approval";
-  snapshot: string;
-  phase: "checking" | "ready" | "sending" | "unknown" | "refused" | "done";
-  operation: string;
-  target: string;
-};
-type Retry = {
-  kind: "retry";
-  snapshot: string;
-  phase:
-    | "ready"
-    | "checking"
-    | "rechecking"
-    | "sending"
-    | "unknown"
-    | "accepted"
-    | "stale"
-    | "held";
-  operation: string;
-};
-type Action = Approval | Retry;
-class BoardActions {
-  private jobs = new Map<string, Action>();
-  private listeners = new Set<() => void>();
-  get(id: string) {
-    return this.jobs.get(id);
-  }
-  subscribe = (listener: () => void) => {
-    this.listeners.add(listener);
-    return () => {
-      this.listeners.delete(listener);
-    };
-  };
-  // Synchronous identity check also closes the interval before React re-renders.
-  change(id: string, expected: Action | undefined, next?: Action) {
-    if (this.get(id) !== expected) return false;
-    if (next) this.jobs.set(id, next);
-    else this.jobs.delete(id);
-    for (const listener of this.listeners) listener();
-    return true;
-  }
-}
 function snapshotOf(c: SectionCard) {
   return JSON.stringify([
     c.card_key,
@@ -122,10 +77,24 @@ function QuickApproval({
     };
     if (!actions.change(card.card_key, previous, checking)) return;
     try {
-      const { job, conversation } = await fetchJobDetail(
-        card.card_key,
-        new AbortController().signal,
-      );
+      let detail: Awaited<ReturnType<typeof fetchJobDetail>>;
+      try {
+        detail = await fetchJobDetail(card.card_key, new AbortController().signal);
+      } catch (error) {
+        // fetchJobDetail also rejects invalid *responses* (including an incorrect job ID).
+        // Keep those fail-closed, rather than treating the API's synthetic 500 as a transient GET.
+        if (
+          error instanceof ConversationApiError &&
+          (("code" in error && error.code === "invalid_response") ||
+            error.message === "Invalid response")
+        )
+          throw error;
+        // No confirmation, UUID or write exists yet. Release only our own preflight
+        // entry so the same card can perform another fresh read after recovery.
+        actions.change(card.card_key, checking);
+        return;
+      }
+      const { job, conversation } = detail;
       if (
         job.id !== card.card_key ||
         job.status !== "waiting_approval" ||
@@ -578,7 +547,7 @@ export function CaseBoard({
     [limit, more] = useState(20),
     [history, setHistory] = useState(false),
     [toast, say] = useState("");
-  const [actions] = useState(() => new BoardActions());
+  const actions = store.caseActions;
   const [hiding, hide] = useState<string | null>(null);
   // biome-ignore lint/correctness/useExhaustiveDependencies: both the project head and an explicit refresh invalidate this board read.
   useEffect(() => {
