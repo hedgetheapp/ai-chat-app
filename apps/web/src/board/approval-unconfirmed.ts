@@ -462,6 +462,101 @@ export async function clearUnconfirmedApproval(
   return removed;
 }
 
+/**
+ * Round 12, item 7-B②: removal of a record whose outcome was just
+ * published, used by the recovery layer instead of the plain clear.
+ * Publication and removal take the per-job lock SEPARATELY, so another
+ * tab's complement save (project learned, first causal seq stamped)
+ * can land in between: it waits out the publication lock, succeeds,
+ * and the plain clear then deleted the enriched record, erasing the
+ * complement from every copy. This variant re-reads the record INSIDE
+ * the removal lock: complement the published copies do not yet carry
+ * (a project_id they lack, a larger record order) is reflected onto
+ * them first — both copies are tried, one success is enough for the
+ * merged readers — and when it cannot be reflected anywhere, the
+ * record is NOT removed, so a later recovery can retry.
+ */
+export async function clearUnconfirmedApprovalAfterPublish(
+  jobId: string,
+  operationId: string,
+): Promise<boolean> {
+  const store = storage();
+  if (!store) return false;
+  let removed: boolean;
+  let removedOperationId: string | null = null;
+  try {
+    removed = await withUnconfirmedApprovalLock(jobId, () => {
+      const existing = loadUnconfirmedApproval(jobId);
+      if (!existing || existing.operation_id !== operationId) return false;
+      const entryRow = readResolutionRow(entryKeyFor(jobId, operationId), jobId);
+      const slotRow = readResolutionRow(`${RESOLUTION_KEY_PREFIX}${jobId}`, jobId);
+      const slotMine =
+        slotRow && slotRow.resolution.operation_id === operationId ? slotRow : null;
+      const publishedMetas: ApprovalResolutionMeta[] = [];
+      if (entryRow && !entryRow.meta.pending) publishedMetas.push(entryRow.meta);
+      if (slotMine) publishedMetas.push(slotMine.meta);
+      if (publishedMetas.length > 0) {
+        const publishedRecordSeq = Math.max(...publishedMetas.map((m) => m.record_seq));
+        const publishedProject = publishedMetas.find((m) => m.project_id)?.project_id;
+        const needProject =
+          existing.project_id !== undefined && existing.project_id !== publishedProject;
+        const needRecordSeq = (existing.seq ?? 0) > publishedRecordSeq;
+        if (needProject || needRecordSeq) {
+          const targetRecordSeq = Math.max(publishedRecordSeq, existing.seq ?? 0);
+          let reflected = false;
+          if (entryRow && !entryRow.meta.pending) {
+            try {
+              store.setItem(
+                entryKeyFor(jobId, operationId),
+                JSON.stringify({
+                  ...entryRow.meta,
+                  ...(needProject ? { project_id: existing.project_id } : {}),
+                  record_seq: targetRecordSeq,
+                }),
+              );
+              reflected = true;
+            } catch {
+              // Try the slot copy below; either copy carries it.
+            }
+          }
+          if (slotMine) {
+            try {
+              store.setItem(
+                `${RESOLUTION_KEY_PREFIX}${jobId}`,
+                JSON.stringify({
+                  ...slotMine.meta,
+                  ...(needProject ? { project_id: existing.project_id } : {}),
+                  record_seq: Math.max(slotMine.meta.record_seq, targetRecordSeq),
+                }),
+              );
+              reflected = true;
+            } catch {
+              // The entry copy above may still have been updated.
+            }
+          }
+          if (!reflected) return false;
+        }
+      }
+      try {
+        store.removeItem(keyFor(jobId));
+      } catch {
+        return false;
+      }
+      removedOperationId = existing.operation_id;
+      return true;
+    });
+  } catch {
+    // Same contract as the plain clear: a rejected lock request is
+    // "not removed", never an error into a confirmed outcome.
+    return false;
+  }
+  if (removed) {
+    if (removedOperationId) directlyConfirmed.delete(`${jobId}:${removedOperationId}`);
+    notifyUnconfirmedChanged();
+  }
+  return removed;
+}
+
 // ---------------------------------------------------------------------------
 // Confirmed-resolution sharing (§5, review item 4): when one screen resolves
 // a record, the terminal outcome is published under the job's key *before*
@@ -784,11 +879,14 @@ export async function saveApprovalResolution(
         // copy of the result.
         const existingMeta = loadApprovalResolutionMeta(jobId);
         const entryRow = readResolutionRow(entryKeyFor(jobId, operationId), jobId);
-        if (
-          existingMeta &&
-          existingMeta.operation_id === operationId &&
-          (!entryRow || entryRow.meta.pending)
-        ) {
+        // Round 12, items 4-B①/7-B①: this branch now also runs when a
+        // confirmed entry already exists but either copy still lacks
+        // the completion this publication can offer (the caller's or
+        // the stored record's project / record order) — e.g. a delayed
+        // stale entry write displaced the completed entry after the
+        // original completion. "Already fully published" is only true
+        // once both copies carry the completion (verified below).
+        if (existingMeta && existingMeta.operation_id === operationId) {
           // Round 11, items 4-B①/7-B/9: completing the entry must use
           // the freshest addressing this publication knows — the project
           // / record order passed by the caller or carried by the
@@ -814,16 +912,49 @@ export async function saveApprovalResolution(
             meta?.recordSeq ?? 0,
             heldNow?.operation_id === operationId ? (heldNow.seq ?? 0) : 0,
           );
+          // Round 12, items 4-B①/7-B①: a confirmed entry that is
+          // already stored keeps its own seq (re-stamping it would
+          // corrupt the causal order, round 7 item 9-B); only a
+          // missing/pending entry is completed with the merged seq.
           const completedEntry = {
             ...existingMeta,
             pending: undefined,
+            ...(entryRow && !entryRow.meta.pending ? { seq: entryRow.meta.seq } : {}),
             ...(completedProjectId ? { project_id: completedProjectId } : {}),
             record_seq: completedRecordSeq,
           };
-          try {
-            store.setItem(entryKeyFor(jobId, operationId), JSON.stringify(completedEntry));
-          } catch {
-            return "failed";
+          const carriesCompletion = (m: ApprovalResolutionMeta): boolean =>
+            m.record_seq >= completedRecordSeq &&
+            (!completedProjectId || m.project_id === completedProjectId);
+          const slotRowForCompletion = readResolutionRow(
+            `${RESOLUTION_KEY_PREFIX}${jobId}`,
+            jobId,
+          );
+          const slotMineForCompletion =
+            slotRowForCompletion &&
+            slotRowForCompletion.resolution.operation_id === operationId &&
+            slotRowForCompletion.resolution.resolution === resolution
+              ? slotRowForCompletion
+              : null;
+          const entryNeedsCompletion =
+            !entryRow ||
+            entryRow.meta.pending ||
+            entryRow.meta.record_seq < completedRecordSeq ||
+            (completedProjectId !== undefined &&
+              entryRow.meta.project_id !== completedProjectId);
+          const slotNeedsCompletion =
+            slotMineForCompletion !== null &&
+            (slotMineForCompletion.meta.record_seq < completedRecordSeq ||
+              (completedProjectId !== undefined &&
+                slotMineForCompletion.meta.project_id !== completedProjectId) ||
+              slotMineForCompletion.meta.entry_seq !== completedEntry.seq);
+          if (entryNeedsCompletion) {
+            try {
+              store.setItem(entryKeyFor(jobId, operationId), JSON.stringify(completedEntry));
+            } catch {
+              return "failed";
+            }
+            changed = true;
           }
           const slotNow = readResolutionRow(`${RESOLUTION_KEY_PREFIX}${jobId}`, jobId);
           if (
@@ -864,6 +995,58 @@ export async function saveApprovalResolution(
               }
             }
           }
+          if (entryNeedsCompletion || slotNeedsCompletion) {
+            // Round 12, items 4-B①/7-B①: verify the completion by
+            // re-reading BOTH copies. Round 11 swallowed a quota
+            // failure of the slot reflection on the theory that the
+            // entry copy carried the completion — but a delayed
+            // publication in another tab overwrites that entry from
+            // its own stale snapshot and reconciles from the slot,
+            // so entry-only completion was erased from both copies,
+            // and the caller then cleared the unconfirmed record on
+            // the strength of "published". While either copy that
+            // holds this operation still lacks the completion, the
+            // publication is NOT complete: stage the completed
+            // information (a delayed publication's slot restoration
+            // reads staging rows as evidence of a newer result) and
+            // report "failed", so the caller keeps the record and a
+            // later recovery retries the completion.
+            const verifyEntry = readResolutionRow(entryKeyFor(jobId, operationId), jobId);
+            const verifySlot = readResolutionRow(`${RESOLUTION_KEY_PREFIX}${jobId}`, jobId);
+            const verifySlotMine =
+              verifySlot &&
+              verifySlot.resolution.operation_id === operationId &&
+              verifySlot.resolution.resolution === resolution
+                ? verifySlot
+                : null;
+            const entryComplete =
+              verifyEntry !== null &&
+              !verifyEntry.meta.pending &&
+              carriesCompletion(verifyEntry.meta);
+            const slotComplete =
+              verifySlotMine === null || carriesCompletion(verifySlotMine.meta);
+            if (!entryComplete || !slotComplete) {
+              const stageToken =
+                typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+                  ? crypto.randomUUID()
+                  : `pub-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+              try {
+                store.setItem(
+                  pendingKeyFor(jobId, operationId, stageToken),
+                  JSON.stringify({
+                    ...completedEntry,
+                    pending: true,
+                    pub_token: stageToken,
+                  }),
+                );
+              } catch {
+                // Best effort: the kept unconfirmed record is the
+                // retry channel when even staging cannot be stored.
+              }
+              changed = true;
+              return "failed";
+            }
+          }
           // Round 11, item 9 regression: the publication is now
           // complete (slot + confirmed entry), so any staging row a
           // failed earlier attempt of this operation retained is
@@ -872,10 +1055,6 @@ export async function saveApprovalResolution(
           // Staging retention protects only INCOMPLETE publications.
           removeStagingKeysFor(jobId, operationId);
           changed = true;
-        } else if (entryRow && !entryRow.meta.pending) {
-          // Already fully published (slot + confirmed entry): the same
-          // staging cleanup applies — this operation is complete.
-          removeStagingKeysFor(jobId, operationId);
         }
         return "published";
       }
@@ -1060,6 +1239,14 @@ export async function saveApprovalResolution(
             ...row,
             pending: undefined,
             pub_token: undefined,
+            // Round 12, item 9-B②: slot_seq served its purpose in
+            // the `seq` below; a normal slot row never carries the
+            // field, so the restored row must not either — keeping
+            // it made every restored row larger than a normal slot
+            // row, and a later re-restore of a newer operation could
+            // fail on quota purely because of those extra bytes,
+            // rewinding the shared result to the older operation.
+            slot_seq: undefined,
             seq: row.slot_seq ?? row.seq,
             entry_seq: row.seq,
           }),
@@ -1267,10 +1454,11 @@ export async function saveApprovalResolution(
         finalSlot.resolution.resolution === resolution
           ? finalSlot
           : null;
+      const heldFinal = loadUnconfirmedApproval(jobId);
+      let mergedFinal: ApprovalResolutionMeta | null = null;
       if (finalEntry && !finalEntry.meta.pending) {
-        let mergedFinal = finalEntry.meta;
+        mergedFinal = finalEntry.meta;
         if (slotIsMine) mergedFinal = mergeSameOperationMeta(mergedFinal, slotIsMine.meta);
-        const heldFinal = loadUnconfirmedApproval(jobId);
         if (heldFinal && heldFinal.operation_id === operationId) {
           mergedFinal = {
             ...mergedFinal,
@@ -1316,6 +1504,60 @@ export async function saveApprovalResolution(
           } catch {
             // The entry copy above carries the merged information.
           }
+        }
+      }
+      // Round 12, item 7-B①: verify the repair actually landed. The
+      // unconfirmed record is the one source that can hold a
+      // complement (project / first causal seq) neither published
+      // copy has; when BOTH repair writes above fail on quota, round
+      // 11 still reported "published" and the caller cleared the
+      // record, erasing the complement from every copy. While the
+      // record's complement is on neither copy, this publication is
+      // NOT complete: refresh this attempt's staging row with the
+      // merged information (a delayed publication's slot restoration
+      // reads staging rows as evidence of a newer result) and report
+      // "failed", so the caller keeps the record and a later
+      // same-ID recovery retries the complement.
+      if (heldFinal && heldFinal.operation_id === operationId) {
+        const entryNow = readResolutionRow(entryKeyFor(jobId, operationId), jobId);
+        const slotNowRow = readResolutionRow(`${RESOLUTION_KEY_PREFIX}${jobId}`, jobId);
+        const copies: ApprovalResolutionMeta[] = [];
+        if (entryNow && !entryNow.meta.pending) copies.push(entryNow.meta);
+        if (slotNowRow && slotNowRow.resolution.operation_id === operationId)
+          copies.push(slotNowRow.meta);
+        const projectLost =
+          heldFinal.project_id !== undefined &&
+          !copies.some((m) => m.project_id === heldFinal.project_id);
+        const orderLost =
+          (heldFinal.seq ?? 0) > 0 &&
+          !copies.some((m) => m.record_seq >= (heldFinal.seq ?? 0));
+        if (projectLost || orderLost) {
+          const stagedBase: ApprovalResolutionMeta =
+            mergedFinal ??
+            ({
+              ...base,
+              at: Date.now(),
+              seq: entrySeq,
+              slot_seq: slotSeq,
+            } as ApprovalResolutionMeta);
+          try {
+            store.setItem(
+              stagingKey,
+              JSON.stringify({
+                ...stagedBase,
+                ...(heldFinal.project_id ? { project_id: heldFinal.project_id } : {}),
+                record_seq: Math.max(stagedBase.record_seq, heldFinal.seq ?? 0),
+                pending: true,
+                pub_token: pubToken,
+              }),
+            );
+          } catch {
+            // Best effort: the kept unconfirmed record is the retry
+            // channel when even staging cannot be stored.
+          }
+          restoreSlotIfSuperseded();
+          changed = true;
+          return "failed";
         }
       }
     }

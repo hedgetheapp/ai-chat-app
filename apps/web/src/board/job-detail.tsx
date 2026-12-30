@@ -26,7 +26,7 @@ import {
 } from "./approval-recovery";
 import {
   type ApprovalResolutionKind,
-  clearUnconfirmedApproval,
+  clearUnconfirmedApprovalAfterPublish,
   currentOrderSeq,
   loadApprovalResolution,
   loadApprovalResolutionMeta,
@@ -1865,7 +1865,12 @@ export function useApprovalRecovery(
       } else {
         let removed = false;
         try {
-          removed = await clearUnconfirmedApproval(jobId, existing.operation_id);
+          // Round 12, item 7-B②: same reflecting removal as the
+          // recovery layer — a complement saved by another tab after
+          // this operation was published is reflected onto the
+          // published copies inside the removal lock, and the record
+          // is kept when the reflection cannot be stored.
+          removed = await clearUnconfirmedApprovalAfterPublish(jobId, existing.operation_id);
         } catch {
           removed = false;
         }

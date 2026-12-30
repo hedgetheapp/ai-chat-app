@@ -8,7 +8,7 @@ import { approveJobApi } from "../conversation/api";
 import { fetchApprovalTargetState } from "./api";
 import {
   type ApprovalResolutionKind,
-  clearUnconfirmedApproval,
+  clearUnconfirmedApprovalAfterPublish,
   loadConfirmedResolutionFor,
   loadUnconfirmedApproval,
   noteDirectlyConfirmedResolution,
@@ -115,7 +115,13 @@ async function finishResolution(
   // The local outcome stays confirmed either way; only the cleanup waits.
   if (published === "failed") return;
   try {
-    await clearUnconfirmedApproval(rec.job_id, rec.operation_id);
+    // Round 12, item 7-B②: the removal re-reads the record inside
+    // its lock and reflects any complement that landed between the
+    // publication and the removal (a project / larger record order
+    // saved by another tab that waited out the publication lock)
+    // onto the published copies before deleting; when the reflection
+    // cannot be stored anywhere, the record is kept instead.
+    await clearUnconfirmedApprovalAfterPublish(rec.job_id, rec.operation_id);
   } catch {
     // The record stays for a later resend; the outcome stays confirmed.
   }
