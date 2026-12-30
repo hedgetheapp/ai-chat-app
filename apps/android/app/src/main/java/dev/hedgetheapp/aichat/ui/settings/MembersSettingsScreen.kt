@@ -940,40 +940,11 @@ private fun MemberEditor(
     // ジョブごとに積み、後発の確認処理が先の案内を上書きしない（必須19）。
     var archiveNotices by remember { mutableStateOf<List<String>>(emptyList()) }
 
-    fun loadArchiveProtection() {
-        val target = member ?: return
-        val token = archiveProtectionGate.begin()
-        archiveProtection = null
-        archiveProtectionError = null
-        archiveProtectionLoading = true
-        holder.loadMemberProtection(target.id) cb@{ result ->
-            // 現在の確認操作に対する取得結果だけを反映する。失効した取得でも、
-            // 本体取得が必要な状態（archiveVerification）は残るため、後続の
-            // 取得の成功時に継続する（必須27）。
-            if (!archiveProtectionGate.isCurrent(token)) return@cb
-            archiveProtectionLoading = false
-            when (result) {
-                is ApiResult.Ok -> {
-                    archiveProtection = result.value
-                    // 停止完了が確認でき、本体の取り直しがまだ必要なら続けて
-                    // 本体を取得する。停止がまだ完了していない間は本体の版を
-                    // 確定に使わない（必須20）。
-                    if (archiveVerification.onProtectionLoaded(result.value)) {
-                        refreshArchiveTarget()
-                    } else if (archiveVerification.pendingStopJobIds.isNotEmpty()) {
-                        archiveMemberError = "停止の完了をまだ確認できていません。" +
-                            "対象ジョブが作業中でなくなってから、メンバー本体を再取得してください。"
-                    }
-                }
-                is ApiResult.Err -> {
-                    // 失敗時は成功結果を持たない（確定は archiveProtection の
-                    // 非 null が条件なので、古い成功が残ると確定できてしまう）。
-                    archiveProtection = null
-                    archiveProtectionError = settingsErrorMessage(result)
-                }
-            }
-        }
-    }
+    // loadArchiveProtection と refreshArchiveTarget は互いを呼ぶ（保護確認の
+    // 成功後に本体取得へ継続し、本体取得が停止未確認で止まったら保護確認を
+    // 取り直す）。ローカル関数の前方参照はできないため、本体取得側は
+    // この参照経由で呼ぶ。
+    val refreshArchiveTargetRef = remember { arrayOfNulls<() -> Unit>(1) }
 
     // メンバー本体を取り直し、版照合に使う対象を最新化する。失敗は握りつぶさず、
     // 未確認のまま確定できない状態にする（必須20）。
@@ -1017,6 +988,43 @@ private fun MemberEditor(
             }
         }
     }
+
+    fun loadArchiveProtection() {
+        val target = member ?: return
+        val token = archiveProtectionGate.begin()
+        archiveProtection = null
+        archiveProtectionError = null
+        archiveProtectionLoading = true
+        holder.loadMemberProtection(target.id) cb@{ result ->
+            // 現在の確認操作に対する取得結果だけを反映する。失効した取得でも、
+            // 本体取得が必要な状態（archiveVerification）は残るため、後続の
+            // 取得の成功時に継続する（必須27）。
+            if (!archiveProtectionGate.isCurrent(token)) return@cb
+            archiveProtectionLoading = false
+            when (result) {
+                is ApiResult.Ok -> {
+                    archiveProtection = result.value
+                    // 停止完了が確認でき、本体の取り直しがまだ必要なら続けて
+                    // 本体を取得する。停止がまだ完了していない間は本体の版を
+                    // 確定に使わない（必須20）。
+                    if (archiveVerification.onProtectionLoaded(result.value)) {
+                        refreshArchiveTargetRef[0]?.invoke()
+                    } else if (archiveVerification.pendingStopJobIds.isNotEmpty()) {
+                        archiveMemberError = "停止の完了をまだ確認できていません。" +
+                            "対象ジョブが作業中でなくなってから、メンバー本体を再取得してください。"
+                    }
+                }
+                is ApiResult.Err -> {
+                    // 失敗時は成功結果を持たない（確定は archiveProtection の
+                    // 非 null が条件なので、古い成功が残ると確定できてしまう）。
+                    archiveProtection = null
+                    archiveProtectionError = settingsErrorMessage(result)
+                }
+            }
+        }
+    }
+
+    refreshArchiveTargetRef[0] = { refreshArchiveTarget() }
 
     fun cancelArchiveProtectionJob(job: ProtectionJobDto) {
         if (job.id in archiveCancellingJobs || saving) return
