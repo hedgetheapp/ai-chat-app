@@ -390,7 +390,9 @@ internal fun ConversationScreenActions(
                                     failures = cardState.failures,
                                     pendingSelection = cardState.pending?.selection,
                                     error = cardState.error,
-                                    onAdjust = {},
+                                    adjusting = cardState.adjusting,
+                                    todayIso = LocalDate.now(ZoneId.of("Asia/Tokyo")).toString(),
+                                    onAdjust = { proposalStore.setAdjusting(storeKey, true) },
                                     onApply = { applyProposal(message, parsed) },
                                 )
                             }
