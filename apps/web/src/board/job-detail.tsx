@@ -1867,7 +1867,19 @@ export function useApprovalRecovery(
       // publication is complete; while it reports "failed", neither
       // the record nor the staging rows are deleted.
       settleOutcome = await attemptRef.current(existing);
-      if (loadUnconfirmedApproval(jobId)) {
+      const remainingRecord = loadUnconfirmedApproval(jobId);
+      if (remainingRecord && remainingRecord.operation_id !== existing.operation_id) {
+        // Round 14, item 9-C: THIS operation's record was removed —
+        // what is stored now is a DIFFERENT operation's record (a
+        // newer operation another screen started while the settle was
+        // in flight). Judging by the record's mere presence misread
+        // that as this operation's deletion failure. Adopt the newer
+        // record instead: no failure notice, and no new operation_id
+        // is stacked on top of it.
+        if (live.current) setRecord(remainingRecord);
+        return;
+      }
+      if (remainingRecord) {
         // The settle attempt left the record in place: do not stack a
         // new operation_id on top of it. The failure goes to `notice`,
         // never over the confirmed outcome's message (round 7, item
