@@ -13,7 +13,7 @@
   "assets": {
     "directory": "../web/dist",
     "not_found_handling": "single-page-application",
-    "run_worker_first": ["/api/*", "/health", "/mcp"]
+    "run_worker_first": ["/api/*", "/health", "/mcp", "/gadget-link/*"]
   },
   "triggers": { "crons": ["* * * * *"] },
   // 10 回 / 60 秒は判断3 で確定（2026-12-19）。
@@ -35,12 +35,14 @@
   "durable_objects": {
     "bindings": [
       { "name": "RUNNER_HUB", "class_name": "RunnerHub" },
-      { "name": "WEB_SYNC_HUB", "class_name": "WebSyncHub" }
+      { "name": "WEB_SYNC_HUB", "class_name": "WebSyncHub" },
+      { "name": "GADGET_LINK", "class_name": "GadgetLink" }
     ]
   },
   "migrations": [
     { "tag": "v1", "new_sqlite_classes": ["RunnerHub"] },
-    { "tag": "v2", "new_sqlite_classes": ["WebSyncHub"] }
+    { "tag": "v2", "new_sqlite_classes": ["WebSyncHub"] },
+    { "tag": "v3", "new_sqlite_classes": ["GadgetLink"] }
   ],
 
   "env": {
@@ -78,7 +80,8 @@
       "durable_objects": {
         "bindings": [
           { "name": "RUNNER_HUB", "class_name": "RunnerHub" },
-          { "name": "WEB_SYNC_HUB", "class_name": "WebSyncHub" }
+          { "name": "WEB_SYNC_HUB", "class_name": "WebSyncHub" },
+          { "name": "GADGET_LINK", "class_name": "GadgetLink" }
         ]
       }
     },
@@ -128,7 +131,8 @@
       "durable_objects": {
         "bindings": [
           { "name": "RUNNER_HUB", "class_name": "RunnerHub" },
-          { "name": "WEB_SYNC_HUB", "class_name": "WebSyncHub" }
+          { "name": "WEB_SYNC_HUB", "class_name": "WebSyncHub" },
+          { "name": "GADGET_LINK", "class_name": "GadgetLink" }
         ]
       }
     }
