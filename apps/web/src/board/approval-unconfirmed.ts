@@ -566,10 +566,10 @@ export async function clearUnconfirmedApprovalAfterPublish(
               ? entryFresh.meta.seq
               : 0;
           const freshSlotEntrySeq = slotFresh?.meta.entry_seq ?? 0;
-          const entrySeqGoal = Math.max(freshEntrySeq, freshSlotEntrySeq);
+          let entrySeqGoal = Math.max(freshEntrySeq, freshSlotEntrySeq);
           const entryLacksNow =
             entryFresh !== null && !entryFresh.meta.pending && lacksComplement(entryFresh.meta);
-          const slotLacksNow =
+          let slotLacksNow =
             slotFresh !== null &&
             (lacksComplement(slotFresh.meta) ||
               (entrySeqGoal > 0 && slotFresh.meta.entry_seq !== entrySeqGoal));
@@ -587,19 +587,44 @@ export async function clearUnconfirmedApprovalAfterPublish(
           const carriesComplement = (m: ApprovalResolutionMeta): boolean =>
             !lacksComplement(m);
           if (entryLacksNow && entryFresh) {
-            try {
-              store.setItem(
-                entryKeyFor(jobId, operationId),
-                JSON.stringify({
-                  ...entryFresh.meta,
-                  ...(existing.project_id !== undefined
-                    ? { project_id: existing.project_id }
-                    : {}),
-                  record_seq: targetRecordSeq,
-                }),
-              );
-            } catch {
-              // Verified by the re-read below; the slot is still tried.
+            // Round 16, item 9-B①: the entry complement write is
+            // based on a re-read taken IMMEDIATELY before the write,
+            // never on entryFresh alone. The delayed publication can
+            // repair the confirmed entry (e.g. seq 6 → 7) after
+            // entryFresh was read but before this write; writing the
+            // entryFresh row back would rewind that repair, and the
+            // later same-ID re-publication would then pull the slot
+            // down to the rewound seq too (both copies lost). When
+            // the latest row has advanced, the complement is built
+            // on THAT row — its seq is never lowered — and when it
+            // already carries the complement, no write happens at
+            // all. The raised goal is propagated to the slot
+            // judgement below as well.
+            const entryLatest = readResolutionRow(entryKeyFor(jobId, operationId), jobId);
+            const entryBase =
+              entryLatest !== null && !entryLatest.meta.pending ? entryLatest : entryFresh;
+            if (entryBase.meta.seq > 0) {
+              entrySeqGoal = Math.max(entrySeqGoal, entryBase.meta.seq);
+              slotLacksNow =
+                slotFresh !== null &&
+                (lacksComplement(slotFresh.meta) ||
+                  (entrySeqGoal > 0 && slotFresh.meta.entry_seq !== entrySeqGoal));
+            }
+            if (lacksComplement(entryBase.meta)) {
+              try {
+                store.setItem(
+                  entryKeyFor(jobId, operationId),
+                  JSON.stringify({
+                    ...entryBase.meta,
+                    ...(existing.project_id !== undefined
+                      ? { project_id: existing.project_id }
+                      : {}),
+                    record_seq: Math.max(targetRecordSeq, entryBase.meta.record_seq),
+                  }),
+                );
+              } catch {
+                // Verified by the re-read below; the slot is still tried.
+              }
             }
           }
           if (slotLacksNow && slotFresh) {
@@ -1230,7 +1255,18 @@ export async function saveApprovalResolution(
                   ...slotNow.meta,
                   ...(completedProjectId ? { project_id: completedProjectId } : {}),
                   record_seq: Math.max(slotNow.meta.record_seq, completedRecordSeq),
-                  entry_seq: completedEntry.seq,
+                  // Round 16, item 9-B①: the same never-rewind rule
+                  // the round-15 pre-removal complement applies —
+                  // the slot's entry_seq is only ever RAISED to the
+                  // completed entry's seq. A slot that already holds
+                  // a HIGHER entry_seq (the correct seq a delayed
+                  // write temporarily rewound on the entry side)
+                  // keeps it: writing the entry's current, smaller
+                  // seq would erase the last copy of the correct
+                  // seq from every copy, and the verification below
+                  // then fails on the disagreement, so the record
+                  // is kept until the entry itself is repaired.
+                  entry_seq: Math.max(completedEntry.seq, slotNow.meta.entry_seq ?? 0),
                 }),
               );
               changed = true;
@@ -1245,6 +1281,12 @@ export async function saveApprovalResolution(
             if (
               entryAfter &&
               !entryAfter.meta.pending &&
+              // Round 16, item 9-B①: a row that has ADVANCED past
+              // the completed entry's seq (a repair that landed
+              // during the writes above) is never rewritten with
+              // the older stamps — that would rewind the confirmed
+              // entry this block exists to protect.
+              entryAfter.meta.seq <= completedEntry.seq &&
               (entryAfter.meta.seq !== completedEntry.seq ||
                 entryAfter.meta.record_seq < completedRecordSeq ||
                 (completedProjectId && entryAfter.meta.project_id !== completedProjectId))
@@ -1301,6 +1343,23 @@ export async function saveApprovalResolution(
                 typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
                   ? crypto.randomUUID()
                   : `pub-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+              // Round 16, item 7: `changed` must track an ACTUAL
+              // change to a shared copy. Round 15 set it
+              // unconditionally here, so a re-publication in which
+              // the slot complement AND this staging save both
+              // failed — storage byte-for-byte unchanged — still
+              // notified this tab, and the board's notification
+              // handler aborted its in-flight (healthy) board GET
+              // for a refresh that then had nothing new to show
+              // (and lost the board update entirely when the extra
+              // GET failed). The staging write is therefore
+              // verified by re-reading the staging key: only a row
+              // that actually landed counts as a change. (The
+              // round-15 case this notification exists for — slot
+              // stored, confirmed-entry save failed — sets
+              // `changed` at the slot write itself, above, and is
+              // unaffected.)
+              let staged = false;
               try {
                 store.setItem(
                   pendingKeyFor(jobId, operationId, stageToken),
@@ -1310,11 +1369,16 @@ export async function saveApprovalResolution(
                     pub_token: stageToken,
                   }),
                 );
+                const stagedRow = readResolutionRow(
+                  pendingKeyFor(jobId, operationId, stageToken),
+                  jobId,
+                );
+                staged = stagedRow !== null && stagedRow.meta.pending === true;
               } catch {
                 // Best effort: the kept unconfirmed record is the
                 // retry channel when even staging cannot be stored.
               }
-              changed = true;
+              if (staged) changed = true;
               return "failed";
             }
           }
@@ -1993,6 +2057,20 @@ export async function updateApprovalResolutionProject(
           changed = true;
         } catch {
           // The entry copy above may still have been updated.
+        }
+        // Round 16, items 4/9: this slot write is a publication-path
+        // slot write like every other — the re-read above cannot
+        // close the check→write window, so a NEWER operation that
+        // published its slot alone (slot stored, confirmed entry
+        // failed on quota) in that window is overwritten by the
+        // project backfill of this older operation, and its result
+        // vanished from every shared reader. Run the shared
+        // post-write restoration, with this operation's record
+        // order as the floor, exactly as the publication paths do.
+        if (changed) {
+          restoreSlotFromNewerEvidence(jobId, meta.operation_id, meta.record_seq, () => {
+            changed = true;
+          });
         }
       }
     });
