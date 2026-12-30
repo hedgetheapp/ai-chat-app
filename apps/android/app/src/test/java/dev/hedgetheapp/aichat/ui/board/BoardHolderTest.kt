@@ -495,6 +495,49 @@ class BoardHolderTest {
         }
     }
 
+    @Test fun disarmUnconfirmableSaveSendsNothingAndReopenDoesNotAutoSend() {
+        // Mandatories 12/21 (round 16), holder level: the failed-save
+        // tombstone's disarm rename fails (the ".disarmed" target is a
+        // non-empty directory) AND the confirming re-read of the armed
+        // tombstone fails. Rounds 13-15 reported save success here, so
+        // the holder sent the POST and a later load classified the
+        // actually-sent operation FailedUnsent. Round 16: POST count
+        // stays 0, including across a reopen.
+        val dir = java.io.File(System.getProperty("java.io.tmpdir"),
+            "u28-r16-" + System.nanoTime()).apply { mkdirs() }
+        try {
+            val probe = FileApprovalPendingStore(dir, "scope")
+            val mainPath = probe.fileFor("j")
+            val aside = java.io.File(mainPath.path + ".failedsave.disarmed")
+            aside.mkdirs()
+            java.io.File(aside, "blocker").writeBytes(byteArrayOf(1))
+            val faultyStore = FileApprovalPendingStore(dir, "scope",
+                readOp = { f ->
+                    if (f.path.endsWith(".failedsave")) throw java.io.IOException("failedsave read fault")
+                    f.readBytes()
+                })
+            val f = ApproveFixture(faultyStore)
+            val h = f.holder()
+            h.approve()
+            assertTrue("save could not confirm its disarm, so nothing may be sent",
+                f.approveCalls.isEmpty())
+            assertTrue(h.flow.value.approvalNotice!!.contains("保存できなかった"))
+            // Reopening with the same faulty store must not auto-send
+            // either; and with a healthy store the record is the
+            // failed (never sent) save, not a sendable Present.
+            val reopened = f.holder()
+            assertTrue("reopen must not auto-send", f.approveCalls.isEmpty())
+            assertFalse(reopened.flow.value.approvalPending &&
+                reopened.flow.value.approved)
+            assertTrue("the unconfirmed save must not load as sendable, was " +
+                "${FileApprovalPendingStore(dir, "scope").load("j")}",
+                FileApprovalPendingStore(dir, "scope").load("j")
+                    !is PendingApprovalLoad.Present)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
     @Test fun failedSaveCleanupAfterRecoveryAllowsNewExplicitApproval() {
         // Mandatory 11-1 (round 15): the round-14 stuck state at holder
         // level — the first save fails (nothing is sent), and after
@@ -530,14 +573,21 @@ class BoardHolderTest {
             // Storage recovered: a fresh holder over a healthy store on
             // the same directory. The user approves again explicitly.
             val f2 = ApproveFixture(FileApprovalPendingStore(dir, "scope"))
+            // Round 16 (optional 2): capture the FAILED operation's id
+            // now, before the new approval replaces its record.
+            val failedOp = (faultyStore.load("j") as? PendingApprovalLoad.FailedUnsent)
+                ?.record?.operationId
+            assertTrue("the failed operation's id must be recoverable for comparison",
+                failedOp != null)
             val h2 = f2.holder()
             assertFalse("the failed save must not suppress the sheet forever",
                 h2.flow.value.approvalPending)
             h2.approve()
             assertEquals("the new explicit approval must be sent exactly once",
                 1, f2.approveCalls.size)
-            assertTrue("the new operation must use a fresh operation_id",
-                f2.approveCalls[0].isNotBlank())
+            assertTrue("the new operation must use a fresh operation_id " +
+                "(the failed operation was $failedOp)",
+                f2.approveCalls[0] != failedOp)
         } finally {
             dir.deleteRecursively()
         }
