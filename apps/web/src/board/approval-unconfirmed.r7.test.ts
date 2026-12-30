@@ -130,12 +130,30 @@ describe("round 7, item 4-B: in-flight publications are not confirmed results", 
       if (k === SLOT_KEY) {
         // Another tab completes the same operation's publication while
         // this tab's slot write is in flight, then the write fails.
+        // Round 9: this tab's in-flight entry now lives on its own
+        // staging key, so the other tab's completion is modelled by
+        // writing ITS confirmed entry on the entry key directly (an
+        // older build's pending row there is completed in place).
         const entryKey = `${ENTRY_PREFIX}job-1:op-2`;
         const raw = window.localStorage.getItem(entryKey);
         if (raw) {
           const row = JSON.parse(raw) as Record<string, unknown>;
           delete row.pending;
           original.call(this, entryKey, JSON.stringify(row));
+        } else {
+          original.call(
+            this,
+            entryKey,
+            JSON.stringify({
+              job_id: "job-1",
+              operation_id: "op-2",
+              resolution: "success",
+              at: Date.now(),
+              seq: 50,
+              record_seq: 1,
+              pub_token: "other-tab-token",
+            }),
+          );
         }
         throw new Error("quota");
       }

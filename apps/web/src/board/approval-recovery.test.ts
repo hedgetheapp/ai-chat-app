@@ -108,6 +108,95 @@ describe("resolveUnconfirmedApproval with total Web Locks rejection", () => {
   });
 });
 
+// Round 9, item 10 (restored separation): deletion-ONLY failure. The
+// per-job lock request is rejected — so the record CLEAR (which takes
+// that lock strictly) fails — while every other lock (the shared seq
+// counter, and the publication's fall-back-tolerant lock) still works.
+// Publication therefore SUCCEEDS and the confirmed outcome is shared;
+// only the cleanup is left undone and the record survives. Round 8
+// replaced these four cases with total-rejection (unpublished) cases
+// above; both conditions are now covered independently.
+describe("resolveUnconfirmedApproval when only the record clear fails (item 8, restored)", () => {
+  function rejectOnlyJobLock() {
+    const error = Object.assign(new Error("lock unavailable"), { name: "SecurityError" });
+    const tails = new Map<string, Promise<unknown>>();
+    Object.defineProperty(window.navigator, "locks", {
+      configurable: true,
+      value: {
+        request: (name: string, callback: () => unknown) => {
+          if (name.includes("unconfirmed-approval-lock")) return Promise.reject(error);
+          const previous = tails.get(name) ?? Promise.resolve();
+          const run = previous.then(callback, callback);
+          tails.set(
+            name,
+            run.then(
+              () => undefined,
+              () => undefined,
+            ),
+          );
+          return run;
+        },
+      },
+    });
+  }
+
+  it("publishes a confirmed success and keeps the record when only the clear fails", async () => {
+    await saveUnconfirmedApproval(rec);
+    rejectOnlyJobLock();
+    mocks.approve.mockResolvedValue({ status: "completed", successor_job_id: "job-next" });
+    await expect(resolveUnconfirmedApproval(rec)).resolves.toBe("success");
+    expect(loadApprovalResolution("job-1")).toMatchObject({
+      operation_id: "op-1",
+      resolution: "success",
+    });
+    expect(loadUnconfirmedApproval("job-1")?.operation_id).toBe("op-1");
+  });
+
+  it("publishes a definitive refusal and keeps the record when only the clear fails", async () => {
+    await saveUnconfirmedApproval(rec);
+    rejectOnlyJobLock();
+    mocks.approve.mockRejectedValue(refusal("acceptance_conditions_changed"));
+    await expect(resolveUnconfirmedApproval(rec)).resolves.toBe("refusal");
+    expect(loadApprovalResolution("job-1")).toMatchObject({
+      operation_id: "op-1",
+      resolution: "refusal",
+    });
+    expect(loadUnconfirmedApproval("job-1")?.operation_id).toBe("op-1");
+  });
+
+  it("publishes an invalid_state ending and keeps the record when only the clear fails", async () => {
+    await saveUnconfirmedApproval(rec);
+    rejectOnlyJobLock();
+    mocks.approve.mockRejectedValue(refusal("invalid_state"));
+    mocks.targetState.mockResolvedValue({
+      jobStatus: "cancelled",
+      target: { state: "explicit_null" },
+    });
+    await expect(resolveUnconfirmedApproval(rec)).resolves.toBe("invalid_state");
+    expect(loadApprovalResolution("job-1")).toMatchObject({
+      operation_id: "op-1",
+      resolution: "invalid_state",
+    });
+    expect(loadUnconfirmedApproval("job-1")?.operation_id).toBe("op-1");
+  });
+
+  it("publishes a target_changed ending and keeps the record when only the clear fails", async () => {
+    await saveUnconfirmedApproval(rec);
+    rejectOnlyJobLock();
+    mocks.approve.mockRejectedValue(refusal("approval_target_changed"));
+    mocks.targetState.mockResolvedValue({
+      jobStatus: "waiting_approval",
+      target: { state: "explicit_null" },
+    });
+    await expect(resolveUnconfirmedApproval(rec)).resolves.toBe("target_changed");
+    expect(loadApprovalResolution("job-1")).toMatchObject({
+      operation_id: "op-1",
+      resolution: "target_changed",
+    });
+    expect(loadUnconfirmedApproval("job-1")?.operation_id).toBe("op-1");
+  });
+});
+
 // Review round 4, item 9: when publishing the NEW operation's confirmed
 // resolution fails (storage quota on the resolution key), the record
 // must survive — it is the only channel left that can re-confirm the

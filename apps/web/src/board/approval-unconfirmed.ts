@@ -413,10 +413,11 @@ export async function clearUnconfirmedApproval(
   const store = storage();
   if (!store) return false;
   let removed: boolean;
+  let removedOperationId: string | null = null;
   try {
     removed = await withUnconfirmedApprovalLock(jobId, () => {
+      const existing = loadUnconfirmedApproval(jobId);
       if (operationId !== undefined) {
-        const existing = loadUnconfirmedApproval(jobId);
         if (!existing || existing.operation_id !== operationId) return false;
       }
       try {
@@ -426,6 +427,7 @@ export async function clearUnconfirmedApproval(
         // turn a confirmed outcome into an error.
         return false;
       }
+      removedOperationId = existing?.operation_id ?? operationId ?? null;
       return true;
     });
   } catch {
@@ -435,7 +437,17 @@ export async function clearUnconfirmedApproval(
     // as unconfirmed because the cleanup lock could not be taken.
     return false;
   }
-  if (removed) notifyUnconfirmedChanged();
+  if (removed) {
+    // Round 9, item 10: a direct confirmation's lifecycle ends with
+    // its record. Once the record is actually removed, the registry
+    // entry for that operation is dropped — the shared outcome (or a
+    // later same-ID re-confirmation) is the only word from here on,
+    // and a future record can never inherit a stale confirmation.
+    // When the removal FAILS the entry is kept: the surviving record
+    // is exactly the case the registry exists for.
+    if (removedOperationId) directlyConfirmed.delete(`${jobId}:${removedOperationId}`);
+    notifyUnconfirmedChanged();
+  }
   return removed;
 }
 
@@ -554,6 +566,41 @@ function readResolutionRow(key: string, jobId: string) {
 const entryKeyFor = (jobId: string, operationId: string) =>
   `${RESOLUTION_ENTRY_KEY_PREFIX}${jobId}:${operationId}`;
 
+// Round 9, items 4-B/9-B: an in-flight publication stages its pending
+// entry under its OWN attempt key (unique per publication attempt),
+// never on the per-operation entry key. The entry key only ever holds
+// CONFIRMED entries, and no publication path — pending write, rollback,
+// or delayed confirmed write — may overwrite or delete a confirmed
+// entry another tab already stored there. The rollback of a failed
+// publication removes only the attempt's own staging key, which by
+// construction cannot name anything another tab owns. Staging keys sit
+// under the entry prefix so storage-capacity failures on the entry
+// family still surface at staging time, before the shared slot is
+// touched; readers ignore them (their rows carry `pending: true`, and
+// the entry scan below also skips the `:pending:` key segment).
+const pendingKeyFor = (jobId: string, operationId: string, pubToken: string) =>
+  `${RESOLUTION_ENTRY_KEY_PREFIX}${jobId}:${operationId}:pending:${pubToken}`;
+
+function findPendingAttempt(
+  jobId: string,
+  operationId: string,
+): { key: string; meta: ApprovalResolutionMeta } | null {
+  const store = storage();
+  if (!store) return null;
+  const prefix = `${RESOLUTION_ENTRY_KEY_PREFIX}${jobId}:${operationId}:pending:`;
+  try {
+    for (let i = 0; i < store.length; i += 1) {
+      const key = store.key(i);
+      if (!key || !key.startsWith(prefix)) continue;
+      const parsed = readResolutionRow(key, jobId);
+      if (parsed?.meta.pending) return { key, meta: parsed.meta };
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
 function loadResolutionEntries(jobId: string): ApprovalResolutionMeta[] {
   const store = storage();
   if (!store) return [];
@@ -562,6 +609,8 @@ function loadResolutionEntries(jobId: string): ApprovalResolutionMeta[] {
     for (let i = 0; i < store.length; i += 1) {
       const key = store.key(i);
       if (!key || !key.startsWith(`${RESOLUTION_ENTRY_KEY_PREFIX}${jobId}:`)) continue;
+      // Staging keys of in-flight publications (round 9) are not entries.
+      if (key.includes(":pending:")) continue;
       const parsed = readResolutionRow(key, jobId);
       // Pending entries (publication still in flight, item 4-B round 7)
       // are not confirmed results and are invisible to readers.
@@ -680,8 +729,20 @@ export async function saveApprovalResolution(
     // than a later operation that resolved in between, inverting the
     // superseding judgement.
     const priorEntry = readResolutionRow(entryKeyFor(jobId, operationId), jobId);
+    // Round 9, items 4-B/9-B: a still-in-flight publication of this
+    // operation (its staging row, or a legacy pending row on the entry
+    // key written by an older build) already reserved the entry seq;
+    // reuse it instead of allocating a competing one.
+    const priorPending =
+      priorEntry?.meta.pending && priorEntry.meta.seq > 0
+        ? priorEntry.meta
+        : findPendingAttempt(jobId, operationId)?.meta;
     const allocatedEntrySeq =
-      priorEntry && priorEntry.meta.seq > 0 ? priorEntry.meta.seq : await allocateOrderSeq();
+      priorEntry && !priorEntry.meta.pending && priorEntry.meta.seq > 0
+        ? priorEntry.meta.seq
+        : priorPending && priorPending.seq > 0
+          ? priorPending.seq
+          : await allocateOrderSeq();
     const slotSeq = await allocateOrderSeq();
     if (slotSeq === 0 || allocatedEntrySeq === 0) return "failed";
     // Review round 8, item 9-B: the entry landscape may have changed
@@ -698,31 +759,38 @@ export async function saveApprovalResolution(
     const entrySeq =
       freshEntry && freshEntry.meta.seq > 0
         ? freshEntry.meta.seq
-        : priorEntry && priorEntry.meta.seq > 0
-          ? priorEntry.meta.seq
+        : priorPending && priorPending.seq > 0
+          ? priorPending.seq
           : allocatedEntrySeq;
     if (entrySeq === 0) return "failed";
-    // Ownership token for THIS publication attempt (round 8, item 4-B):
-    // the rollback below may remove the pending entry only while it
-    // still carries this token — a seq match alone cannot distinguish
-    // this attempt's entry from another tab's later publication of the
-    // same operation, whose confirmed entry must never be deleted.
+    // Ownership token for THIS publication attempt (round 8, item 4-B),
+    // now also the staging key's unique segment (round 9): everything
+    // this attempt may later remove is addressed by this token alone.
     const pubToken =
       typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
         ? crypto.randomUUID()
         : `pub-${Date.now()}-${Math.random().toString(36).slice(2)}`;
-    // The per-operation entry is written FIRST (round 6, item 4-B), but
-    // as PENDING (round 7, item 4-B): until the shared slot below is
-    // stored and the entry is rewritten in confirmed form, no reader
-    // may treat it as a confirmed result — another tab's recovery must
-    // not clear the unconfirmed record on the strength of a publication
-    // that may still roll back. If the pending entry cannot be stored
+    const stagingKey = pendingKeyFor(jobId, operationId, pubToken);
+    const removeStaging = () => {
+      try {
+        store.removeItem(stagingKey);
+      } catch {
+        // Best effort: a stranded staging row is invisible to readers.
+      }
+    };
+    // The publication is staged FIRST (round 6, item 4-B) as PENDING
+    // (round 7, item 4-B), but on the attempt's own staging key (round
+    // 9, items 4-B/9-B): until the shared slot below is stored and the
+    // entry is written in confirmed form, no reader may treat the
+    // result as confirmed — and the staging write itself can never
+    // overwrite a confirmed entry another tab stored in the meantime,
+    // however the tabs interleave. If staging cannot be stored
     // (quota), the publication is "failed" as a whole and the shared
     // slot is left untouched. The caller keeps the unconfirmed record,
     // so the outcome stays recoverable by a same-ID resend.
     try {
       store.setItem(
-        entryKeyFor(jobId, operationId),
+        stagingKey,
         JSON.stringify({
           ...base,
           at: Date.now(),
@@ -734,49 +802,74 @@ export async function saveApprovalResolution(
     } catch {
       return "failed";
     }
+    // Round 9, item 9-B: re-check the entry key AFTER staging, before
+    // the slot write. Another tab may have confirmed this operation
+    // while this attempt staged: its confirmed entry (and its slot) is
+    // already the durable result, so this attempt adopts it instead of
+    // overwriting either copy with its own stamps.
+    const stagedEntry = readResolutionRow(entryKeyFor(jobId, operationId), jobId);
+    if (stagedEntry && !stagedEntry.meta.pending) {
+      removeStaging();
+      return stagedEntry.resolution.resolution === resolution ? "published" : "superseded";
+    }
     try {
-      store.setItem(
-        `${RESOLUTION_KEY_PREFIX}${jobId}`,
-        JSON.stringify({ ...base, at: Date.now(), seq: slotSeq }),
-      );
-    } catch {
-      // The publication is all-or-nothing: roll the entry back so a
-      // failed publication leaves no readable trace of the result
-      // anywhere (the caller keeps the record, and the previous shared
-      // state stays exactly as it was). Round 8, item 4-B: the rollback
-      // removes the entry ONLY while it is still THIS attempt's pending
-      // entry (same ownership token) — if another tab completed the
-      // same operation's publication in the meantime, its confirmed
-      // entry must survive, even in the check→delete window.
-      try {
-        const nowEntry = readResolutionRow(entryKeyFor(jobId, operationId), jobId);
-        if (
-          nowEntry?.meta.pending &&
-          nowEntry.meta.seq === entrySeq &&
-          nowEntry.meta.pub_token === pubToken
+      // A slot already holding THIS operation's same result (stored by
+      // the other tab's completed publication) is left untouched, so
+      // its stamps survive; any other slot state is this publication's
+      // to write.
+      const slotNow = readResolutionRow(`${RESOLUTION_KEY_PREFIX}${jobId}`, jobId);
+      if (
+        !(
+          slotNow &&
+          slotNow.resolution.operation_id === operationId &&
+          slotNow.resolution.resolution === resolution
         )
-          store.removeItem(entryKeyFor(jobId, operationId));
-      } catch {
-        // Best effort: a stranded pending entry is invisible to readers.
+      ) {
+        store.setItem(
+          `${RESOLUTION_KEY_PREFIX}${jobId}`,
+          JSON.stringify({ ...base, at: Date.now(), seq: slotSeq }),
+        );
+        changed = true;
       }
+    } catch {
+      // The publication is all-or-nothing. Round 9, item 4-B: the
+      // rollback removes ONLY this attempt's staging key — there is no
+      // check-then-delete of the shared entry key anymore, so a
+      // confirmed entry another tab stored in the check→delete window
+      // (or at any other moment) cannot be erased by this attempt.
+      removeStaging();
       return "failed";
     }
-    // The slot is stored. Rewrite the entry in confirmed form (same
-    // seq, same token). Round 8, item 4-B: the FIRST publication is no
-    // exception — if this confirmed entry cannot be stored, the result
-    // is not durably recoverable per operation, so the publication is
-    // "failed" as a whole and the caller keeps the unconfirmed record
-    // for a same-ID re-confirmation instead of dropping it on the
-    // strength of the slot alone.
+    // The slot is stored. Write the entry in confirmed form (same seq,
+    // same token) — unless another tab's confirmed entry for this
+    // operation is already there, in which case it is preserved as-is
+    // (round 9, item 9-B: a delayed publication must never rewrite a
+    // confirmed entry's seq, e.g. 8 → 6). A legacy PENDING row on the
+    // entry key is not a confirmed entry and is completed by this
+    // write. Round 8, item 4-B: the FIRST publication is no exception —
+    // if this confirmed entry cannot be stored, the result is not
+    // durably recoverable per operation, so the publication is "failed"
+    // as a whole and the caller keeps the unconfirmed record for a
+    // same-ID re-confirmation instead of dropping it on the strength of
+    // the slot alone.
+    const beforeConfirm = readResolutionRow(entryKeyFor(jobId, operationId), jobId);
+    if (beforeConfirm && !beforeConfirm.meta.pending) {
+      removeStaging();
+      if (beforeConfirm.resolution.resolution !== resolution) return "superseded";
+      changed = true;
+      return "published";
+    }
     try {
       store.setItem(
         entryKeyFor(jobId, operationId),
         JSON.stringify({ ...base, at: Date.now(), seq: entrySeq, pub_token: pubToken }),
       );
     } catch {
+      removeStaging();
       changed = true;
       return "failed";
     }
+    removeStaging();
     changed = true;
     return "published";
   });
@@ -1010,6 +1103,24 @@ export function loadConfirmedResolutionFor(
   return shared && shared.operation_id === operationId ? shared : null;
 }
 
+/**
+ * Round 9, item 9-C: the per-operation CONFIRMED entry only, without the
+ * shared-slot fallback above. A slot-only state means a publication
+ * stored the slot but failed before its confirmed entry landed — the
+ * publication is incomplete, and callers that act on the distinction
+ * (re-settle guidance, entry restoration) must not mistake the slot
+ * alone for a completed publication.
+ */
+export function loadConfirmedResolutionEntryFor(
+  jobId: string,
+  operationId: string,
+): SavedApprovalResolution | null {
+  const entry = readResolutionRow(entryKeyFor(jobId, operationId), jobId);
+  if (entry && !entry.meta.pending && entry.resolution.operation_id === operationId)
+    return entry.resolution;
+  return null;
+}
+
 // ---------------------------------------------------------------------------
 // Direct confirmations held by THIS tab (review round 8, item 10-A
 // regression): when publication of a confirmed result fails — e.g. the
@@ -1029,7 +1140,15 @@ export function noteDirectlyConfirmedResolution(
   operationId: string,
   resolution: ApprovalResolutionKind,
 ): void {
-  directlyConfirmed.set(`${jobId}:${operationId}`, resolution);
+  const key = `${jobId}:${operationId}`;
+  if (directlyConfirmed.get(key) === resolution) return;
+  directlyConfirmed.set(key, resolution);
+  // Round 9, item 10: a registry change is a change to the shared
+  // unconfirmed state every screen subscribes to. Notify subscribers
+  // (the version bump re-renders the conversation status bar), so a
+  // suppression this confirmation lifts reaches the screen on its own —
+  // not only when some unrelated notification happens to arrive.
+  notifyUnconfirmedChanged();
 }
 
 export function loadDirectlyConfirmedResolution(

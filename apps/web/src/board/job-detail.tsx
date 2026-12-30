@@ -30,7 +30,9 @@ import {
   currentOrderSeq,
   loadApprovalResolution,
   loadApprovalResolutionMeta,
+  loadConfirmedResolutionEntryFor,
   loadConfirmedResolutionFor,
+  loadDirectlyConfirmedResolution,
   loadPendingBoardRefreshes,
   loadUnconfirmedApproval,
   savePendingBoardRefresh,
@@ -1425,6 +1427,18 @@ export function useApprovalRecovery(
       // directly confirmed outcome and its message stay, and must not be
       // replaced by the generic "unconfirmed" notice.
       if (appliedOps.current.has(rec.operation_id)) return attemptResult;
+      // Round 9, item 10: the direct confirmation may belong to an
+      // EARLIER mount of this detail (the tab-wide registry outlives the
+      // component). A re-confirmation that now fails on the network must
+      // not reclassify that operation as unconfirmed on this fresh
+      // screen either: restore the directly confirmed outcome instead
+      // of falling through to the generic unconfirmed handling.
+      const direct = loadDirectlyConfirmedResolution(jobId, rec.operation_id);
+      if (direct) {
+        applyResolutionRef.current(rec.operation_id, direct, rec, true);
+        if (live.current) setRecord(loadUnconfirmedApproval(jobId));
+        return attemptResult;
+      }
       // Review item 4-A: this screen's own resend ended unconfirmed, but
       // another screen may have resolved the same operation in the
       // meantime and this attempt's storage re-read simply observed the
@@ -1721,6 +1735,32 @@ export function useApprovalRecovery(
     return true;
   };
 
+  // Round 9, item 4-A: a shared resolution that PROHIBITS approval
+  // (success / invalid_state / target_changed — everything except a
+  // refusal, after which a fresh approval is the designed next step)
+  // and is NOT reflected in the detail this screen displays (it was
+  // published after that detail's read started). Such a result may
+  // already have been applied by the subscription (its operation sits
+  // in appliedOps) while the click that started this save came from
+  // the pre-update display, or it may have landed while the save was
+  // waiting — in both cases no new operation_id may be saved or sent.
+  // Judged at save time, inside the pre-write guard, so neither a
+  // stale-display click nor a save-window race can pass it.
+  const sharedProhibitsNewApproval = (): boolean => {
+    const shared = loadApprovalResolution(jobId);
+    if (!shared || shared.resolution === "refusal") return false;
+    const meta = loadApprovalResolutionMeta(jobId);
+    const start = detailReadStart ?? { order: 0, at: 0 };
+    const reflected = meta
+      ? meta.seq > 0
+        ? meta.seq <= start.order
+        : meta.at > 0
+          ? meta.at <= start.at
+          : false
+      : false;
+    return !reflected;
+  };
+
   // §5 recovery triggers: reopening the detail (any job state) and regaining
   // connectivity resend the same operation_id. A record adopted from another
   // screen is attempted once here; the manual button and "online" retry it.
@@ -1751,6 +1791,12 @@ export function useApprovalRecovery(
     )
       return;
     if (live.current) setNotice("");
+    // Round 9, item 9-C: set when this tap first settled a confirmed
+    // refusal and then fell through to a fresh approval. A failure of
+    // the FRESH save below is a separate fact from that refusal and is
+    // reported in `notice`, never over the refusal's reason in
+    // `message`.
+    let settledRefusal = false;
     // §5 multi-screen rule: if any screen already holds a record for this
     // job, adopt it — never generate, save or send a second operation_id.
     const existing = loadUnconfirmedApproval(jobId);
@@ -1779,11 +1825,21 @@ export function useApprovalRecovery(
       // record can be reported by its actual failure stage (below).
       let settleOutcome: ApprovalResolution | null = null;
       // Refusal: settle the surviving record before starting fresh.
-      if (!sharedConfirmed) {
-        // Confirmed directly by this screen but never published: replay
-        // the same operation_id — its finish bookkeeping republishes the
-        // outcome and clears the record now that storage may have
-        // recovered (round 6, item 9-C).
+      // Round 9, item 9-C: a confirmation proven ONLY by the shared
+      // slot (the per-operation confirmed entry was never stored — the
+      // original publication failed after the slot write) is an
+      // INCOMPLETE publication. It goes through the same-ID attempt
+      // like an unpublished one, so its finish bookkeeping first
+      // restores the confirmed entry (completes the publication) and
+      // only then clears the record. Treating the slot alone as a
+      // finished publication skipped the restoration and misreported
+      // the failure stage below.
+      const sharedEntry = loadConfirmedResolutionEntryFor(jobId, existing.operation_id);
+      if (!sharedConfirmed || !sharedEntry) {
+        // Confirmed directly by this screen but never (fully)
+        // published: replay the same operation_id — its finish
+        // bookkeeping republishes the outcome and clears the record
+        // now that storage may have recovered (round 6, item 9-C).
         settleOutcome = await attemptRef.current(existing);
       } else {
         let removed = false;
@@ -1808,21 +1864,20 @@ export function useApprovalRecovery(
         // new operation_id on top of it. The failure goes to `notice`,
         // never over the confirmed outcome's message (round 7, item
         // 9-C). Round 8, item 9-C: the notice names the stage that
-        // ACTUALLY failed — a network failure during the same-ID
-        // recheck, or a failed re-publication, never reached the
-        // deletion step, and must not be reported as a deletion
-        // failure. Only a record whose confirmed result IS shared (so
-        // publication succeeded) and still survives is a deletion
-        // failure.
+        // ACTUALLY failed. Round 9, item 9-C: the stage is judged from
+        // the post-settle storage state, not from how the confirmation
+        // looked before the settle — a record whose confirmed ENTRY
+        // now exists reached the deletion step (its failure is the
+        // deletion); a record with no confirmed entry never got past
+        // publication, whatever the slot alone suggested.
         if (live.current) {
-          if (!sharedConfirmed && settleOutcome === "unconfirmed") {
+          const entryNow = loadConfirmedResolutionEntryFor(jobId, existing.operation_id);
+          const sharedNow = loadConfirmedResolutionFor(jobId, existing.operation_id);
+          if (!sharedConfirmed && settleOutcome === "unconfirmed" && !sharedNow) {
             setNotice(
               "承認結果を再確認できなかったため、新しい承認を開始できませんでした。通信状態を確認してから、もう一度お試しください。",
             );
-          } else if (
-            !sharedConfirmed &&
-            !loadConfirmedResolutionFor(jobId, existing.operation_id)
-          ) {
+          } else if (!entryNow) {
             setNotice(
               "確定済みの承認結果を保存できなかったため、新しい承認を開始できませんでした。通信状態を確認してから、もう一度お試しください。",
             );
@@ -1835,6 +1890,7 @@ export function useApprovalRecovery(
         return;
       }
       if (live.current) setRecord(null);
+      if (kind === "refusal") settledRefusal = true;
       // The settle itself may have let the subscription adopt a newer
       // operation's outcome (its notifications land while the clear is
       // in flight): that outcome ends this tap — do not fall through.
@@ -1907,6 +1963,12 @@ export function useApprovalRecovery(
     let eligibilityLostAtSave = false;
     const stamped = await saveUnconfirmedApprovalStamped(rec, {
       preWriteGuard: () => {
+        // Round 9, item 4-A: a prohibiting shared result that this
+        // screen has already taken in (or that landed while this save
+        // waited) blocks the write itself — the tap may have come from
+        // the pre-update display, so the eligibility check alone,
+        // which only reads the detail-derived state, is not enough.
+        if (sharedProhibitsNewApproval()) return false;
         if (!eligibilityRef) return true;
         const now = eligibilityRef.current;
         return Boolean(
@@ -1922,6 +1984,13 @@ export function useApprovalRecovery(
       },
     });
     if (!stamped) {
+      if (eligibilityLostAtSave && sharedProhibitsNewApproval()) {
+        // The shared prohibiting outcome stands (it was applied by the
+        // subscription, or reconcile adopts it now): end the tap
+        // without overwriting its message and without sending.
+        reconcileSharedBeforeSend();
+        return;
+      }
       if (eligibilityLostAtSave) {
         // Round 8, items 9-C/11: an eligibility-loss abort is its own
         // notice, never a replacement for a confirmed outcome's message.
@@ -1936,6 +2005,18 @@ export function useApprovalRecovery(
       const raced = loadUnconfirmedApproval(jobId);
       if (raced) {
         setRecord(raced);
+        return;
+      }
+      if (settledRefusal) {
+        // Round 9, item 9-C: this tap already settled a confirmed
+        // refusal whose reason is on screen in `message`. The fresh
+        // save's failure is a separate notice — replacing the reason
+        // with it would leave the user unable to see why the confirmed
+        // refusal happened, even though nothing new was decided.
+        if (live.current)
+          setNotice(
+            "承認の記録を保存できなかったため、新しい承認を開始できませんでした。通信状態を確認してから、もう一度お試しください。",
+          );
         return;
       }
       setMessage("承認の記録を保存できなかったため、送信しませんでした。");

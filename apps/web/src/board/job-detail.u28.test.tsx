@@ -2213,6 +2213,13 @@ describe("U-28 review round 5 (items 4-A/4-B/5/7-C/8/9)", { timeout: 30000 }, ()
     expect(mocks.approve).toHaveBeenCalledTimes(1);
     // The lock manager recovers and the user re-taps the enabled button.
     installSerialLocks();
+    // Round 9, item 10: the same-ID re-confirmation (call #2) must
+    // return the SAME definitive refusal — the server's stored result
+    // for op-1 is idempotent and cannot turn into a success on resend.
+    // Only the fresh operation_id (call #3) succeeds. (Previously call
+    // #2 was mocked as a success, so the test never verified the
+    // idempotent refusal re-confirmation it claimed to cover.)
+    mocks.approve.mockRejectedValueOnce(refusalError("acceptance_conditions_changed"));
     mocks.approve.mockResolvedValue(success);
     const button = within(bar).getByRole("button", {
       name: "✓ 承認する",

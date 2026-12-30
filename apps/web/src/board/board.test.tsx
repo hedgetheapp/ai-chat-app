@@ -8,6 +8,7 @@ import type { ConversationDetail } from "../conversation/types";
 import type { OutboxEntry } from "../lib/outbox/types";
 import { blockedQueue, confirmEmptyTail } from "./api";
 import {
+  clearUnconfirmedApproval,
   loadPendingBoardRefreshes,
   saveApprovalResolution,
   savePendingBoardRefresh,
@@ -2016,6 +2017,75 @@ it("round8 7-C: a different project's board load never discharges this project's
   }
 });
 
+it("round9 7-C: unloaded cards on ANOTHER project never discharge an unknown-project debt, and a project learned mid-load is re-checked at landing", {
+  timeout: 30000,
+}, async () => {
+  window.localStorage.clear();
+  // Project Q's board: job "j" is not on it, but its awaiting_action
+  // group DOES have unloaded cards (round 8's test zeroed them; the
+  // round-9 condition is exactly that another project also has some).
+  const qBoard = JSON.parse(JSON.stringify(board)) as typeof board;
+  qBoard.project = { ...project, id: "q" };
+  for (const col of qBoard.columns) {
+    for (const group of Object.values(col.groups)) {
+      group.cards = group.cards.filter((c) => c.card_key !== "j");
+      group.total_count = group.cards.length;
+      group.omitted_count = 0;
+      group.has_more = false;
+      group.next_cursor = null;
+    }
+    col.groups.awaiting_action = {
+      ...col.groups.awaiting_action,
+      cards: [],
+      total_count: 1,
+      omitted_count: 1,
+      has_more: true,
+    };
+    (col.groups.awaiting_action as { next_cursor: string | null }).next_cursor = "q-page-1";
+  }
+  const request = vi.fn(async (path: string) =>
+    String(path).endsWith("/board")
+      ? Response.json(qBoard)
+      : Response.json({ conversations: [], assignments: [], members: [] }),
+  );
+  vi.stubGlobal("fetch", request);
+  // The debt's target project is UNKNOWN at first: no resolution with a
+  // project_id exists for job "j" yet.
+  await savePendingBoardRefresh("j");
+  expect(loadPendingBoardRefreshes().map((d) => d.job_id)).toContain("j");
+  const qStore = new BoardStore("q");
+  const stopQ = qStore.start();
+  try {
+    await vi.waitFor(() => expect(qStore.snapshot().data).not.toBeNull());
+    // Q's first load lands (started after the debt): under round 8 the
+    // mere existence of Q's unloaded awaiting-action cards let the
+    // covered check discharge P's debt. It must survive.
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(loadPendingBoardRefreshes().map((d) => d.job_id)).toContain("j");
+    // A refresh of Q landing after a further notification changes
+    // nothing either (the settle-on-landing path is gated the same).
+    await qStore.refresh();
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(loadPendingBoardRefreshes().map((d) => d.job_id)).toContain("j");
+    // While a Q load is conceptually "the latest landed load", the
+    // debt's project becomes known: it is P, not Q. Re-evaluation at
+    // the next notification must still not discharge it on Q.
+    await saveUnconfirmedApproval({
+      job_id: "j",
+      operation_id: "op-j",
+      approval_source: "job_detail",
+      project_id: "p",
+    });
+    await saveApprovalResolution("j", "op-j", "success");
+    await clearUnconfirmedApproval("j", "op-j");
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(loadPendingBoardRefreshes().map((d) => d.job_id)).toContain("j");
+  } finally {
+    stopQ();
+    window.localStorage.clear();
+  }
+});
+
 it("round4 7-A: a board load started before a success does not discharge its debt on arrival", {
   timeout: 30000,
 }, async () => {
@@ -2427,6 +2497,23 @@ it("round7 7-C: a debt for an unloaded card triggers a refresh, retries after fa
     return Response.json(boardWithoutJ);
   });
   vi.stubGlobal("fetch", request);
+  // Round 9, item 7-C setup change: the debt's target project is
+  // KNOWN (p, via the shared resolution) in this scenario, published
+  // before the board starts (so the board's first load already covers
+  // the resolution itself and no extra refresh is owed for it). Round
+  // 9 forbids discharging a project-UNKNOWN debt on the strength of
+  // unloaded cards alone — another project's board must never erase
+  // it — so the round-7 flow (trigger, retry after failure, discharge
+  // on landing) is now exercised with the project established, which
+  // is the condition under which this board provably covers the debt.
+  await saveUnconfirmedApproval({
+    job_id: "j-unloaded",
+    operation_id: "op-unloaded",
+    approval_source: "job_detail",
+    project_id: "p",
+  });
+  await saveApprovalResolution("j-unloaded", "op-unloaded", "success");
+  await clearUnconfirmedApproval("j-unloaded", "op-unloaded");
   const store = new BoardStore("p");
   const stop = store.start();
   try {

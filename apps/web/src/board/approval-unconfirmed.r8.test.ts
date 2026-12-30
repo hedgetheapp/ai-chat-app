@@ -163,6 +163,10 @@ describe("round 8, item 4-B: publication ownership and first-publish durability"
         // this tab's slot write is in flight: the entry becomes a
         // confirmed entry owned by that other publication (different
         // ownership token), then this tab's slot write fails.
+        // Round 9: this tab's in-flight entry now lives on its own
+        // staging key, so the other tab's completion is modelled by
+        // writing ITS confirmed entry on the entry key directly (an
+        // older build's pending row there is completed in place).
         const entryKey = `${ENTRY_PREFIX}job-1:op-1`;
         const raw = window.localStorage.getItem(entryKey);
         if (raw) {
@@ -170,6 +174,20 @@ describe("round 8, item 4-B: publication ownership and first-publish durability"
           delete row.pending;
           row.pub_token = "other-tab-token";
           original.call(this, entryKey, JSON.stringify(row));
+        } else {
+          original.call(
+            this,
+            entryKey,
+            JSON.stringify({
+              job_id: "job-1",
+              operation_id: "op-1",
+              resolution: "success",
+              at: Date.now(),
+              seq: 50,
+              record_seq: 1,
+              pub_token: "other-tab-token",
+            }),
+          );
         }
         throw new Error("quota");
       }

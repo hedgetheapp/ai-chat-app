@@ -713,9 +713,33 @@ export class BoardStore {
           : (arrival ? arrival.startedAt : this.coveredAt) >= debt.at;
       const key = `${debt.job_id}:${debt.seq ?? debt.at}`;
       if (covered) {
-        // Only a covering load discharges the debt. A store that merely
-        // observed it leaves it in place for other boards (item 7-C).
-        clearPendingBoardRefresh(debt.job_id);
+        // Round 9, item 7-C: "covered" by a load of THIS board is not
+        // enough on its own — the load must cover the debt's TARGET
+        // project. When the target project is known (from the shared
+        // resolution), only this board's loads count if it IS that
+        // project; a different project's board — even one that also has
+        // unloaded awaiting-action cards — never discharges the debt.
+        // When the project is still unknown, discharge requires proof
+        // the job belongs to this board at all: its card is among this
+        // board's loaded cards (head data or the arriving page). An
+        // unknown-project debt may still TRIGGER a refresh above (the
+        // job might sit on an unloaded page here), but triggering is
+        // not discharging: the trigger mark is dropped without clearing
+        // so settleAfterLandedLoad cannot erase it either, and a later
+        // notification — e.g. the one carrying the project backfill —
+        // re-evaluates it.
+        const addressed = loadAllApprovalResolutions().find((r) => r.job_id === debt.job_id);
+        const dischargeable =
+          jobs.has(debt.job_id) || !!arrival
+            ? true
+            : addressed?.project_id
+              ? addressed.project_id === this.project
+              : false;
+        if (dischargeable) {
+          // Only a covering load discharges the debt. A store that merely
+          // observed it leaves it in place for other boards (item 7-C).
+          clearPendingBoardRefresh(debt.job_id);
+        }
         this.triggeredDebts.delete(key);
         continue;
       }
@@ -755,7 +779,21 @@ export class BoardStore {
     for (const [key, observedLoads] of this.triggeredDebts) {
       if (observedLoads < this.loadsStarted) {
         const jobId = key.slice(0, key.lastIndexOf(":"));
-        clearPendingBoardRefresh(jobId);
+        // Round 9, item 7-C: landing alone never discharges a debt.
+        // Re-check coverage at landing time — the target project may
+        // have become known WHILE the load was in flight (a shared
+        // resolution backfilled with its project_id): a known project
+        // discharges only on its own project's board; an unknown one
+        // only when the job's card is among this board's loaded cards.
+        const addressed = loadAllApprovalResolutions().find((r) => r.job_id === jobId);
+        const data = this.state.data;
+        const onThisBoard =
+          data !== null &&
+          cardsOf(data).some((card) => card.card_type === "job" && card.card_key === jobId);
+        const dischargeable = addressed?.project_id
+          ? addressed.project_id === this.project
+          : onThisBoard;
+        if (dischargeable) clearPendingBoardRefresh(jobId);
         this.triggeredDebts.delete(key);
       }
     }
