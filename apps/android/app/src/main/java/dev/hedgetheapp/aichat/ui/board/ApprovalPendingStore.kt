@@ -764,7 +764,8 @@ internal class FileApprovalPendingStore(
      * any more — a deletion that was attempted but failed, or a channel
      * that cannot be read, is NOT gone.
      */
-    private fun commitChannelsGone(jobId: String, operationId: String): Boolean {
+    /** The two file channels (.committed / .recovery) only. */
+    private fun commitFilesGone(jobId: String, operationId: String): Boolean {
         when (val c = readCommittedResult(jobId)) {
             is ReadResult.Ok -> if (c.value == operationId) return false
             ReadResult.Failed -> return false
@@ -775,6 +776,11 @@ internal class FileApprovalPendingStore(
             ReadResult.Failed -> return false
             ReadResult.Absent -> Unit
         }
+        return true
+    }
+
+    private fun commitChannelsGone(jobId: String, operationId: String): Boolean {
+        if (!commitFilesGone(jobId, operationId)) return false
         // Mandatory 13-3 (round 14): the C: marker is a commit channel
         // too. Round 13 checked only .committed/.recovery, so a
         // surviving complete C:<op> passed as "gone" and the caller
@@ -2289,6 +2295,16 @@ internal class FileApprovalPendingStore(
         // in place.
         val unsentWritten = writeFailedMarker(record) || writeFailedMarkerDirect(record)
         deleteCommittedEvidence(jobId, op)
+        // Round 14 (mandatory 13, regression fix): a VERIFIED F:
+        // publication is itself the proof that the marker now holds
+        // the unsent record — a marker RE-READ that fails afterwards
+        // (or still shows the pre-write C: through a stale read) must
+        // not escalate the chain into overwriting that healthy F: with
+        // S:. So when the F: write verified and the two file channels
+        // are gone, the chain is done whatever the marker re-read says.
+        // (The C:-inclusive commitChannelsGone below still governs the
+        // cases where the F: write did NOT verify — mandatory 13-3.)
+        if (unsentWritten && commitFilesGone(jobId, op)) return
         if (commitChannelsGone(jobId, op)) {
             if (unsentWritten) return
             when (val markerNow = readFailedMarker(jobId)) {

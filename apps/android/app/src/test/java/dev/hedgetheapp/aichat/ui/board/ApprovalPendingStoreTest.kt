@@ -3512,11 +3512,13 @@ class ApprovalPendingStoreTest {
             deleteOp = { f -> if (f == mainPath) false else f.delete() })
         val record = PendingApproval("job1", "opA", "doc1", 3)
         assertFalse(s.save(record))
+        // The chain escalated the marker to S: (checked BEFORE the
+        // load below, whose settled cleanup legitimately removes it).
+        assertEquals("S:opA", File(mainPath.path + ".failed").readBytes().decodeToString())
         val loaded = store(dir).load("job1")
         assertTrue("failed save must never load Present, was $loaded",
             loaded !is PendingApprovalLoad.Present)
         assertEquals(PendingApprovalLoad.None, loaded)
-        assertEquals("S:opA", File(mainPath.path + ".failed").readBytes().decodeToString())
     }
 
     @Test fun restrictionSaveAbortedWhenMarkRestrictedRefusesForOtherOperation() {
