@@ -1391,7 +1391,12 @@ class BoardHolderTest {
                 deleteOp = { f ->
                     when {
                         f.path.endsWith(".committed") -> false
-                        f.path == mainPath.path -> {
+                        // The staged body-deletion failures count
+                        // only B's own save (post-mismatch): A's
+                        // FailedUnsent cleanup at this holder's
+                        // opening deletes A's body through the same
+                        // seam and must not consume the staging.
+                        f.path == mainPath.path && mismatchPublished -> {
                             bodyDeleteAttempts++
                             if (bodyDeleteAttempts <= 3) false
                             else {
