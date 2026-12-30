@@ -454,6 +454,47 @@ class BoardHolderTest {
         }
     }
 
+    @Test fun failedSaveWithStuckCommitAndSettledFailureSendsNothingAndReopenDoesNotAutoSend() {
+        // Mandatories 13/21 (round 14), holder level — the review's
+        // exact remaining combination: .recovery write fails,
+        // .committed deletion fails, S: escalation write fails, and
+        // the marker/body writes recover afterwards (the round-13
+        // outer F: re-creation would have succeeded). The failed save
+        // must stay unsendable: POST count stays 0 across reopening
+        // the detail with a fresh holder.
+        val dir = java.io.File(System.getProperty("java.io.tmpdir"),
+            "u28-r14-" + System.nanoTime()).apply { mkdirs() }
+        try {
+            val fileStore = FileApprovalPendingStore(dir, "scope",
+                markerWriteOp = { f, bytes ->
+                    when {
+                        f.path.endsWith(".recovery") -> false
+                        String(bytes, Charsets.UTF_8).startsWith("S:") -> false
+                        else -> {
+                            val t = java.io.File(f.path + ".tmp")
+                            t.writeBytes(bytes); t.renameTo(f)
+                        }
+                    }
+                },
+                deleteOp = { f ->
+                    if (f.path.endsWith(".committed")) false else f.delete()
+                })
+            val f = ApproveFixture(fileStore)
+            val h = f.holder()
+            h.approve()
+            assertTrue("save failed, so nothing may be sent", f.approveCalls.isEmpty())
+            assertTrue(h.flow.value.approvalNotice!!.contains("保存できなかった"))
+            assertTrue("the failed save must not load as sendable, was ${fileStore.load("j")}",
+                fileStore.load("j") !is PendingApprovalLoad.Present)
+            val reopened = f.holder()
+            assertTrue("reopen must not auto-send a failed save", f.approveCalls.isEmpty())
+            assertFalse(reopened.flow.value.approvalPending &&
+                reopened.flow.value.approved)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
     @Test fun holderDoesNotCallMarkRestrictedWhenReloadShowsDifferentOperation() {
         // Optional 1 (round 13): the store-level refusal of the
         // alternative restriction save is also verified through the
