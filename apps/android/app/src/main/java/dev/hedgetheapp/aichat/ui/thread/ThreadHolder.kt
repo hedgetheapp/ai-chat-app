@@ -66,6 +66,22 @@ internal object ThreadRules {
     }
 }
 
+
+// U-34: a thread quote source is the root message or an already-loaded reply.
+// Never fetch or guess a missing source (same rule as the main conversation).
+internal fun threadQuoteSource(root: Message?, replies: List<Message>, id: String?): Message? {
+    val target = id?.takeIf { it.isNotBlank() } ?: return null
+    if (root != null && root.id == target) return root
+    return replies.firstOrNull { it.id == target }
+}
+
+internal fun ThreadState.selectQuoteSource(id: String): ThreadState? =
+    threadQuoteSource(root, replies, id)?.let { copy(quote = it) }
+
+// Reverse-layout thread list has no auxiliary tail item: the index is direct.
+internal fun threadQuoteJumpIndex(ordered: List<Message>, id: String): Int? =
+    ordered.indexOfFirst { it.id == id }.takeIf { it >= 0 }
+
 internal data class ThreadState(
     val root: Message? = null, val replies: List<Message> = emptyList(),
     val threadId: String? = null, val members: List<ThreadMember> = emptyList(),
@@ -78,6 +94,9 @@ internal data class ThreadState(
     val paging: Boolean = false, val sending: Boolean = false, val failure: String? = null,
     val sendNotice: String? = null,
     val syncCursor: Long = 0L, val historyEpoch: Long = 0L, val resetFor: String? = null,
+    // U-34: quote selected in this thread (a reply or the root message). In-memory
+    // only; thread drafts persist text/recipients, never the quote snapshot.
+    val quote: Message? = null,
     // Presentation only; never use these records as eligible send recipients.
     val displayMembers: Map<String, Member> = emptyMap(),
     val replyRelations: Map<String, ReplyRelation> = emptyMap(),
@@ -417,6 +436,12 @@ internal class ThreadHolder(
         acceptOtherScreenClear()
         if (text != before) editDraft(s.copy(draft = text))
     }
+    fun selectQuote(id: String) {
+        if (run == null) return
+        s.selectQuoteSource(id)?.let { mutable.value = it }
+    }
+    fun clearQuote() { if (s.quote != null) mutable.value = s.copy(quote = null) }
+
     fun choose(id: String) {
         acceptOtherScreenClear()
         if (run != null) s.toggleDraftRecipient(id)?.let(::editDraft)
@@ -430,6 +455,11 @@ internal class ThreadHolder(
         acceptOtherScreenClear()
         val snap = s
         if (run == null || !snap.canSend) return
+        // U-34: never enqueue a quote whose source is no longer loaded in this thread.
+        if (snap.quote != null && threadQuoteSource(snap.root, snap.replies, snap.quote.id) == null) {
+            mutable.value = s.copy(sendNotice = "引用元を読み込むか、引用を解除してから送信してください")
+            return
+        }
         val id = snap.threadId ?: return
         val version = drafts?.version
         val atSend = draftEdits.count
@@ -447,7 +477,8 @@ internal class ThreadHolder(
                     return@launch
                 }
                 val outcome = snap.enqueueDraft(drafts, version, unchanged = { draftEdits.count == atSend }) { text, targets ->
-                    services.outboxEngine.enqueue(id, NewMessageDraft(contentMd = text, recipientMemberIds = targets))
+                    services.outboxEngine.enqueue(id, NewMessageDraft(contentMd = text,
+                        recipientMemberIds = targets, quoteMessageId = snap.quote?.id))
                     accepted = true
                 }
                 if (outcome == null) {
@@ -460,6 +491,7 @@ internal class ThreadHolder(
                 val otherWon = sameEdit && version != null && cleared == null
                 if (otherWon) conflict = true
                 mutable.value = s.copy(sending = false, draft = if (sameEdit) "" else s.draft,
+                    quote = if (sameEdit) null else s.quote,
                     sendNotice = if (otherWon) "送信箱に追加しました。別の下書きは消去していません。画面を開き直してください"
                     else "送信箱に追加しました")
                 if (cleared != null && !cleared.written.await() && drafts?.isCurrent(cleared) == true) {

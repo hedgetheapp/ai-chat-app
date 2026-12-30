@@ -19,8 +19,6 @@ import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.awaitEachGesture
-import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -36,10 +34,6 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.hapticfeedback.HapticFeedbackType
-import androidx.compose.ui.input.pointer.PointerType
-import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -79,9 +73,6 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.encodeToJsonElement
-import kotlin.math.abs
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
@@ -297,7 +288,7 @@ internal fun ConversationScreenActions(
                         { panel = ActionPanel(message.id) },
                         arrivals[message.id], reduced,
                         quote = quote, quoteColor = palette(quote?.memberId?.let(members::get)?.theme_color).name,
-                        onQuoteJump = requestJump, onQuoteReply = routeQuoteReply,
+                        onQuoteJump = requestJump,
                         onNoteOpen = { services.noteOpenRequest.value = it },
                         flash = if (flashing?.id == message.id) flashAlpha.value else 0f,
                         proposalContent = proposal?.let { parsed ->
@@ -446,7 +437,7 @@ internal fun ConversationScreenActions(
 }
 
 @Composable
-private fun QuotePreviewBar(quote: QuotePresentation?, color: Color, reduced: Boolean,
+internal fun QuotePreviewBar(quote: QuotePresentation?, color: Color, reduced: Boolean,
     editable: Boolean, clear: () -> Unit) {
     // Retain the *visual* content through the 100ms exit. The holder has already cleared the quote.
     var previous by remember { mutableStateOf<Pair<QuotePresentation, Color>?>(null) }
@@ -470,7 +461,7 @@ private fun QuotePreviewBar(quote: QuotePresentation?, color: Color, reduced: Bo
 }
 
 @Composable
-private fun QuoteCard(quote: QuotePresentation, lineColor: Color, preview: Boolean,
+internal fun QuoteCard(quote: QuotePresentation, lineColor: Color, preview: Boolean,
     modifier: Modifier = Modifier, clearEnabled: Boolean = false, clear: () -> Unit = {}, jump: () -> Unit = {}) {
     // Unavailable source still has a block, but no click action and no fabricated speaker/body.
     val action = if (!preview && quote.loaded) Modifier.clickable(role = Role.Button,
@@ -739,66 +730,12 @@ private val selfShape = RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp, bot
 private val memberShape = RoundedCornerShape(topStart = 4.dp, topEnd = 16.dp, bottomEnd = 16.dp, bottomStart = 16.dp)
 
 @Composable
-private fun Modifier.quickQuoteSwipe(id: String, reduced: Boolean, onQuoteReply: (String) -> Unit): Modifier {
-    val latestQuote by rememberUpdatedState(onQuoteReply)
-    val latestHaptics by rememberUpdatedState(LocalHapticFeedback.current)
-    val latestReduced by rememberUpdatedState(reduced)
-    var offsetPx by remember(id) { mutableFloatStateOf(0f) }
-
-    // Keep pointer coordinates outside the translated layer so the full down-to-current
-    // distance includes touch slop and stays independent of row motion.
-    return pointerInput(id) {
-        val threshold = 48.dp.toPx()
-        val limit = 72.dp.toPx()
-        coroutineScope {
-            var reset: Job? = null
-            try {
-                awaitEachGesture {
-                    val down = awaitFirstDown(requireUnconsumed = false)
-                    var dragging = false
-                    var fired = false
-                    while (true) {
-                        val change = awaitPointerEvent().changes.singleOrNull() ?: break
-                        if (change.id != down.id || !change.pressed || change.isConsumed) break
-                        val delta = change.position - down.position
-                        if (!dragging) {
-                            if (delta.getDistance() <= viewConfiguration.touchSlop) continue
-                            if (delta.x <= abs(delta.y)) break
-                            reset?.cancel()
-                            dragging = true
-                        }
-                        change.consume()
-                        offsetPx = delta.x.coerceIn(0f, limit)
-                        if (!fired && delta.x >= threshold) {
-                            fired = true
-                            if (down.type == PointerType.Touch) {
-                                latestHaptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                            }
-                            latestQuote(id)
-                        }
-                    }
-                    if (dragging && offsetPx > 0f) {
-                        if (latestReduced) offsetPx = 0f
-                        else reset = launch {
-                            val spec = tween<Float>(ChatMotion.CloseMillis, easing = ChatMotion.Easing)
-                            animate(offsetPx, 0f, animationSpec = spec) { value, _ -> offsetPx = value }
-                        }
-                    }
-                }
-            } finally {
-                offsetPx = 0f
-            }
-        }
-    }.graphicsLayer { translationX = offsetPx }
-}
-
-@Composable
 private fun BubbleRow(message: Message, meta: RowMeta, member: Member?, continuation: Boolean,
     entry: ThreadEntry, onOpenThread: (String) -> Unit,
     highlighted: Boolean, openActions: () -> Unit,
     arrival: AgentArrival? = null, reduced: Boolean = true,
     quote: QuotePresentation?, quoteColor: Color, onQuoteJump: (String) -> Unit,
-    onQuoteReply: (String) -> Unit, onNoteOpen: (String) -> Unit, flash: Float = 0f,
+    onNoteOpen: (String) -> Unit, flash: Float = 0f,
     proposalContent: (@Composable () -> Unit)? = null) {
     val ink = palette(member?.theme_color)
     val name = member?.name?.takeIf { it.isNotBlank() }
@@ -811,8 +748,7 @@ private fun BubbleRow(message: Message, meta: RowMeta, member: Member?, continua
         flash > 0f -> Color(0xFFE8F0FE).copy(alpha = flash.coerceIn(0f, 1f))
         else -> Color.Transparent
     }
-    BoxWithConstraints(Modifier.fillMaxWidth().quickQuoteSwipe(message.id, reduced, onQuoteReply)
-        .then(entrance).background(emphasis)) {
+    BoxWithConstraints(Modifier.fillMaxWidth().then(entrance).background(emphasis)) {
         val cap = maxWidth * 0.82f
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top) {
             if (!meta.self) {

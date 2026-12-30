@@ -1,6 +1,9 @@
 package dev.hedgetheapp.aichat.ui.thread
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.background
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.foundation.layout.*
@@ -16,6 +19,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -32,13 +36,25 @@ import dev.hedgetheapp.aichat.core.model.Message
 import dev.hedgetheapp.aichat.core.network.ApiResult
 import dev.hedgetheapp.aichat.ui.composer.Composer
 import dev.hedgetheapp.aichat.ui.composer.ComposerRecipient
+import dev.hedgetheapp.aichat.ui.conversation.ActionPanel
 import dev.hedgetheapp.aichat.ui.conversation.Member
+import dev.hedgetheapp.aichat.ui.conversation.MessageAction
+import dev.hedgetheapp.aichat.ui.conversation.MessageActionSheet
+import dev.hedgetheapp.aichat.ui.conversation.QuoteCard
+import dev.hedgetheapp.aichat.ui.conversation.QuotePresentation
+import dev.hedgetheapp.aichat.ui.conversation.QuotePreviewBar
+import dev.hedgetheapp.aichat.ui.conversation.bubbleHold
+import dev.hedgetheapp.aichat.ui.conversation.copyWholeMessage
+import dev.hedgetheapp.aichat.ui.conversation.nextPanel
+import dev.hedgetheapp.aichat.ui.conversation.quotePresentation
 import dev.hedgetheapp.aichat.ui.conversation.MemberColor
 import dev.hedgetheapp.aichat.ui.conversation.MessageBody
 import dev.hedgetheapp.aichat.ui.conversation.confirmationBinding
 import dev.hedgetheapp.aichat.ui.notes.NoteCandidate
 import dev.hedgetheapp.aichat.ui.session.AppServices
 import dev.hedgetheapp.aichat.ui.theme.ChatColor
+import dev.hedgetheapp.aichat.ui.theme.ChatMotion
+import dev.hedgetheapp.aichat.ui.theme.rememberReduceMotionEnabled
 import java.text.BreakIterator
 import java.time.DateTimeException
 import java.time.LocalDate
@@ -46,6 +62,7 @@ import java.time.OffsetDateTime
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collect
 
 internal val LocalThreadBackIntercept = staticCompositionLocalOf<() -> Boolean> { { false } }
@@ -104,6 +121,25 @@ fun ThreadScreen(
                 }
             }
         }
+        val reduced = rememberReduceMotionEnabled()
+        val memberNames = remember(state.members, state.displayMembers) {
+            state.members.associate { it.id to it.name } + state.displayMembers.mapValues { it.value.name }
+        }
+        // U-34: long-press action panel, shared with the main conversation.
+        var panel by remember { mutableStateOf<ActionPanel?>(null) }
+        val panelTarget = panel?.let { threadQuoteSource(state.root, state.replies, it.id) }
+        LaunchedEffect(panel, panelTarget) { if (panel != null && panelTarget == null) panel = null }
+        // U-34: quote jump + 600ms flash highlight, same as the main conversation.
+        var jumpSerial by remember { mutableStateOf(0L) }
+        var jump by remember { mutableStateOf<Pair<String, Long>?>(null) }
+        var flashing by remember { mutableStateOf<Pair<String, Long>?>(null) }
+        val flashAlpha = remember { Animatable(0f) }
+        val requestJump: (String) -> Unit = { id ->
+            if (threadQuoteSource(holder.state.value.root, holder.state.value.replies, id) != null) {
+                jumpSerial += 1
+                jump = id to jumpSerial
+            }
+        }
         val active = state.members.filterNot { it.archived }
         val threadMembers = remember(state.members) { state.members.associateBy { it.id } }
         val replies = state.replies
@@ -157,6 +193,37 @@ fun ThreadScreen(
                 } finally { automatic = false }
             }
         }
+        val latestOrdered by rememberUpdatedState(ordered)
+        val latestReduced by rememberUpdatedState(reduced)
+        LaunchedEffect(jump) {
+            val request = jump ?: return@LaunchedEffect
+            flashing = null
+            flashAlpha.snapTo(0f)
+            var reached = holder.state.value.root?.id == request.first
+            if (!reached) {
+                for (attempt in 0..1) {
+                    val index = threadQuoteJumpIndex(latestOrdered, request.first) ?: break
+                    if (index >= list.layoutInfo.totalItemsCount) {
+                        withFrameNanos { }
+                        continue
+                    }
+                    if (latestReduced) list.scrollToItem(index) else list.animateScrollToItem(index)
+                    reached = list.layoutInfo.visibleItemsInfo.any { it.key == "message:" + request.first }
+                    if (reached) break
+                }
+            }
+            if (reached && threadQuoteSource(holder.state.value.root,
+                    holder.state.value.replies, request.first) != null) {
+                flashing = request
+                flashAlpha.snapTo(1f)
+                try {
+                    if (latestReduced) delay(600L) else flashAlpha.animateTo(0f,
+                        tween(600, easing = ChatMotion.Easing))
+                } finally {
+                    if (flashing == request) flashing = null
+                }
+            }
+        }
         Column(Modifier.fillMaxSize().imePadding()) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 TextButton(onClick = onBack) { Text("戻る") }
@@ -171,10 +238,13 @@ fun ThreadScreen(
                     root.content_md)
                 Surface(
                     onClick = { expanded = true },
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)
+                        .bubbleHold(root.id) { panel = ActionPanel(root.id) },
                     shape = RoundedCornerShape(10.dp),
                     border = BorderStroke(1.dp, ChatColor.Border),
-                    color = ChatColor.Chrome, contentColor = ChatColor.Foreground,
+                    color = if (flashing?.first == root.id)
+                        Color(0xFFE8F0FE).copy(alpha = flashAlpha.value) else ChatColor.Chrome,
+                    contentColor = ChatColor.Foreground,
                 ) {
                     Column(Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
                         verticalArrangement = Arrangement.spacedBy(3.dp)) {
@@ -216,8 +286,17 @@ fun ThreadScreen(
                         } else if (older != null) {
                             Spacer(Modifier.height(if (continuation) 6.dp else 12.dp))
                         }
+                        val replyQuote = message.quote_message_id?.let { qid ->
+                            quotePresentation(qid,
+                                threadQuoteSource(state.root, state.replies, qid), memberNames)
+                        }
                         Reply(message, here, here.memberId?.let(state.displayMembers::get),
                             here.memberId?.let(threadMembers::get)?.name, continuation,
+                            openActions = { panel = ActionPanel(message.id) },
+                            quote = replyQuote,
+                            quoteColor = palette(replyQuote?.memberId?.let(state.displayMembers::get)?.theme_color).name,
+                            onQuoteJump = requestJump,
+                            flash = if (flashing?.first == message.id) flashAlpha.value else 0f,
                             onNoteOpen = { services.noteOpenRequest.value = it })
                     }
                 }
@@ -236,6 +315,7 @@ fun ThreadScreen(
                 Text("起点メンバーを特定できないか、送信不可のため送信できません",
                     color = MaterialTheme.colorScheme.error)
             }
+            val quotePreview = state.quote?.let { quotePresentation(it.id, it, memberNames) }
             Composer(
                 value = state.draft, onValueChange = holder::edit, editable = true,
                 recipients = active.map { ComposerRecipient(it.id, it.name.ifBlank { it.id }) },
@@ -243,8 +323,36 @@ fun ThreadScreen(
                 canPick = state.canPick, onToggle = holder::choose, onSelectAll = holder::chooseAll,
                 sendEnabled = state.canSend, sending = state.sending, onSend = holder::send,
                 modifier = Modifier.padding(horizontal = 12.dp),
+                quotePreview = {
+                    QuotePreviewBar(quotePreview,
+                        palette(quotePreview?.memberId?.let(state.displayMembers::get)?.theme_color).name,
+                        reduced, true, holder::clearQuote)
+                },
                 noteCandidates = noteCandidates,
             )
+        }
+        // U-34: the same long-press action sheet as the main conversation,
+        // minus the "start a thread" action (already inside a thread).
+        val shownPanel = panel
+        if (shownPanel != null && panelTarget != null) {
+            val context = LocalContext.current
+            key(shownPanel.id, shownPanel.selecting) {
+                MessageActionSheet(shownPanel.selecting, panelTarget.content_md,
+                    dismiss = { if (panel == shownPanel) panel = null },
+                    choose = choose@{ action ->
+                        if (panel != shownPanel) return@choose
+                        val current = threadQuoteSource(holder.state.value.root,
+                            holder.state.value.replies, shownPanel.id)
+                        if (current == null) { panel = null; return@choose }
+                        panel = nextPanel(shownPanel, action)
+                        when (action) {
+                            MessageAction.Quote -> holder.selectQuote(current.id)
+                            MessageAction.Copy -> copyWholeMessage(context, current.content_md)
+                            else -> Unit
+                        }
+                    },
+                    actions = listOf(MessageAction.Quote, MessageAction.Copy, MessageAction.Select))
+            }
         }
     }
 }
@@ -316,10 +424,15 @@ private val memberShape = RoundedCornerShape(topStart = 4.dp, topEnd = 14.dp, bo
 
 @Composable
 private fun Reply(message: Message, meta: RowMeta, member: Member?, threadName: String?, continuation: Boolean,
+    openActions: () -> Unit,
+    quote: QuotePresentation?, quoteColor: Color,
+    onQuoteJump: (String) -> Unit, flash: Float = 0f,
     onNoteOpen: (String) -> Unit) {
     val ink = palette(member?.theme_color)
     val name = member?.name?.takeIf { it.isNotBlank() } ?: threadName?.takeIf { it.isNotBlank() }
-    BoxWithConstraints(Modifier.fillMaxWidth()) {
+    val emphasis = if (flash > 0f) Color(0xFFE8F0FE).copy(alpha = flash.coerceIn(0f, 1f))
+        else Color.Transparent
+    BoxWithConstraints(Modifier.fillMaxWidth().background(emphasis)) {
         val cap = maxWidth * 0.82f
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top) {
             if (!meta.self) {
@@ -345,7 +458,8 @@ private fun Reply(message: Message, meta: RowMeta, member: Member?, threadName: 
                     }
                     // Non-weighted clock and gaps are measured first; never sacrifice them for wide code.
                     Box(Modifier.weight(1f, fill = false)) {
-                        BubbleSurface(message.content_md, meta.self, ink, cap, onNoteOpen)
+                        BubbleSurface(message.id, message.content_md, meta.self, ink, cap,
+                            openActions, quote, quoteColor, onQuoteJump, onNoteOpen)
                     }
                     if (!meta.self && meta.time != null) {
                         Spacer(Modifier.width(7.dp))
@@ -379,10 +493,18 @@ private fun ClockLabel(time: String) {
 }
 
 @Composable
-private fun BubbleSurface(body: String, self: Boolean, ink: Ink, cap: Dp, onNoteOpen: (String) -> Unit) {
-    Surface(modifier = Modifier.widthIn(max = cap), shape = if (self) selfShape else memberShape,
+private fun BubbleSurface(id: String, body: String, self: Boolean, ink: Ink, cap: Dp,
+    openActions: () -> Unit,
+    quote: QuotePresentation?, quoteColor: Color,
+    onQuoteJump: (String) -> Unit, onNoteOpen: (String) -> Unit) {
+    Surface(modifier = Modifier.widthIn(max = cap).bubbleHold(id, openActions),
+        shape = if (self) selfShape else memberShape,
         color = if (self) ChatColor.SelfMessageBg else ink.bubble, contentColor = ChatColor.Foreground) {
-        Box(Modifier.padding(horizontal = 11.dp, vertical = 7.dp)) {
+        Column(Modifier.padding(horizontal = 11.dp, vertical = 7.dp)) {
+            if (quote != null) {
+                QuoteCard(quote, quoteColor, preview = false, jump = { onQuoteJump(quote.id) })
+                Spacer(Modifier.height(6.dp))
+            }
             MessageBody(body, onNoteOpen)
         }
     }

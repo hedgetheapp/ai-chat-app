@@ -3,6 +3,7 @@ package dev.hedgetheapp.aichat.ui.frame
 import dev.hedgetheapp.aichat.core.model.Conversation
 import dev.hedgetheapp.aichat.core.model.ProjectSummary
 import dev.hedgetheapp.aichat.ui.AppDestination
+import dev.hedgetheapp.aichat.ui.theme.ChatMotion
 
 internal enum class FrameTab(val label: String) {
     Conversation("会話"), Tasks("タスク"), Board("ボード"), Notes("ノート"),
@@ -16,6 +17,14 @@ internal fun tabFor(d: AppDestination?): FrameTab? = when (d) {
     AppDestination.Settings, is AppDestination.SettingsDetail, AppDestination.Outbox,
     is AppDestination.Thread, AppDestination.ThreadIndex -> null
 }
+
+// U-35: the drawer exists only on the four top screens (bottom tab visible).
+// Child screens and full-screen sheets show a back arrow instead.
+internal fun drawerAvailable(d: AppDestination?): Boolean = tabFor(d) != null
+
+// U-35 / M-01: drawer animation durations (open 180ms / close 140ms).
+internal fun drawerMillis(opening: Boolean): Int =
+    if (opening) ChatMotion.OpenMillis else ChatMotion.CloseMillis
 
 internal fun settingsDepth(d: AppDestination?): Int = when (d) {
     AppDestination.Settings -> 1
@@ -67,6 +76,9 @@ internal data class FrameNavigation(
     }
 
     fun back(): FrameNavigation = when (destination) {
+        // U-35: the frame back arrow on thread child screens returns to the parent chat.
+        is AppDestination.Thread, AppDestination.ThreadIndex ->
+            conversationId?.let { visit(AppDestination.Conversation(it)) } ?: this
         is AppDestination.SettingsDetail, AppDestination.Outbox -> visit(AppDestination.Settings)
         AppDestination.Settings -> visit(returnFromSettings ?: conversationId?.let { AppDestination.Conversation(it) })
         else -> this
