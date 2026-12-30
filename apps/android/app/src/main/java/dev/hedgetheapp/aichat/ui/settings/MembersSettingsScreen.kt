@@ -201,9 +201,88 @@ internal class ArchiveVerificationTracker {
         needsMemberRefresh = false
     }
 
+    // 本体取得の世代（必須29）。確認ダイアログを閉じても Holder 側の取得は
+    // 継続するため、前回の確認操作で開始した本体取得の旧応答が、開き直した
+    // 今回の確認を完了させてしまわないよう、取得ごとに世代を持たせる。
+    private var memberFetchGeneration = 0L
+
+    /** 本体取得の開始を記録し、その取得専用の世代トークンを返す。 */
+    fun beginMemberFetch(): Long = ++memberFetchGeneration
+
+    /** 進行中の本体取得をすべて失効させる（確認ダイアログを閉じた時に呼ぶ）。 */
+    fun invalidateMemberFetches() {
+        memberFetchGeneration++
+    }
+
+    fun isMemberFetchCurrent(token: Long): Boolean = token == memberFetchGeneration
+
+    /**
+     * 停止操作の直前にジョブが通常完了していた等、メンバー本体の版が進んだ
+     * ことが判明した（必須31）。対象ジョブが保護ジョブ一覧から消えても本体は
+     * 古い版のままなので、確認済み状態を解除して本体を取り直す対象にする。
+     * 実際の再取得は、保護ジョブ再取得の成功時に [onProtectionLoaded] の
+     * 継続として行われる。
+     */
+    fun onJobStatusChanged() {
+        needsMemberRefresh = true
+    }
+
     /** 本体取得に失敗した。取り直しはまだ必要（再取得で継続できる）。 */
     fun onMemberFailed() {
         needsMemberRefresh = true
+    }
+}
+
+/**
+ * メンバーごとの [ArchiveVerificationTracker] の置き場（必須20）。
+ * 編集画面（MemberEditor）の remember に置くと、一覧へ戻った時点で破棄され、
+ * 停止完了前の確認状態（pendingStopJobIds）が失われる。メンバー設定画面
+ * 全体を保持する Holder 側に置き、一覧・編集間の移動では失わない。
+ */
+internal class ArchiveVerificationStore {
+    private val trackers = mutableMapOf<String, ArchiveVerificationTracker>()
+
+    fun trackerFor(memberId: String): ArchiveVerificationTracker =
+        trackers.getOrPut(memberId) { ArchiveVerificationTracker() }
+}
+
+/**
+ * メンバー内の役割追加ダイアログの下書きの置き場（必須21）。
+ * 編集画面の remember に置くと、結果不明の後にダイアログを閉じて一覧へ
+ * 戻り再編集した時点で、役割名・説明・プロンプトが破棄される。Holder 側に
+ * 保持し、本人が明示的に破棄する（または作成が成功する）まで残す。
+ */
+internal class RoleDialogDraftState {
+    var name: String = ""
+    var description: String = ""
+    var prompt: String = ""
+
+    /** 保留について最新の一覧を確認済みか。 */
+    var observed: Boolean = false
+
+    /** 本人が明示的に破棄を選んだ時（と作成成功時）だけ呼ぶ。 */
+    fun clear() {
+        name = ""
+        description = ""
+        prompt = ""
+        observed = false
+    }
+}
+
+/**
+ * メンバーIDごとの個別取得ゲートの置き場（必須30）。
+ * Holder 全体で1個だと、別メンバーの遅延した取得開始が現在の確認の
+ * 本体取得を失効させてしまうため、メンバーごとに分ける。書き込み成功時
+ * など全体を失効させたい場合は [invalidateAll] を使う。
+ */
+internal class MemberFetchGateRegistry {
+    private val gates = mutableMapOf<String, LatestFetchGate>()
+
+    fun gateFor(memberId: String): LatestFetchGate =
+        gates.getOrPut(memberId) { LatestFetchGate() }
+
+    fun invalidateAll() {
+        gates.values.forEach { it.invalidate() }
     }
 }
 
@@ -216,10 +295,15 @@ internal fun archiveConfirmTargetName(archiveTarget: MemberDto?, member: MemberD
  * 名前・説明だけでなく、保存済みプロンプト本文まで含める。プロンプトが
  * 更新されたかどうかは本文を見比べないと判断できないため。
  */
-internal fun roleHoldComparisonLine(role: RoleDto): String =
-    "・${role.name}" +
-        if (role.description.isBlank()) "" else "（説明：${role.description}）" +
-        "／プロンプト：" + if (role.prompt.isBlank()) "（なし）" else role.prompt
+internal fun roleHoldComparisonLine(role: RoleDto): String {
+    // 説明部分とプロンプト部分は独立に組み立てる。文字列連結に if 式を直接
+    // 混ぜると、プロンプト部分まで説明の else に含まれ、説明が空の役割では
+    // プロンプトが表示されなくなる（必須21）。
+    val descriptionPart =
+        if (role.description.isBlank()) "" else "（説明：${role.description}）"
+    val promptPart = if (role.prompt.isBlank()) "（なし）" else role.prompt
+    return "・${role.name}$descriptionPart／プロンプト：$promptPart"
+}
 
 /** 役割追加ダイアログを開く時に、前回の入力を初期化してよいか（必須21）。 */
 internal fun shouldResetRoleDialog(hasRoleHold: Boolean): Boolean = !hasRoleHold
@@ -246,7 +330,19 @@ internal class MembersSettingsHolder(
     private val gate = GenerationGate()
     // 個別取得同士の反映順（必須26）。gate.snapshot() では個別取得①②に同じ
     // 番号が付いて応答逆転を区別できないため、開始ごとに新しい番号を振る。
-    private val memberFetchGate = LatestFetchGate()
+    // ゲートはメンバーIDごとに分ける。全体で1個だと、別メンバーの遅延した
+    // 取得開始が現在の確認の本体取得を失効させてしまう（必須30）。
+    private val memberFetchGates = MemberFetchGateRegistry()
+    // 非表示確認の状態（停止確認・本体の版確認）の置き場。編集画面を離れて
+    // も保持し、一覧・編集間の移動で失わない（必須20）。
+    private val archiveVerifications = ArchiveVerificationStore()
+
+    fun archiveVerification(memberId: String): ArchiveVerificationTracker =
+        archiveVerifications.trackerFor(memberId)
+
+    // 役割追加ダイアログの下書きの置き場。編集画面を離れても保持し、
+    // 明示的に破棄するまで残す（必須21）。
+    val roleDialogDraft = RoleDialogDraftState()
     // 保留の発生と取得の開始の前後関係を区別するための単調増加カウンタ（必須5）。
     private var eventSeq = 0L
 
@@ -367,7 +463,7 @@ internal class MembersSettingsHolder(
                 noteWriteResult(result, WriteHoldTarget.MEMBER)
                 // 成功した書き込みより前に開始した個別取得は古い状態なので、
                 // その結果で一覧を巻き戻さない（必須26）。
-                if (result is ApiResult.Ok) { gate.invalidate(); memberFetchGate.invalidate() }
+                if (result is ApiResult.Ok) { gate.invalidate(); memberFetchGates.invalidateAll() }
                 auth(result)
                 onResult(MemberSaveOutcome.Completed(result))
                 return@launch
@@ -392,7 +488,7 @@ internal class MembersSettingsHolder(
                     }
                     change { it.copy(saving = false) }
                     noteWriteResult(result, WriteHoldTarget.MEMBER, writeStarted = writeStarted)
-                    if (result is ApiResult.Ok) { gate.invalidate(); memberFetchGate.invalidate() }
+                    if (result is ApiResult.Ok) { gate.invalidate(); memberFetchGates.invalidateAll() }
                     auth(result)
                     onResult(MemberSaveOutcome.Completed(result))
                 }
@@ -411,7 +507,7 @@ internal class MembersSettingsHolder(
             val result = call { api.setMemberArchived(member, archived) }
             change { it.copy(saving = false) }
             noteWriteResult(result, WriteHoldTarget.MEMBER)
-            if (result is ApiResult.Ok) { gate.invalidate(); memberFetchGate.invalidate() }
+            if (result is ApiResult.Ok) { gate.invalidate(); memberFetchGates.invalidateAll() }
             auth(result)
             onResult(result)
         }
@@ -420,8 +516,10 @@ internal class MembersSettingsHolder(
     /**
      * メンバー本体だけを再取得する（個別停止の完了後に版が進むため、必須20）。
      * 全件取得と同じ世代管理に参加する：開始後に全件取得や書き込みが進んでいたら、
-     * 古い個別取得の結果で一覧の対象行を巻き戻さない（必須26）。結果自体は
-     * 呼び出し元（非表示の版照合など）へ常に返す。
+     * 古い個別取得の結果で一覧の対象行を巻き戻さない（必須26）。失効した取得の
+     * 結果は呼び出し元へも返さない（コールバック自体を実行しない）。
+     * 個別取得の失効判定はメンバーIDごとのゲートで行い、別メンバーの取得
+     * 開始では失効しない（必須30）。
      */
     fun loadMember(
         memberId: String,
@@ -429,13 +527,15 @@ internal class MembersSettingsHolder(
     ) {
         if (state.value.expired) return
         val token = gate.snapshot()
-        val fetchToken = memberFetchGate.begin()
+        val fetchGate = memberFetchGates.gateFor(memberId)
+        val fetchToken = fetchGate.begin()
         scope.launch {
             val result = call { api.member(memberId) }
-            // 後から開始した個別取得・全件取得・書き込みで失効した取得の結果は、
-            // 対象行にも呼び出し元（確認ダイアログの版照合）にも渡さない。
-            // 古い応答が後着して新しい版を巻き戻すのを防ぐ（必須26）。
-            val superseded = !memberFetchGate.isCurrent(fetchToken) || !gate.isCurrent(token)
+            // 後から開始した同じメンバーの個別取得・全件取得・書き込みで失効
+            // した取得の結果は、対象行にも呼び出し元（確認ダイアログの版照合）
+            // にも渡さない。古い応答が後着して新しい版を巻き戻すのを防ぐ
+            // （必須26）。別メンバーの取得では失効しない（必須30）。
+            val superseded = !fetchGate.isCurrent(fetchToken) || !gate.isCurrent(token)
             if (superseded) return@launch
             if (!auth(result) && result is ApiResult.Ok) {
                 val fresh = result.value
@@ -932,8 +1032,12 @@ private fun MemberEditor(
     var archiveTargetVerified by remember { mutableStateOf(false) }
     // 停止完了の確認と本体取得の継続管理（必須20・27）。停止要求を受け付けた
     // ジョブが保護ジョブ再取得で作業中でなくなったことを確認してからでないと、
-    // 本体の版を確定に使わない。
-    val archiveVerification = remember { ArchiveVerificationTracker() }
+    // 本体の版を確定に使わない。保持場所は Holder 側（メンバー別）で、編集
+    // 画面を離れて一覧に戻り再編集しても確認状態を失わない（必須20）。
+    val archiveVerification = remember {
+        openedMember?.let { holder.archiveVerification(it.id) }
+            ?: ArchiveVerificationTracker()
+    }
     var archiveMemberError by remember { mutableStateOf<String?>(null) }
     // 状態変化で取消を送信しなかった案内。対象行が再取得後の一覧から消えても
     // 表示先を失わないよう、行に紐づけない形で保持する。複数ジョブ分を
@@ -962,7 +1066,11 @@ private fun MemberEditor(
             loadArchiveProtectionRef[0]?.invoke()
             return
         }
+        val fetchToken = archiveVerification.beginMemberFetch()
         holder.loadMember(target.id) { result ->
+            // 前回の確認操作で開始した本体取得の旧応答は、今回の確認を完了
+            // させない。ダイアログを閉じた時点で失効させてある（必須29）。
+            if (!archiveVerification.isMemberFetchCurrent(fetchToken)) return@loadMember
             when (result) {
                 is ApiResult.Ok -> {
                     // 取得中に新しい停止要求を受け付けていたら、その版は
@@ -1054,6 +1162,11 @@ private fun MemberEditor(
                         archiveNotices,
                         cancelNotSentMessage(job.title, outcome.freshStatus),
                     )
+                    // ジョブが通常完了していた場合、稼働秒数加算でメンバー
+                    // 本体の版が進んでいる。確認済み状態を解除し、保護ジョブ
+                    // 再取得の成功後の継続で本体も取り直す（必須31）。
+                    archiveTargetVerified = false
+                    archiveVerification.onJobStatusChanged()
                     loadArchiveProtection()
                 }
                 is JobCancelOutcome.PreflightFailed -> {
@@ -1074,8 +1187,11 @@ private fun MemberEditor(
 
     LaunchedEffect(confirmArchive, member?.id, member?.isArchived) {
         if (!confirmArchive) {
-            // 閉じた時点で進行中の取得を失効させる。
+            // 閉じた時点で進行中の取得を失効させる。本体GETも対象に含める：
+            // 前回の本体GETの旧応答が、開き直した今回の版確認を完了させて
+            // しまわないようにする（必須29）。
             archiveProtectionGate.invalidate()
+            archiveVerification.invalidateMemberFetches()
         } else if (member != null && !member.isArchived) {
             // 開いた時点の版のまま確定しないよう、本体も取り直す（必須20）。
             // 保護ジョブ確認の成功後に本体取得へ継続する（必須27）。
@@ -1085,14 +1201,19 @@ private fun MemberEditor(
     }
 
     var showRoleDialog by remember { mutableStateOf(false) }
-    var roleDialogName by remember { mutableStateOf("") }
-    var roleDialogDescription by remember { mutableStateOf("") }
-    var roleDialogPrompt by remember { mutableStateOf("") }
+    // 下書きの正本は Holder 側（roleDialogDraft）。編集画面を離れて再編集
+    // しても、明示的に破棄するまで入力を保持する（必須21）。この画面の
+    // state は Holder の下書きで初期化し、入力のたびに同期する。
+    var roleDialogName by remember { mutableStateOf(holder.roleDialogDraft.name) }
+    var roleDialogDescription by remember {
+        mutableStateOf(holder.roleDialogDraft.description)
+    }
+    var roleDialogPrompt by remember { mutableStateOf(holder.roleDialogDraft.prompt) }
     var roleDialogError by remember { mutableStateOf<String?>(null) }
     var roleDialogBusy by remember { mutableStateOf(false) }
     // 役割の保留について最新一覧を確認済みか。一覧確認と入力破棄を分離し、
     // 破棄は本人が明示的に選んだ時だけ行う（必須21）。
-    var roleHoldObserved by remember { mutableStateOf(false) }
+    var roleHoldObserved by remember { mutableStateOf(holder.roleDialogDraft.observed) }
 
     val avatarPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         if (uri != null) {
@@ -1750,6 +1871,7 @@ private fun MemberEditor(
                                 roleDialogPrompt = ""
                                 roleDialogError = null
                                 roleHoldObserved = false
+                                holder.roleDialogDraft.clear()
                             }
                             showRoleDialog = true
                         }
@@ -2100,6 +2222,7 @@ private fun MemberEditor(
                         value = roleDialogName,
                         onValueChange = {
                             roleDialogName = it
+                            holder.roleDialogDraft.name = it
                             roleDialogError = null
                         },
                         modifier = Modifier.fillMaxWidth(),
@@ -2112,7 +2235,10 @@ private fun MemberEditor(
                     )
                     OutlinedTextField(
                         value = roleDialogDescription,
-                        onValueChange = { roleDialogDescription = it },
+                        onValueChange = {
+                            roleDialogDescription = it
+                            holder.roleDialogDraft.description = it
+                        },
                         modifier = Modifier.fillMaxWidth(),
                         enabled = !roleDialogBusy,
                         shape = ChatShape.Input,
@@ -2122,7 +2248,10 @@ private fun MemberEditor(
                     )
                     OutlinedTextField(
                         value = roleDialogPrompt,
-                        onValueChange = { roleDialogPrompt = it },
+                        onValueChange = {
+                            roleDialogPrompt = it
+                            holder.roleDialogDraft.prompt = it
+                        },
                         modifier = Modifier.fillMaxWidth(),
                         enabled = !roleDialogBusy,
                         shape = ChatShape.Input,
@@ -2152,6 +2281,7 @@ private fun MemberEditor(
                                     // どの保留も解除しない（必須5・21）。
                                     holder.refresh(emptySet()) {
                                         roleHoldObserved = true
+                                        holder.roleDialogDraft.observed = true
                                     }
                                 },
                                 enabled = !roleDialogBusy,
@@ -2181,7 +2311,9 @@ private fun MemberEditor(
                                 label = "以前の入力を破棄して閉じる",
                                 onClick = {
                                     // 破棄を選んだので役割の保留だけを解除する。
+                                    // Holder 側の下書きもここで初めて破棄する（必須21）。
                                     holder.clearWriteHold(WriteHoldTarget.ROLE)
+                                    holder.roleDialogDraft.clear()
                                     showRoleDialog = false
                                     roleDialogName = ""
                                     roleDialogDescription = ""
@@ -2209,6 +2341,8 @@ private fun MemberEditor(
                                 roleDialogBusy = false
                                 when (result) {
                                     is ApiResult.Ok -> {
+                                        // 作成できたので下書きは役目を終えた。
+                                        holder.roleDialogDraft.clear()
                                         showRoleDialog = false
                                         roleId = result.value.id
                                         roleTitle = result.value.name
