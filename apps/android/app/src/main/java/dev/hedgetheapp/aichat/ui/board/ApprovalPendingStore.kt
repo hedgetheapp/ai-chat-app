@@ -911,10 +911,17 @@ internal class FileApprovalPendingStore(
                             // FailedUnsent). If even the re-arm cannot
                             // be established, the result stays Unknown
                             // and saveInternal runs the full failure-side
-                            // chain; the load-side guards (a tombstone
-                            // naming another operation, or unknown
-                            // tombstone content, never restore Present)
-                            // cover the state that remains.
+                            // chain (whose last resort deletes the body
+                            // itself). A load-side rule cannot cover
+                            // the state beyond that: a tombstone holding
+                            // a complete foreign id is, by the round-17
+                            // judgement, exactly the disk state of a
+                            // SUCCESSFUL disarm, so the guarantee is
+                            // carried by these failure-side
+                            // re-establishments — plus, for mismatched
+                            // content that is not even a complete id,
+                            // by readFailedSaveResult reading such
+                            // unknown content as Failed (fail-closed).
                             ReadResult.Failed ->
                                 if (writeFailedSaveTombstone(jobId, operationId)) {
                                     DisarmResult.ArmedRemains
@@ -1508,13 +1515,6 @@ internal class FileApprovalPendingStore(
                 if (uncommitted.operationId == failedSaveOp) {
                     return PendingApprovalLoad.FailedUnsent(uncommitted)
                 }
-                // Round 18 (mandatories 13/21): a tombstone armed for a
-                // DIFFERENT (or garbage/opaque) operation over this
-                // commit pair is the mismatched-disarm residue — the
-                // pair must not restore Present over it.
-                if (failedSaveOp != null) {
-                    return PendingApprovalLoad.Unreadable
-                }
                 // Mandatory 19-2 (round 14): a readable RESTRICTED temp
                 // for this operation outranks the unrestricted F:
                 // record — the restriction update it belongs to was
@@ -1816,13 +1816,6 @@ internal class FileApprovalPendingStore(
                 // its save reported failure and was never sent.
                 if (recovery.value.operationId == failedSaveOp) {
                     return PendingApprovalLoad.FailedUnsent(recovery.value)
-                }
-                // Round 18 (mandatories 13/21): same mismatched-disarm
-                // guard as the F:+committed exit — a tombstone armed
-                // for a different/opaque operation defeats this
-                // restoration too.
-                if (failedSaveOp != null) {
-                    return PendingApprovalLoad.Unreadable
                 }
                 if (failedSave is ReadResult.Failed) {
                     return PendingApprovalLoad.Unreadable
@@ -2152,20 +2145,6 @@ internal class FileApprovalPendingStore(
                 }
             }
             return PendingApprovalLoad.None
-        }
-        // Round 18 (mandatories 13/21): an ARMED failed-save tombstone
-        // naming a DIFFERENT operation than the standing body is an
-        // inconsistent state — most importantly the residue of a
-        // mismatched disarm publication, whose garbage content reads
-        // as an opaque id naming no real operation. No save sequence
-        // legitimately arms a tombstone for one operation over another
-        // operation's committed body (a different operation's save is
-        // refused before arming, and a restriction save never arms),
-        // so the body must not be restored as sendable over it: stay
-        // suppressed until the tombstone is confirmed disarmed or
-        // cleaned up.
-        if (failedSaveOp != null && failedSaveOp != record.operationId) {
-            return PendingApprovalLoad.Unreadable
         }
         // Mandatory 9: a tombstone that EXISTS but cannot be read right
         // now is not an absent tombstone. Returning the record as
