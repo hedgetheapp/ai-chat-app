@@ -230,7 +230,15 @@ class ThreadRulesTest {
             assertFalse(blocked.canSend)
             assertEquals("keep", blocked.draft)
         }
-        assertFalse(changed.copy(root = root().copy(sender_type = "user")).canSend)
+        // Contract change (U-34必須3, decisions.md U-34 / U-25): a thread rooted
+        // at the user's own message has no origin recipient, but the Worker
+        // allows branching from it, so picking recipients and sending must be
+        // possible there too. The previous assertion (canSend == false for a
+        // user root) encoded the pre-必須3 gate and is superseded by this one.
+        val userRoot = changed.copy(root = root().copy(sender_type = "user", sender_member_id = null))
+        assertTrue(userRoot.canPick)
+        assertTrue(userRoot.canSend)
+        assertEquals(listOf("b"), userRoot.sendTargets)
     }
 
     @Test fun emptySelectionExpandsToAllEligibleMembersAtSend() = runBlocking {

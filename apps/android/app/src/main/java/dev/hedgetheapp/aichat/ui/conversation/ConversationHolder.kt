@@ -727,8 +727,14 @@ internal class ConversationHolder(
         val s = mutable.value
         val source = loadedQuoteSource(s.timeline.messages, conversationId, messageId) ?: return
         // U-25②: with the destination still on "all", quoting an AI member
-        // narrows the recipients to that member only.
-        val recipients = quoteAutoRecipients(s.recipientIds, source, s.recipients.map { it.id })
+        // narrows the recipients to that member only. This applies only when
+        // the quote actually changes: re-selecting the quote that is already
+        // selected (e.g. one restored with the draft) is a fully equal
+        // operation, not an edit — it must not advance the draft generation,
+        // or it could escape an in-flight acceptance of the same draft and
+        // requeue it (ConversationDraftRestoreTest).
+        val recipients = if (source == s.quote) s.recipientIds
+            else quoteAutoRecipients(s.recipientIds, source, s.recipients.map { it.id })
         editDraft(s.copy(quote = source, recipientIds = recipients), resetQuoteCheck = true)
     }
     fun clearQuote() {

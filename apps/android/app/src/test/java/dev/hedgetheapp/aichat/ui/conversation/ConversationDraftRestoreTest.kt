@@ -279,7 +279,13 @@ class ConversationDraftRestoreTest {
         assertEquals(listOf(Triple("reply", listOf("B"), "q")), f.enqueues)
         val y = f.holder(); y.loadMembers(); y.refresh()
         val v = f.cell.current
-        y.selectQuote("q") // same complete Message value, a separately loaded instance
+        // Same complete Message value, a separately loaded instance. Even
+        // though the quote is an AI member's message, re-selecting the quote
+        // that is already selected must stay a no-op: the U-25② auto-selection
+        // (U-34必須2) fires only when the quote actually changes, otherwise
+        // this reselection would advance the draft generation and could
+        // escape the in-flight acceptance below and requeue the same draft.
+        y.selectQuote("q")
         y.selectAllRecipients()
         assertEquals(v.id, f.cell.current.id)
         assertEquals(initial, f.disk)

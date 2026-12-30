@@ -477,7 +477,12 @@ internal class ThreadHolder(
         if (run == null) return
         acceptOtherScreenClear()
         val selected = s.selectQuoteSource(id) ?: return
-        editDraft(selected.withQuoteAutoRecipient(selected.quote!!))
+        // Same rule as the main conversation: the U-25② auto-selection fires
+        // only when the quote actually changes. Re-selecting the already
+        // selected quote is a no-op edit and must not advance the draft
+        // generation (it could otherwise escape an in-flight acceptance).
+        editDraft(if (selected.quote == s.quote) selected
+            else selected.withQuoteAutoRecipient(selected.quote!!))
     }
     fun clearQuote() {
         acceptOtherScreenClear()
