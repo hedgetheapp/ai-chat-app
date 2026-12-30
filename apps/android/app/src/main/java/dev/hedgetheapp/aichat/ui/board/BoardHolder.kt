@@ -191,10 +191,6 @@ internal object FailedSaveRemnantRegistry {
     @Synchronized fun put(scope: String, record: PendingApproval) {
         byKey[key(scope, record.operationId)] = record
     }
-    @Synchronized fun forJob(scope: String, jobId: String): PendingApproval? =
-        byKey.entries.firstOrNull { (k, v) ->
-            k.substringBefore('\n') == scope && v.jobId == jobId
-        }?.value
     /**
      * Round 25 (mandatory 11-3): EVERY registration for the job, in
      * registration order. Round 24's job-level lookup returned only
