@@ -6,19 +6,20 @@
 // - 応答フレームの headers は U-G2 形に無いため、復号時は落とし、符号化時は空配列にする
 // 制御フレームの長さ接頭辞は実 wire.ts の little-endian が正本 (実 SDK link_client.py の "<I" と一致)。
 // U-G2 の隔離試験ダブルは big-endian だったため、隔離試験は制御フレームの実 wire 互換を証明しない。
+
+import { createInitiator } from "./noise";
+import type { Frame, Initiator, Wire } from "./transport";
 import {
-  LengthFrameDecoder,
-  NoiseFrameDecoder,
   decodeServiceFrame,
   decodeServiceResponse,
   encodeControlFrame,
   encodeNoiseFrames,
   encodeServiceFrame,
   encodeServiceRequest,
+  LengthFrameDecoder,
+  NoiseFrameDecoder,
   type ServiceFrame,
 } from "./wire";
-import { createInitiator } from "./noise";
-import type { Frame, Initiator, Wire } from "./transport";
 
 const SERVICE_NUMBER = { daemon: 0, gadget: 6 } as const;
 

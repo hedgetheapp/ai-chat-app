@@ -34,9 +34,7 @@ function vint(n: number, v: bigint) {
   return v === 0n ? zero : cat([uv(BigInt(n * 8)), uv(v)]);
 }
 function bytes(n: number, v: B, required = false) {
-  return v.length || required
-    ? cat([uv(BigInt(n * 8 + 2)), uv(BigInt(v.length)), v])
-    : zero;
+  return v.length || required ? cat([uv(BigInt(n * 8 + 2)), uv(BigInt(v.length)), v]) : zero;
 }
 function string(n: number, s: string) {
   return bytes(n, enc.encode(s));
@@ -64,14 +62,7 @@ function* fields(data: B): Generator<F> {
       yield { n, w, raw: read() };
       continue;
     }
-    const len =
-      w === 1
-        ? 8
-        : w === 5
-          ? 4
-          : w === 2
-            ? Number(read())
-            : fail("bad wire type");
+    const len = w === 1 ? 8 : w === 5 ? 4 : w === 2 ? Number(read()) : fail("bad wire type");
     if (len > data.length - pos) fail("truncated field");
     const raw = data.subarray(pos, pos + len);
     pos += len;
@@ -86,15 +77,12 @@ const i32 = (f: F) => {
   signed(v, 32);
   return Number(v);
 };
-const uint = (v: bigint) =>
-  v >= 0n && v <= 0xffffffffn ? Number(v) : fail("uint32 range");
+const uint = (v: bigint) => (v >= 0n && v <= 0xffffffffn ? Number(v) : fail("uint32 range"));
 function service(v: number) {
   return [0, 1, 2, 3, 6].includes(v) ? v : fail("unknown service");
 }
 function reset(v: number) {
-  return Number.isInteger(v) && v >= 0 && v <= 6
-    ? v
-    : fail("unknown reset code");
+  return Number.isInteger(v) && v >= 0 && v <= 6 ? v : fail("unknown reset code");
 }
 export interface Header {
   key: string;
@@ -157,9 +145,7 @@ function header(b: B) {
   return { key, value };
 }
 const headers = (n: number, h: Header[]) =>
-  cat(
-    h.map((x) => bytes(n, cat([string(1, x.key), string(2, x.value)]), true)),
-  );
+  cat(h.map((x) => bytes(n, cat([string(1, x.key), string(2, x.value)]), true)));
 export function encodeServiceFrame(x: ServiceFrame) {
   const a: B[] = [vint(1, signed(x.streamId, 64))];
   switch (x.kind) {
@@ -195,18 +181,10 @@ export function encodeServiceFrame(x: ServiceFrame) {
       );
       break;
     case "body_chunk":
-      a.push(
-        bytes(4, cat([bytes(1, x.data), vint(2, BigInt(x.endBody))]), true),
-      );
+      a.push(bytes(4, cat([bytes(1, x.data), vint(2, BigInt(x.endBody))]), true));
       break;
     case "reset":
-      a.push(
-        bytes(
-          5,
-          cat([vint(1, BigInt(reset(x.code))), string(2, x.reason)]),
-          true,
-        ),
-      );
+      a.push(bytes(5, cat([vint(1, BigInt(reset(x.code))), string(2, x.reason)]), true));
       break;
     default:
       fail("unknown frame kind");
@@ -308,10 +286,7 @@ export function encodeNoiseFrames(
         vint(1, signed(chunkId, 64)),
         vint(2, BigInt(i)),
         vint(3, BigInt(total)),
-        bytes(
-          4,
-          data.subarray(i * MAX_CHUNK_PAYLOAD, (i + 1) * MAX_CHUNK_PAYLOAD),
-        ),
+        bytes(4, data.subarray(i * MAX_CHUNK_PAYLOAD, (i + 1) * MAX_CHUNK_PAYLOAD)),
       ]),
     );
   return frames;
@@ -338,23 +313,17 @@ export class NoiseFrameDecoder {
         if (f.n === 3) n = uint(num(f));
         if (f.n === 4) p = bin(f);
       }
-      if (n < 1 || n > 256 || i >= n || p.length > MAX_CHUNK_PAYLOAD)
-        fail("bad noise fragment");
+      if (n < 1 || n > 256 || i >= n || p.length > MAX_CHUNK_PAYLOAD) fail("bad noise fragment");
       const now = Date.now();
-      for (const [k, x] of this.#pending)
-        if (now - x.at > 60000) this.#pending.delete(k);
+      for (const [k, x] of this.#pending) if (now - x.at > 60000) this.#pending.delete(k);
       let x = this.#pending.get(id);
       if (!x) {
         if (this.#pending.size >= 16) fail("assembly limit");
         x = { at: now, total: n, bytes: 0, chunks: new Map() };
         this.#pending.set(id, x);
       }
-      if (
-        x.total !== n ||
-        x.chunks.has(i) ||
-        (x.bytes += p.length) > 16 * 1024 * 1024
-      )
-        fail("bad assembly");
+      x.bytes += p.length;
+      if (x.total !== n || x.chunks.has(i) || x.bytes > 16 * 1024 * 1024) fail("bad assembly");
       x.chunks.set(i, p.slice());
       if (x.chunks.size !== n) return null;
       this.#pending.delete(id);

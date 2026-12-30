@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
+import type { Frame } from "./transport";
 import { ug1Wire } from "./ug2-wire";
 import { decodeServiceRequest } from "./wire";
-import type { Frame } from "./transport";
 
 describe("U-G2 <-> U-G1 wire adapter", () => {
   it("round-trips a request frame through the real wire codec", () => {
@@ -37,8 +37,12 @@ describe("U-G2 <-> U-G1 wire adapter", () => {
 
   it("maps service names to the real SDK enum numbers (daemon=0, gadget=6)", () => {
     const payload = new Uint8Array([42]);
-    expect(decodeServiceRequest(ug1Wire.encodeServiceRequest({ service: "daemon", payload })).service).toBe(0);
-    expect(decodeServiceRequest(ug1Wire.encodeServiceRequest({ service: "gadget", payload })).service).toBe(6);
+    expect(
+      decodeServiceRequest(ug1Wire.encodeServiceRequest({ service: "daemon", payload })).service,
+    ).toBe(0);
+    expect(
+      decodeServiceRequest(ug1Wire.encodeServiceRequest({ service: "gadget", payload })).service,
+    ).toBe(6);
   });
 
   it("control frames use the real little-endian length prefix and decode back", () => {

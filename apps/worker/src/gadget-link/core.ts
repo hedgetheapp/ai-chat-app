@@ -17,11 +17,7 @@ const pair = (v: unknown): v is Pair =>
   v.secret.length > 0 &&
   v.secret.length <= 4096 &&
   !/[^\x21-\x7e]/.test(v.secret);
-export function parseAccess(
-  v: unknown,
-  seatId?: string,
-  viewerId?: string,
-): Access | null {
+export function parseAccess(v: unknown, seatId?: string, viewerId?: string): Access | null {
   if (
     !dict(v) ||
     !keys(v, ["seat", "viewer"]) ||
@@ -44,8 +40,7 @@ export type Signal =
     }
   | { type: "seat_job_cancel"; job_id: string };
 export function signal(raw: unknown): Signal | null {
-  if (typeof raw !== "string" || raw.length > 2048 || raw === "tick")
-    return null;
+  if (typeof raw !== "string" || raw.length > 2048 || raw === "tick") return null;
   let v: unknown;
   try {
     v = JSON.parse(raw);
@@ -63,8 +58,7 @@ export function signal(raw: unknown): Signal | null {
     v.generation < 0 ||
     !(
       v.request_sha256 === null ||
-      (typeof v.request_sha256 === "string" &&
-        /^[0-9a-f]{64}$/.test(v.request_sha256))
+      (typeof v.request_sha256 === "string" && /^[0-9a-f]{64}$/.test(v.request_sha256))
     )
   )
     return null;
@@ -80,28 +74,17 @@ export type Observed =
   | { kind: "queued"; id: string; generation: number; originBody: string };
 export async function digest(s: string) {
   return Array.from(
-    new Uint8Array(
-      await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s)),
-    ),
+    new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s))),
     (b) => b.toString(16).padStart(2, "0"),
   ).join("");
 }
-export async function classify(
-  s: Extract<Signal, { type: "seat_job_wakeup" }>,
-  r: Observed,
-) {
+export async function classify(s: Extract<Signal, { type: "seat_job_wakeup" }>, r: Observed) {
   if (r.kind !== "queued") return "pull_" + r.kind;
-  if (
-    r.id !== s.job_id ||
-    !Number.isSafeInteger(r.generation) ||
-    typeof r.originBody !== "string"
-  )
+  if (r.id !== s.job_id || !Number.isSafeInteger(r.generation) || typeof r.originBody !== "string")
     return "pull_unavailable";
   if (r.generation !== s.generation) return "pull_generation";
   if (s.request_sha256 === null) return "pull_no_fingerprint";
-  return (await digest(r.originBody)) === s.request_sha256
-    ? "shadow_match"
-    : "pull_fingerprint";
+  return (await digest(r.originBody)) === s.request_sha256 ? "shadow_match" : "pull_fingerprint";
 }
 export interface AlarmPort {
   getAlarm(): Promise<number | null>;
@@ -130,10 +113,7 @@ export class DeadlineOwner {
   }
   due(now: number) {
     return this.sql
-      .exec<{ k: string; at: number }>(
-        "SELECT k,at FROM deadlines WHERE at<=? ORDER BY at,k",
-        now,
-      )
+      .exec<{ k: string; at: number }>("SELECT k,at FROM deadlines WHERE at<=? ORDER BY at,k", now)
       .toArray();
   }
   sync() {
@@ -163,12 +143,8 @@ export class Journal {
       "CREATE TABLE IF NOT EXISTS control(id INTEGER PRIMARY KEY CHECK(id=1),phase TEXT NOT NULL,ready INTEGER NOT NULL,backoff INTEGER NOT NULL,connected INTEGER)",
     );
     this.sql.exec("INSERT OR IGNORE INTO control VALUES(1,'S0',0,0,NULL)");
-    this.sql.exec(
-      "CREATE TABLE IF NOT EXISTS deadlines(k TEXT PRIMARY KEY,at INTEGER)",
-    );
-    this.sql.exec(
-      "CREATE TABLE IF NOT EXISTS metric(k TEXT PRIMARY KEY,n INTEGER NOT NULL)",
-    );
+    this.sql.exec("CREATE TABLE IF NOT EXISTS deadlines(k TEXT PRIMARY KEY,at INTEGER)");
+    this.sql.exec("CREATE TABLE IF NOT EXISTS metric(k TEXT PRIMARY KEY,n INTEGER NOT NULL)");
     this.sql.exec(
       "CREATE TABLE IF NOT EXISTS shadow(seq INTEGER PRIMARY KEY,at INTEGER NOT NULL,job TEXT NOT NULL,gen INTEGER,event TEXT NOT NULL,outcome TEXT NOT NULL)",
     );
@@ -190,10 +166,7 @@ export class Journal {
       .one();
   }
   bump(k: string) {
-    this.sql.exec(
-      "INSERT INTO metric VALUES(?,1) ON CONFLICT(k) DO UPDATE SET n=n+1",
-      k,
-    );
+    this.sql.exec("INSERT INTO metric VALUES(?,1) ON CONFLICT(k) DO UPDATE SET n=n+1", k);
   }
   begin(s: Signal, now: number) {
     return this.sql
@@ -208,11 +181,7 @@ export class Journal {
       .one().seq;
   }
   settle(seq: number, outcome: string) {
-    this.sql.exec(
-      "UPDATE shadow SET outcome=? WHERE seq=? AND outcome='received'",
-      outcome,
-      seq,
-    );
+    this.sql.exec("UPDATE shadow SET outcome=? WHERE seq=? AND outcome='received'", outcome, seq);
   }
   cancel(id: string) {
     this.sql.exec(
@@ -238,19 +207,13 @@ export class Journal {
       metrics: this.sql.exec("SELECT k,n FROM metric").toArray(),
       deadlines: this.sql.exec("SELECT k,at FROM deadlines").toArray(),
       shadow: this.sql
-        .exec(
-          "SELECT seq,at,job,gen,event,outcome FROM shadow ORDER BY seq DESC LIMIT 100",
-        )
+        .exec("SELECT seq,at,job,gen,event,outcome FROM shadow ORDER BY seq DESC LIMIT 100")
         .toArray(),
       scans: this.sql
-        .exec(
-          "SELECT seq,at,ms,rows_read,items,more,ok FROM scans ORDER BY seq DESC LIMIT 100",
-        )
+        .exec("SELECT seq,at,ms,rows_read,items,more,ok FROM scans ORDER BY seq DESC LIMIT 100")
         .toArray(),
       spans: this.sql
-        .exec(
-          "SELECT seq,opened,closed,observed FROM spans ORDER BY seq DESC LIMIT 100",
-        )
+        .exec("SELECT seq,opened,closed,observed FROM spans ORDER BY seq DESC LIMIT 100")
         .toArray(),
     };
   }
@@ -258,25 +221,17 @@ export class Journal {
 export class Custody {
   constructor(private readonly sql: SqlStorage) {}
   setup() {
-    this.sql.exec(
-      "CREATE TABLE IF NOT EXISTS custody(k TEXT PRIMARY KEY,v TEXT NOT NULL)",
-    );
+    this.sql.exec("CREATE TABLE IF NOT EXISTS custody(k TEXT PRIMARY KEY,v TEXT NOT NULL)");
   }
   store(a: Access) {
     for (const k of ["seat", "viewer"] as const) {
       this.sql.exec("INSERT INTO custody VALUES(?,?)", k + ".id", a[k].id);
-      this.sql.exec(
-        "INSERT INTO custody VALUES(?,?)",
-        k + ".secret",
-        a[k].secret,
-      );
+      this.sql.exec("INSERT INTO custody VALUES(?,?)", k + ".secret", a[k].secret);
     }
   }
   read(k: "seat" | "viewer"): Pair {
     const get = (f: string) =>
-      this.sql
-        .exec<{ v: string }>("SELECT v FROM custody WHERE k=?", k + "." + f)
-        .one().v;
+      this.sql.exec<{ v: string }>("SELECT v FROM custody WHERE k=?", k + "." + f).one().v;
     return { id: get("id"), secret: get("secret") };
   }
 }

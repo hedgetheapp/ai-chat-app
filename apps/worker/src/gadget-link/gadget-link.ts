@@ -1,8 +1,8 @@
 import type { WorkerEnv } from "../env";
 import { timingSafeEqual } from "../security/runner-auth";
 import {
-  classify,
   Custody,
+  classify,
   DeadlineOwner,
   digest,
   INSTANCE,
@@ -12,6 +12,7 @@ import {
   validId,
 } from "./core";
 import { authorize, observe, scan } from "./viewer";
+
 const DAY = 86400000;
 const response = (status: number, data?: unknown) =>
   new Response(data === undefined ? null : JSON.stringify(data), {
@@ -24,13 +25,7 @@ const response = (status: number, data?: unknown) =>
 const token = (r: Request, x: string | undefined) =>
   !!x && timingSafeEqual(r.headers.get("Authorization") ?? "", "Bearer " + x);
 async function body(r: Request) {
-  if (
-    !r.headers
-      .get("Content-Type")
-      ?.toLowerCase()
-      .startsWith("application/json") ||
-    !r.body
-  )
+  if (!r.headers.get("Content-Type")?.toLowerCase().startsWith("application/json") || !r.body)
     throw Error();
   const reader = r.body.getReader(),
     parts: Uint8Array[] = [];
@@ -85,12 +80,9 @@ export class GadgetLink {
         if (c.connected !== null) this.dropSpan(false);
         if (c.ready && c.phase === "S0") {
           const scheduled = this.s.sql
-            .exec<{ at: number | null }>(
-              "SELECT at FROM deadlines WHERE k='seat'",
-            )
+            .exec<{ at: number | null }>("SELECT at FROM deadlines WHERE k='seat'")
             .toArray()[0]?.at;
-          if (c.connected !== null || scheduled == null)
-            this.d.earlier("seat", Date.now());
+          if (c.connected !== null || scheduled == null) this.d.earlier("seat", Date.now());
         }
       });
       await this.d.sync();
@@ -114,17 +106,13 @@ export class GadgetLink {
   }
   async fetch(r: Request): Promise<Response> {
     try {
-      if (
-        this.ctx.id.toString() !==
-        this.env.GADGET_LINK?.idFromName(INSTANCE).toString()
-      )
+      if (this.ctx.id.toString() !== this.env.GADGET_LINK?.idFromName(INSTANCE).toString())
         return response(404);
       const p = new URL(r.url).pathname;
       if (p === "/gadget-link/import" && r.method === "POST") {
-        if (this.j.state().ready || !this.env.GADGET_IMPORT_TOKEN)
-          return response(404);
+        if (this.j.state().ready || !this.env.GADGET_IMPORT_TOKEN) return response(404);
         if (!token(r, this.env.GADGET_IMPORT_TOKEN)) return response(403);
-        let a;
+        let a: ReturnType<typeof parseAccess>;
         try {
           a = parseAccess(
             await body(r),
@@ -134,11 +122,7 @@ export class GadgetLink {
         } catch {
           return response(400);
         }
-        if (
-          !a ||
-          !validId(this.env.GADGET_MEMBER_ID) ||
-          this.j.state().phase !== "S0"
-        )
+        if (!a || !validId(this.env.GADGET_MEMBER_ID) || this.j.state().phase !== "S0")
           return response(400);
         await authorize(this.env, a.seat, false);
         await authorize(this.env, a.viewer, true);
@@ -154,10 +138,7 @@ export class GadgetLink {
         await this.d.sync();
         return response(204);
       }
-      if (
-        !this.env.GADGET_ADMIN_TOKEN ||
-        !token(r, this.env.GADGET_ADMIN_TOKEN)
-      )
+      if (!this.env.GADGET_ADMIN_TOKEN || !token(r, this.env.GADGET_ADMIN_TOKEN))
         return response(404);
       if (p === "/gadget-link/diagnostics" && r.method === "GET") {
         await this.d.sync();
@@ -165,12 +146,7 @@ export class GadgetLink {
       }
       if (p === "/gadget-link/stage" && r.method === "POST") {
         const v = await body(r);
-        if (
-          !v ||
-          typeof v !== "object" ||
-          Object.keys(v).length !== 1 ||
-          !("phase" in v)
-        )
+        if (!v || typeof v !== "object" || Object.keys(v).length !== 1 || !("phase" in v))
           return response(400);
         // This S0 build has no S1/S2 execution capability. Only explicit authenticated
         // S0 selection can set the flag, including recovery from a later persisted phase.
@@ -178,8 +154,7 @@ export class GadgetLink {
         this.s.transactionSync(() => {
           const old = this.j.state();
           this.s.sql.exec("UPDATE control SET phase='S0' WHERE id=1");
-          if (old.phase !== "S0" && old.ready)
-            this.d.earlier("seat", Date.now());
+          if (old.phase !== "S0" && old.ready) this.d.earlier("seat", Date.now());
         });
         await this.d.sync();
         return response(204);
@@ -191,14 +166,8 @@ export class GadgetLink {
   }
   private backoff() {
     const n = this.j.state().backoff;
-    this.s.sql.exec(
-      "UPDATE control SET backoff=? WHERE id=1",
-      Math.min(5, n + 1),
-    );
-    this.d.set(
-      "seat",
-      Date.now() + Math.min(60000, 2000 * 2 ** Math.min(5, n)),
-    );
+    this.s.sql.exec("UPDATE control SET backoff=? WHERE id=1", Math.min(5, n + 1));
+    this.d.set("seat", Date.now() + Math.min(60000, 2000 * 2 ** Math.min(5, n)));
   }
   private close(epoch: number) {
     if (epoch !== this.epoch) return;
@@ -229,10 +198,7 @@ export class GadgetLink {
       (async () => {
         let result = "pull_unavailable";
         try {
-          result = await classify(
-            v,
-            await observe(this.env, this.vault.read("viewer"), v.job_id),
-          );
+          result = await classify(v, await observe(this.env, this.vault.read("viewer"), v.job_id));
         } catch {}
         this.j.settle(seq, result);
       })(),
@@ -283,23 +249,18 @@ export class GadgetLink {
       const at = Date.now(),
         configured = Number(this.env.RUNNER_WS_MAX_CONNECTION_MS);
       this.s.transactionSync(() => {
-        this.s.sql.exec(
-          "UPDATE control SET connected=?,backoff=0 WHERE id=1",
-          at,
-        );
+        this.s.sql.exec("UPDATE control SET connected=?,backoff=0 WHERE id=1", at);
         this.d.set(
           "seat",
           at +
-            (Number.isSafeInteger(configured) && configured > 0
-              ? Math.min(DAY, configured)
-              : DAY),
+            (Number.isSafeInteger(configured) && configured > 0 ? Math.min(DAY, configured) : DAY),
         );
       });
       await this.d.sync();
       this.ctx.waitUntil(
         (async () => {
           const start = Date.now();
-          let result;
+          let result: Awaited<ReturnType<typeof scan>>;
           try {
             result = await scan(this.env, this.vault.read("viewer"));
           } catch {

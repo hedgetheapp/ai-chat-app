@@ -1,6 +1,7 @@
-import { describe, it, expect, vi } from "vitest";
-import { observe, scan } from "./viewer";
+import { describe, expect, it, vi } from "vitest";
 import type { WorkerEnv } from "../env";
+import { observe, scan } from "./viewer";
+
 const m = vi.hoisted(() => ({ user: vi.fn(), list: vi.fn(), read: vi.fn() }));
 vi.mock("../mcp/auth", () => ({ resolveMcpPrincipal: m.user }));
 vi.mock("../mcp/read-tools", () => ({ runListCandidates: m.list }));

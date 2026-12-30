@@ -17,27 +17,26 @@ export async function fresh(): Promise<Pair> {
   ])) as CryptoKeyPair;
   return {
     secret: k.privateKey,
-    pub: new Uint8Array(await crypto.subtle.exportKey("raw", k.publicKey) as ArrayBuffer),
+    pub: new Uint8Array((await crypto.subtle.exportKey("raw", k.publicKey)) as ArrayBuffer),
   };
 }
 export async function dh(k: CryptoKey, p: Bytes): Promise<Bytes> {
   if (p.length !== 32) throw Error("invalid public key length");
   const r = await crypto.subtle.importKey("raw", p, "X25519", false, []);
   const a = new Uint8Array(
-    await crypto.subtle.deriveBits({ name: "X25519", public: r } as { name: "X25519"; public: CryptoKey }, k, 256),
+    await crypto.subtle.deriveBits(
+      { name: "X25519", public: r } as { name: "X25519"; public: CryptoKey },
+      k,
+      256,
+    ),
   );
-  if (a.length !== 32 || !a.some((b) => b !== 0))
-    throw Error("invalid shared key");
+  if (a.length !== 32 || !a.some((b) => b !== 0)) throw Error("invalid shared key");
   return a;
 }
 async function hmac(k: Bytes, data: Bytes) {
-  const h = await crypto.subtle.importKey(
-    "raw",
-    k,
-    { name: "HMAC", hash: "SHA-256" },
-    false,
-    ["sign"],
-  );
+  const h = await crypto.subtle.importKey("raw", k, { name: "HMAC", hash: "SHA-256" }, false, [
+    "sign",
+  ]);
   return new Uint8Array(await crypto.subtle.sign("HMAC", h, data));
 }
 async function kdf(k: Bytes, x: Bytes): Promise<[Bytes, Bytes]> {
@@ -53,10 +52,7 @@ export class Cipher {
   }
   static async from(raw: Bytes) {
     return new Cipher(
-      await crypto.subtle.importKey("raw", raw, "AES-GCM", false, [
-        "encrypt",
-        "decrypt",
-      ]),
+      await crypto.subtle.importKey("raw", raw, "AES-GCM", false, ["encrypt", "decrypt"]),
     );
   }
   async crypt(write: boolean, ad: Bytes, v: Bytes) {
@@ -80,9 +76,7 @@ export class Symmetric {
     this.#h = this.#ck.slice();
   }
   async hash(x: Bytes) {
-    this.#h = new Uint8Array(
-      await crypto.subtle.digest("SHA-256", join(this.#h, x)),
-    );
+    this.#h = new Uint8Array(await crypto.subtle.digest("SHA-256", join(this.#h, x)));
   }
   async mix(x: Bytes) {
     const [ck, k] = await kdf(this.#ck, x);
@@ -118,8 +112,7 @@ export class InitiatorCore {
     return join(this.#ep.pub, await this.state.block(true, body));
   }
   async second(msg: Bytes) {
-    if (msg.length < 96 || msg.length > 65535)
-      throw Error("invalid message 2 length");
+    if (msg.length < 96 || msg.length > 65535) throw Error("invalid message 2 length");
     this.#re = msg.slice(0, 32);
     await this.state.hash(this.#re);
     await this.state.mix(await dh(this.#ep.secret, this.#re));

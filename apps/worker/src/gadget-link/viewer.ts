@@ -1,17 +1,12 @@
-import { resolveMcpPrincipal } from "../mcp/auth";
-import { runListCandidates } from "../mcp/read-tools";
-import { runReadJobContext } from "../mcp/job-context-tool";
 import type { WorkerEnv } from "../env";
+import { resolveMcpPrincipal } from "../mcp/auth";
+import { runReadJobContext } from "../mcp/job-context-tool";
+import { runListCandidates } from "../mcp/read-tools";
 import { dict, type Observed, type Pair, type Scan } from "./core";
 
 // Install no extra read endpoint. Reuse the viewer authentication and tool implementation.
 // Pin BOTH connection identity and member; successful auth alone is not binding proof.
-async function principal(
-  db: D1Database,
-  p: Pair,
-  member: string | undefined,
-  viewer: boolean,
-) {
+async function principal(db: D1Database, p: Pair, member: string | undefined, viewer: boolean) {
   const observedAt = new Date().toISOString();
   const a = await resolveMcpPrincipal(db, "Bearer " + p.secret, observedAt);
   if (
@@ -86,11 +81,7 @@ export async function scan(env: WorkerEnv, v: Pair): Promise<Scan> {
     do {
       const ctx = await principal(m.db, v, env.GADGET_MEMBER_ID, true);
       const r = await runListCandidates(ctx, cursor ? { cursor } : {});
-      if (
-        !r.ok ||
-        !dict(r.envelope.data) ||
-        !Array.isArray(r.envelope.data.items)
-      )
+      if (!r.ok || !dict(r.envelope.data) || !Array.isArray(r.envelope.data.items))
         throw new Error("scan_unavailable");
       items += r.envelope.data.items.length;
       cursor = r.envelope.next_cursor ?? undefined;
@@ -104,11 +95,7 @@ export async function scan(env: WorkerEnv, v: Pair): Promise<Scan> {
     return { rows: null, items: null, more: null, ok: false };
   }
 }
-export async function observe(
-  env: WorkerEnv,
-  v: Pair,
-  id: string,
-): Promise<Observed> {
+export async function observe(env: WorkerEnv, v: Pair, id: string): Promise<Observed> {
   try {
     const ctx = await principal(env.APP_DB, v, env.GADGET_MEMBER_ID, true);
     // main's read_job_context(…, fingerprint_only:true) admits only claimed jobs.
@@ -119,8 +106,7 @@ export async function observe(
       job_id: id,
       fingerprint_only: true,
     });
-    if (r.ok && dict(r.envelope.data) && r.envelope.data.job_id === id)
-      return { kind: "claimed" };
+    if (r.ok && dict(r.envelope.data) && r.envelope.data.job_id === id) return { kind: "claimed" };
   } catch {
     /* fixed outcome; never serialize backend errors */
   }

@@ -1,10 +1,4 @@
-import {
-  type Bytes,
-  Cipher,
-  InitiatorCore,
-  empty,
-  fresh,
-} from "./noise-core.js";
+import { type Bytes, type Cipher, empty, fresh, InitiatorCore } from "./noise-core.js";
 export const HANDSHAKE_TIMEOUT_MS = 20000;
 export interface NoiseSession {
   encrypt(data: Uint8Array): Promise<Bytes>;
@@ -54,11 +48,7 @@ export function createInitiator() {
     ac.abort();
   };
   const timer = setTimeout(destroy, HANDSHAKE_TIMEOUT_MS);
-  async function step<T>(
-    expected: number,
-    next: number,
-    fn: () => Promise<T>,
-  ): Promise<T> {
+  async function step<T>(expected: number, next: number, fn: () => Promise<T>): Promise<T> {
     if (Date.now() >= deadline) destroy();
     if (phase !== expected) throw Error("handshake not ready");
     phase = -2;
@@ -69,8 +59,7 @@ export function createInitiator() {
         ac.signal.addEventListener("abort", abort, { once: true });
       });
       const v = await Promise.race([closed, fn()]);
-      if (ac.signal.aborted || Date.now() >= deadline)
-        throw Error("expired handshake");
+      if (ac.signal.aborted || Date.now() >= deadline) throw Error("expired handshake");
       phase = next;
       return v;
     } catch {

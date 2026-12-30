@@ -1,8 +1,9 @@
 import { DatabaseSync } from "node:sqlite";
-import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
-import { GadgetLink } from "./gadget-link";
-import { DeadlineOwner, digest, INSTANCE } from "./core";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { WorkerEnv } from "../env";
+import { DeadlineOwner, digest, INSTANCE } from "./core";
+import { GadgetLink } from "./gadget-link";
+
 const p = vi.hoisted(() => ({
   authorize: vi.fn(),
   observe: vi.fn(),
@@ -71,8 +72,7 @@ function harness() {
     blockConcurrencyWhile: (cb: () => Promise<unknown>) => (init = cb()),
     waitUntil: (v: Promise<unknown>) => tasks.push(v),
   };
-  const sock = () =>
-    Object.assign(new EventTarget(), { accept: vi.fn(), close: vi.fn() });
+  const sock = () => Object.assign(new EventTarget(), { accept: vi.fn(), close: vi.fn() });
   let ws = sock();
   const keys = makeKeys(),
     imp = bearer(),
@@ -102,10 +102,7 @@ function harness() {
     complete: p.complete,
   };
   const ctor = () =>
-    new GadgetLink(
-      ctx as unknown as DurableObjectState,
-      env as unknown as WorkerEnv,
-    );
+    new GadgetLink(ctx as unknown as DurableObjectState, env as unknown as WorkerEnv);
   let g = ctor();
   const request = async (name: string, tok: string, v?: unknown) => {
     await init;
@@ -157,21 +154,18 @@ function harness() {
   };
 }
 describe("U-G3 S0", () => {
-  it.each([
-    "sdk_token",
-    "identity",
-    "pairing",
-    "access_token",
-    "refresh_token",
-  ])("rejects extra %s before any save", async (k) => {
-    const h = harness(),
-      extra = bearer(),
-      bad = { ...h.keys, [k]: extra };
-    expect((await h.request("import", h.imp, bad)).status).toBe(400);
-    expect(h.db.prepare("select count(*) n from custody").get()?.n).toBe(0);
-    expect(JSON.stringify(await h.diag())).not.toContain(extra);
-    expect(p.authorize).not.toHaveBeenCalled();
-  });
+  it.each(["sdk_token", "identity", "pairing", "access_token", "refresh_token"])(
+    "rejects extra %s before any save",
+    async (k) => {
+      const h = harness(),
+        extra = bearer(),
+        bad = { ...h.keys, [k]: extra };
+      expect((await h.request("import", h.imp, bad)).status).toBe(400);
+      expect(h.db.prepare("select count(*) n from custody").get()?.n).toBe(0);
+      expect(JSON.stringify(await h.diag())).not.toContain(extra);
+      expect(p.authorize).not.toHaveBeenCalled();
+    },
+  );
   it("pins ids, rejects nested extras; rolls back mid-write, skips backend messages, closes after success", async () => {
     const h = harness();
     expect((await h.request("import", h.adm, h.keys)).status).toBe(403);
@@ -227,10 +221,7 @@ describe("U-G3 S0", () => {
   it("single deadline owner preserves earliest, filters not due, rearms next, retries idempotently", async () => {
     const h = harness();
     await h.diag();
-    const d = new DeadlineOwner(
-      h.storage.sql as unknown as SqlStorage,
-      h.storage,
-    );
+    const d = new DeadlineOwner(h.storage.sql as unknown as SqlStorage, h.storage);
     d.set("early", 12);
     await d.sync();
     d.set("later", 22);
@@ -254,9 +245,7 @@ describe("U-G3 S0", () => {
     expect(new URL(r.url).pathname).toBe("/seat-connect");
     expect(r.headers.get("X-Seat-Connection-Id")).toBe(h.keys.seat.id);
     expect(r.headers.get("X-Seat-Member-Id")).toBe(member);
-    expect(r.headers.get("X-Seat-Secret-Hash")).toBe(
-      await digest(h.keys.seat.secret),
-    );
+    expect(r.headers.get("X-Seat-Secret-Hash")).toBe(await digest(h.keys.seat.secret));
     expect(p.scan).toHaveBeenCalledTimes(1);
     h.recv("tick");
     await h.alarm();
@@ -311,16 +300,13 @@ describe("U-G3 S0", () => {
       job_id: id,
       generation: 1,
       request_sha256:
-        mode === "null"
-          ? null
-          : await digest(mode === "mismatch" ? origin.trim() : origin),
+        mode === "null" ? null : await digest(mode === "mismatch" ? origin.trim() : origin),
     });
     await h.flush();
     const diag = await h.diag();
     expect(diag.shadow[0].outcome).toBe(want);
     expect(p.scan).toHaveBeenCalledTimes(1);
-    for (const f of [p.claim, p.inject, p.complete])
-      expect(f).not.toHaveBeenCalled();
+    for (const f of [p.claim, p.inject, p.complete]) expect(f).not.toHaveBeenCalled();
     for (const x of [
       origin,
       h.imp,
