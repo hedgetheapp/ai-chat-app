@@ -1,7 +1,7 @@
 // Runs the real Hono case/board handlers, all app migrations and an in-memory SQLite database.
 // The injected test identity is NOT a substitute for the separate Better Auth / Miniflare suite.
 import assert from "node:assert/strict";
-import { readFileSync, readdirSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { Hono } from "hono";
@@ -184,4 +184,49 @@ test("case HTTP entry, replay, revision conflicts, scope, true section states, b
   const many = await (await req("/board")).json();
   assert.equal(calls, baseline);
   assert.equal(many.action_required_total, 51);
+  // These are local HTTP-handler checks, not a replacement for the authenticated
+  // Miniflare checks. Turn FK enforcement on explicitly for deletion semantics.
+  sql.exec("PRAGMA foreign_keys=ON");
+  async function withReference(op) {
+    sql
+      .prepare("INSERT INTO projects(id,name,created_at,updated_at) VALUES(?,?,?,?)")
+      .run(op, op, "t", "t");
+    const created = await req("/cases", "POST", { ...input, project_id: op, operation_id: op });
+    assert.equal(created.status, 201);
+    const { id } = await created.json();
+    return { id, path: "/cases/" + id };
+  }
+  await t.test(
+    "reference deletion through SQLite rejects the old HTTP base and accepts the new one",
+    async () => {
+      const { id, path } = await withReference("physical");
+      sql.prepare("DELETE FROM projects WHERE id=?").run("physical");
+      assert.equal(sql.prepare("SELECT revision FROM board_cases WHERE id=?").get(id).revision, 2);
+      assert.equal(
+        sql.prepare("SELECT project_id FROM board_cases WHERE id=?").get(id).project_id,
+        null,
+      );
+      const patch = async (rev) =>
+        req(path, "PATCH", {
+          base_revision: rev,
+          operation_id: "after-delete-" + rev,
+          title: "changed",
+        });
+      assert.equal((await patch(1)).status, 409);
+      const response = await patch(2);
+      assert.equal(response.status, 200);
+      assert.deepEqual(await response.json(), { id, revision: 3 });
+    },
+  );
+  await t.test("explicit HTTP clearing changes the stored version only once", async () => {
+    const { id, path } = await withReference("explicit");
+    const response = await req(path, "PATCH", {
+      base_revision: 1,
+      operation_id: "clear-explicit",
+      project_id: null,
+    });
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), { id, revision: 2 });
+    assert.equal(sql.prepare("SELECT revision FROM board_cases WHERE id=?").get(id).revision, 2);
+  });
 });

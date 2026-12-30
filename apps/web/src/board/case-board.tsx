@@ -1,6 +1,6 @@
 import { generateUuidV7 } from "@ai-chat-app/shared";
 import { Check, Clock, Hourglass, Zap } from "lucide-react";
-import { type ReactNode, useEffect, useRef, useState } from "react";
+import { type ReactNode, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { approveJobApi, retryBoardTurn } from "../conversation/api";
 import { fetchBoard, fetchJobDetail } from "./api";
 import { useGoToConversation } from "./landing";
@@ -31,43 +31,103 @@ function projectColor(id: string | null) {
     : "#9AA0A6";
 }
 
-export function QuickApproval({
+// The board owns the action ledger. Rows are just projections: filtering, moving
+// between sections, or a late response must not create a new user operation.
+type Approval = {
+  kind: "approval";
+  snapshot: string;
+  phase: "checking" | "ready" | "sending" | "unknown" | "refused" | "done";
+  operation: string;
+  target: string;
+};
+type Retry = {
+  kind: "retry";
+  snapshot: string;
+  phase:
+    | "ready"
+    | "checking"
+    | "rechecking"
+    | "sending"
+    | "unknown"
+    | "accepted"
+    | "stale"
+    | "held";
+  operation: string;
+};
+type Action = Approval | Retry;
+class BoardActions {
+  private jobs = new Map<string, Action>();
+  private listeners = new Set<() => void>();
+  get(id: string) {
+    return this.jobs.get(id);
+  }
+  subscribe = (listener: () => void) => {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  };
+  // Synchronous identity check also closes the interval before React re-renders.
+  change(id: string, expected: Action | undefined, next?: Action) {
+    if (this.get(id) !== expected) return false;
+    if (next) this.jobs.set(id, next);
+    else this.jobs.delete(id);
+    for (const listener of this.listeners) listener();
+    return true;
+  }
+}
+function snapshotOf(c: SectionCard) {
+  return JSON.stringify([
+    c.card_key,
+    c.section,
+    c.status,
+    c.updated_at,
+    c.project_id,
+    c.conversation_id,
+    c.member_id,
+    c.message_id,
+  ]);
+}
+function unresolved(a: Action | undefined) {
+  return a && ["sending", "unknown", "rechecking", "held"].includes(a.phase);
+}
+
+function QuickApproval({
   card,
   disabled,
   completed,
+  actions,
+  previous,
+  snapshot,
 }: {
   card: SectionCard;
   disabled: boolean;
   completed: () => void;
+  actions: BoardActions;
+  previous: Action | undefined;
+  snapshot: string;
 }) {
-  const [phase, set] = useState<
-    "closed" | "checking" | "ready" | "sending" | "unknown" | "refused" | "done"
-  >("closed");
-  const [target, setTarget] = useState("");
-  const alive = useRef(true),
-    gate = useRef(false),
-    op = useRef(""),
-    reader = useRef<AbortController | null>(null);
+  const active =
+    previous?.kind === "approval" && previous.snapshot === snapshot ? previous : undefined;
   const valid =
     card.card_type === "job" && card.status === "waiting_approval" && !!card.conversation_id;
-  useEffect(() => {
-    alive.current = true;
-    return () => {
-      alive.current = false;
-      reader.current?.abort();
-    };
-  }, []);
   async function check() {
-    if (!valid || disabled || gate.current) return;
-    gate.current = true;
-    set("checking");
-    reader.current?.abort();
-    const owner = new AbortController();
-    reader.current = owner;
+    if (!valid || disabled || active || unresolved(previous)) return;
+    const checking: Approval = {
+      kind: "approval",
+      snapshot,
+      phase: "checking",
+      operation: "",
+      target: "",
+    };
+    if (!actions.change(card.card_key, previous, checking)) return;
     try {
-      const { job, conversation } = await fetchJobDetail(card.card_key, owner.signal);
-      if (!alive.current || owner.signal.aborted) return;
+      const { job, conversation } = await fetchJobDetail(
+        card.card_key,
+        new AbortController().signal,
+      );
       if (
+        job.id !== card.card_key ||
         job.status !== "waiting_approval" ||
         !job.result_message_id ||
         job.result_message_id === job.message_id ||
@@ -79,30 +139,32 @@ export function QuickApproval({
       )
         throw Error();
       const doc = job.verified_approval_target;
-      setTarget(
+      const target =
         "対象ジョブ：" +
-          card.title +
-          "（" +
-          job.id +
-          "）" +
-          (doc ? "／文書 " + doc.document_id + " 改訂 " + doc.revision : "") +
-          "。承認するとこのジョブが完了し、同じ担当の後続ジョブを受け付けます。",
-      );
-      op.current ||= crypto.randomUUID();
-      set("ready");
+        card.title +
+        "（" +
+        job.id +
+        "）" +
+        (doc ? "／文書 " + doc.document_id + " 改訂 " + doc.revision : "") +
+        "。承認するとこのジョブが完了し、同じ担当の後続ジョブを受け付けます。";
+      actions.change(card.card_key, checking, {
+        ...checking,
+        phase: "ready",
+        operation: crypto.randomUUID(),
+        target,
+      });
     } catch {
-      if (alive.current && !owner.signal.aborted) set("refused");
-    } finally {
-      gate.current = false;
+      actions.change(card.card_key, checking, { ...checking, phase: "refused" });
     }
   }
   async function confirm() {
-    if (disabled || !valid || gate.current || !(phase === "ready" || phase === "unknown")) return;
-    gate.current = true;
-    set("sending");
+    if (disabled || !valid || !active || !(active.phase === "ready" || active.phase === "unknown"))
+      return;
+    const sending: Approval = { ...active, phase: "sending" };
+    if (!actions.change(card.card_key, active, sending)) return;
     try {
       const response = await approveJobApi(card.card_key, {
-        operationId: op.current,
+        operationId: active.operation,
         approvalSource: "job_detail",
       });
       const r = response as Record<string, unknown> | null;
@@ -115,53 +177,53 @@ export function QuickApproval({
         !r.successor_job_id
       )
         throw Error();
-      if (alive.current) {
-        set("done");
-        completed();
-      }
+      if (actions.change(card.card_key, sending, { ...active, phase: "done" })) completed();
     } catch (e) {
-      if (alive.current)
-        set(
+      // A later rejection does not settle an earlier response that was lost.
+      actions.change(card.card_key, sending, {
+        ...active,
+        phase:
+          active.phase !== "unknown" &&
           typeof e === "object" &&
-            e !== null &&
-            "status" in e &&
-            Number(e.status) >= 400 &&
-            Number(e.status) < 500
+          e !== null &&
+          "status" in e &&
+          Number(e.status) >= 400 &&
+          Number(e.status) < 500
             ? "refused"
             : "unknown",
-        );
-    } finally {
-      gate.current = false;
+      });
     }
   }
-  if (phase === "refused")
+  if (active?.phase === "refused")
     return <span role="status">最新の依頼を元の会話で確認してください。</span>;
-  if (phase === "closed" || phase === "checking")
+  if (!active || active.phase === "checking")
     return (
       <button
         type="button"
         className="primary"
-        disabled={disabled || !valid || phase === "checking"}
+        disabled={disabled || !valid || active?.phase === "checking"}
         onClick={() => void check()}
       >
         <Check size={12} /> 承認
       </button>
     );
-  if (phase === "done") return null;
+  if (active.phase === "done") return null;
   return (
     <div role="dialog" aria-label="承認の確認" className="u32-confirm">
-      <p>{target}</p>
-      {phase === "unknown" && <p>結果未確認。同じ操作として再確認できます。</p>}
-      <button type="button" disabled={phase === "sending"} onClick={() => set("closed")}>
-        戻る
-      </button>
+      <p>{active.target}</p>
+      {active.phase === "unknown" && <p>結果未確認。同じ操作として再確認できます。</p>}
+      {active.phase === "ready" && (
+        <button type="button" onClick={() => actions.change(card.card_key, active)}>
+          戻る
+        </button>
+      )}
       <button
         type="button"
         className="primary"
-        disabled={disabled || phase === "sending"}
+        disabled={disabled || active.phase === "sending"}
         onClick={() => void confirm()}
       >
-        {phase === "unknown" ? "同じ承認の結果を確認" : "承認を確定"}
+        {active.phase === "unknown" ? "同じ承認の結果を確認" : "承認を確定"}
       </button>
     </div>
   );
@@ -174,6 +236,7 @@ function Row({
   store,
   onSuccess,
   received,
+  actions,
 }: {
   c: SectionCard;
   all: boolean;
@@ -181,21 +244,36 @@ function Row({
   store: BoardStore;
   onSuccess: () => void;
   received: number;
+  actions: BoardActions;
 }) {
   const open = useOpenJobDetail(),
     go = useGoToConversation(),
-    [detail, setDetail] = useState(false),
-    [retry, setRetry] = useState(false),
-    [retryState, setRetryState] = useState<"idle" | "sending" | "accepted" | "unknown" | "stale">(
-      "idle",
-    );
-  const retryGate = useRef(false);
+    [detail, setDetail] = useState(false);
+  const previous = useSyncExternalStore(actions.subscribe, () =>
+    c.card_type === "job" ? actions.get(c.card_key) : undefined,
+  );
+  const snapshot = snapshotOf(c);
+  const retry = previous?.kind === "retry" && previous.snapshot === snapshot ? previous : undefined;
+  const retryState = retry?.phase;
+  const held =
+    unresolved(previous) && (previous?.snapshot !== snapshot || previous?.phase === "held");
+  // A preflight read is cancellable; a write that already left must settle in
+  // the board ledger even if its originating row is no longer on screen.
+  const reader = useRef<{ owner: AbortController; snapshot: string } | null>(null);
+  useEffect(() => {
+    const owner = new AbortController();
+    reader.current = { owner, snapshot };
+    return () => owner.abort();
+  }, [snapshot]);
   async function retryConfirmed() {
+    const view = reader.current;
+    const signal = view?.snapshot === snapshot ? view.owner.signal : undefined;
     if (
+      !signal ||
+      signal.aborted ||
       stale ||
-      retryGate.current ||
-      retryState === "accepted" ||
       !retry ||
+      !(retry.phase === "ready" || retry.phase === "unknown") ||
       c.card_type !== "job" ||
       !c.message_id ||
       !c.member_id ||
@@ -203,10 +281,18 @@ function Row({
       !["failed", "unresumable"].includes(c.status)
     )
       return;
-    retryGate.current = true;
-    setRetryState("sending");
+    const checking: Retry = {
+      ...retry,
+      phase: retry.phase === "unknown" ? "rechecking" : "checking",
+    };
+    if (!actions.change(c.card_key, retry, checking)) return;
+    let owner = checking;
     try {
-      const { job, conversation } = await fetchJobDetail(c.card_key, new AbortController().signal);
+      const { job, conversation } = await fetchJobDetail(c.card_key, signal);
+      if (signal.aborted) {
+        actions.change(c.card_key, owner, retry);
+        return;
+      }
       if (
         job.id !== c.card_key ||
         job.status !== c.status ||
@@ -216,25 +302,40 @@ function Row({
         conversation?.id !== c.conversation_id ||
         conversation.project_id !== c.project_id
       ) {
-        setRetryState("stale");
+        actions.change(c.card_key, owner, {
+          ...retry,
+          phase: retry.phase === "unknown" ? "held" : "stale",
+        });
         return;
       }
-      // Same failed snapshot -> same user-message id, even across reloads or windows.
-      const hash = await crypto.subtle.digest(
-        "SHA-256",
-        new TextEncoder().encode(JSON.stringify(["u32-retry-v1", job.id, job.updated_at])),
-      );
-      const messageId = generateUuidV7({
-        timestampMs: Date.parse(job.updated_at),
-        randomBytes: new Uint8Array(hash).slice(0, 10),
-      });
+      let messageId = retry.operation;
+      if (!messageId) {
+        const hash = await crypto.subtle.digest(
+          "SHA-256",
+          new TextEncoder().encode(JSON.stringify(["u32-retry-v1", job.id, job.updated_at])),
+        );
+        messageId = generateUuidV7({
+          timestampMs: Date.parse(job.updated_at),
+          randomBytes: new Uint8Array(hash).slice(0, 10),
+        });
+      }
+      if (signal.aborted) {
+        actions.change(c.card_key, owner, retry);
+        return;
+      }
+      const sending: Retry = { ...retry, phase: "sending", operation: messageId };
+      if (!actions.change(c.card_key, owner, sending)) return;
+      owner = sending;
       await retryBoardTurn(c.conversation_id, c.member_id, c.message_id, c.card_key, messageId);
-      setRetryState("accepted");
-      void store.refresh();
+      if (actions.change(c.card_key, owner, { ...owner, phase: "accepted" })) void store.refresh();
     } catch {
-      setRetryState("unknown");
-    } finally {
-      retryGate.current = false;
+      // If preflight failed, nothing was sent on this attempt. Never discard a
+      // previous ambiguous send just because a subsequent read failed.
+      actions.change(
+        c.card_key,
+        owner,
+        owner.phase === "sending" ? { ...owner, phase: "unknown" } : retry,
+      );
     }
   }
   const live = c.card_type === "job" && (c.status === "running" || c.status === "handoff"),
@@ -319,7 +420,7 @@ function Row({
           )}
         </small>
         <div className="u32-actions">
-          {live && stale ? (
+          {live && (stale || held) ? (
             <button type="button" disabled>
               停止
             </button>
@@ -344,20 +445,29 @@ function Row({
               {c.section === "working" ? "詳細 ›" : "詳細"}
             </button>
           )}
+          {held && (
+            <span role="status">
+              前の操作は結果未確認です。対象が変わったため保留しています。元の会話で確認してください。
+            </span>
+          )}
           {c.section === "awaiting_action" && (
             <>
               <button type="button" disabled={!c.conversation_id} onClick={visit}>
                 会話
               </button>
-              <QuickApproval
-                key={c.card_key + ":" + c.updated_at}
-                card={c}
-                disabled={stale}
-                completed={onSuccess}
-              />
+              {!held && (
+                <QuickApproval
+                  actions={actions}
+                  previous={previous}
+                  snapshot={snapshot}
+                  card={c}
+                  disabled={stale}
+                  completed={onSuccess}
+                />
+              )}
             </>
           )}
-          {(c.section === "failed" || c.section === "stopped") && (
+          {!held && (c.section === "failed" || c.section === "stopped") && (
             <button
               type="button"
               className="primary"
@@ -367,20 +477,25 @@ function Row({
                 !c.conversation_id ||
                 !c.message_id ||
                 !c.member_id ||
-                retryState === "sending" ||
-                retryState === "accepted"
+                (!!retry && retry.phase !== "ready")
               }
               title={
                 c.card_type === "case" ? "案件の発生源を再実行対象とはみなしません" : undefined
               }
-              onClick={() => setRetry(!retry)}
+              onClick={() =>
+                actions.change(
+                  c.card_key,
+                  previous,
+                  retry ? undefined : { kind: "retry", phase: "ready", snapshot, operation: "" },
+                )
+              }
             >
               再実行
             </button>
           )}
         </div>
       </div>
-      {retry && (
+      {retry && !held && (
         <div className="u32-confirm">
           <p>
             {retryState === "accepted"
@@ -393,10 +508,10 @@ function Row({
                     c.title +
                     "」の元の依頼を引用し、同じ担当へ新しいターンで再依頼します。外部の処理が済んでいないことを確認してください。"}
           </p>
-          {!["accepted", "stale"].includes(retryState) && (
+          {!["accepted", "stale"].includes(retry.phase) && (
             <button
               type="button"
-              disabled={stale || retryState === "sending"}
+              disabled={stale || !(retryState === "ready" || retryState === "unknown")}
               onClick={() => void retryConfirmed()}
             >
               {retryState === "unknown" ? "同じ依頼の結果を確認" : "再実行を依頼する"}
@@ -463,7 +578,9 @@ export function CaseBoard({
     [limit, more] = useState(20),
     [history, setHistory] = useState(false),
     [toast, say] = useState("");
+  const [actions] = useState(() => new BoardActions());
   const [hiding, hide] = useState<string | null>(null);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: both the project head and an explicit refresh invalidate this board read.
   useEffect(() => {
     if (!all || !visible) return;
     const ctrl = new AbortController();
@@ -508,7 +625,7 @@ export function CaseBoard({
   };
   return (
     <section data-testid="s14-board" className="u32">
-      <div className="u32-scope" aria-label="表示範囲">
+      <nav className="u32-scope" aria-label="表示範囲">
         {[true, false].map((v) => (
           <button
             type="button"
@@ -524,7 +641,7 @@ export function CaseBoard({
             {v ? "全案件" : "このPJ"}
           </button>
         ))}
-      </div>
+      </nav>
       {data && <span className="u32-count">要対応 {data.action_required_total}件</span>}
       {locked && (
         <p role="alert">
@@ -575,23 +692,32 @@ export function CaseBoard({
             const list = cards.filter(show),
               done = section === "completed";
             const local = section === "working" ? pendingRows(filter, self, all) : null;
+            const completedSet =
+              done && history
+                ? list.filter(
+                    (c) => Date.parse(c.updated_at) < Date.parse(data.generated_at) - 7 * 86400000,
+                  )
+                : list;
             const render = (c: SectionCard) => (
               <div
                 className="u32-slot"
                 data-hidden={
-                  hiding === c.card_key && c.card_type === "job" && c.section === "awaiting_action"
+                  hiding === snapshotOf(c) &&
+                  c.card_type === "job" &&
+                  c.section === "awaiting_action"
                 }
                 key={c.card_type + ":" + c.card_key}
               >
                 <Row
                   c={c}
                   all={all}
+                  actions={actions}
                   store={store}
                   stale={locked}
                   received={Date.parse(data.generated_at)}
                   onSuccess={() => {
                     say("承認しました（会話に記録）");
-                    hide(c.card_key);
+                    hide(snapshotOf(c));
                     refresh();
                   }}
                 />
@@ -620,21 +746,9 @@ export function CaseBoard({
                       inert={!expanded}
                     >
                       <div className="u32-fold-body">
-                        {(history
-                          ? list.filter(
-                              (c) =>
-                                Date.parse(c.updated_at) <
-                                Date.parse(data.generated_at) - 7 * 86400000,
-                            )
-                          : list.slice(0, limit)
-                        ).map(render)}
-                        {history &&
-                          !list.some(
-                            (c) =>
-                              Date.parse(c.updated_at) <
-                              Date.parse(data.generated_at) - 7 * 86400000,
-                          ) && <p>7日より前の履歴はありません。</p>}
-                        {list.length > limit && !history && (
+                        {completedSet.slice(0, limit).map(render)}
+                        {history && !completedSet.length && <p>7日より前の履歴はありません。</p>}
+                        {completedSet.length > limit && (
                           <button type="button" onClick={() => more(limit + 20)}>
                             もっと見る
                           </button>

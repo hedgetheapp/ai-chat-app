@@ -205,6 +205,56 @@ describe("U-32 authenticated case writes and board views", () => {
         .first(),
     ).toEqual({ revision: 3, state: "completed", title: "改題" });
   }, 60000);
+  async function referencedCase() {
+    const projectId = id();
+    await harness.appDb
+      .prepare("INSERT INTO projects(id,name,created_at,updated_at) VALUES (?,?,?,?)")
+      .bind(projectId, "revision fixture", iso(), iso())
+      .run();
+    const res = await post("/api/v1/cases", { ...base, operation_id: id(), project_id: projectId });
+    expect(res.status).toBe(201);
+    const { id: caseId, revision } = (await res.json()) as { id: string; revision: number };
+    expect(revision).toBe(1);
+    const path = "/api/v1/cases/" + caseId;
+    const row = () =>
+      harness.appDb
+        .prepare("SELECT project_id,revision FROM board_cases WHERE id=?")
+        .bind(caseId)
+        .first();
+    return { projectId, caseId, path, row };
+  }
+
+  test("deleting a referenced project retains the case, rejects the stale PATCH, and accepts its current revision", async () => {
+    const { projectId, caseId, path, row } = await referencedCase();
+    await harness.appDb.prepare("DELETE FROM projects WHERE id=?").bind(projectId).run();
+    expect(await row()).toEqual({ project_id: null, revision: 2 });
+    const patch = (revision: number) =>
+      userReq(path, "PATCH", {
+        operation_id: id(),
+        base_revision: revision,
+        title: "確認後の改題",
+      });
+    const conflict = await patch(1);
+    expect(conflict.status).toBe(409);
+    expect(await conflict.json()).toMatchObject({ current_revision: 2 });
+    const ok = await patch(2);
+    expect(ok.status).toBe(200);
+    expect(await ok.json()).toEqual({ id: caseId, revision: 3 });
+    expect(await row()).toEqual({ project_id: null, revision: 3 });
+  }, 60000);
+
+  test("an explicit PATCH clearing a reference advances the stored revision exactly once", async () => {
+    const { caseId, path, row } = await referencedCase();
+    const ok = await userReq(path, "PATCH", {
+      operation_id: id(),
+      base_revision: 1,
+      project_id: null,
+    });
+    expect(ok.status).toBe(200);
+    expect(await ok.json()).toEqual({ id: caseId, revision: 2 });
+    expect(await row()).toEqual({ project_id: null, revision: 2 });
+  }, 60000);
+
   test("project and cross-project sections include null associations and count precisely the four action states", async () => {
     const project = id(),
       other = id();
