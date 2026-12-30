@@ -670,8 +670,9 @@ function RevisionReview({ documentId, panel = false }: { documentId: string; pan
             {archive && (
               <Dialog title="アーカイブの確認" close={() => setArchive(false)}>
                 <p>
-                  『{value.proposal.title}』をアーカイブします。通常一覧・新規リンク候補・AI参照から除外されます。
-                  Phase 1 では復元できません。
+                  『{value.proposal.title}
+                  』をアーカイブします。通常一覧・新規リンク候補・AI参照から除外されます。 Phase 1
+                  では復元できません。
                 </p>
                 <button type="button" onClick={() => setArchive(false)}>
                   キャンセル
