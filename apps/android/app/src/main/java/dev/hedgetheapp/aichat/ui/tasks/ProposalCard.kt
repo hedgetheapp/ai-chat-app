@@ -88,13 +88,25 @@ fun ProposalCard(
     val blockedKeys = nonRetryableBlockedKeys(proposal, failures, appliedKeys, knownMemberIds)
     val allApplied = proposal.allItemKeys().isNotEmpty() &&
         appliedKeys.containsAll(proposal.allItemKeys().toSet())
+    // S16 review (required 1): the apply button and the adjusting hint
+    // share ONE copy source ([proposalApprovalCopy]), exactly like the
+    // Web's approvalCopy(), so the hint can never name a button that
+    // does not exist.
+    val approvalCopy = proposalApprovalCopy(proposal, sendSelection, todayIso)
     val applyEnabled = !applying && (pendingSelection != null || sendSelection.isNotEmpty())
     val applyLabel = when {
         applying -> "反映中"
         pendingSelection != null -> "未確定の${pendingSelection.size}件を再送して確認"
         allApplied && failures.isEmpty() -> "反映済み"
-        else -> "${sendSelection.size}件を反映"
+        else -> approvalCopy.action
     }
+    // S16 review (required 2): with no adjustable item left (e.g. every
+    // item already applied, so every checkbox is locked) 「調整」 is
+    // disabled, like the Web (proposal-card.tsx). A user who merely
+    // unchecked everything still has adjustable items, so 調整 stays
+    // enabled for them.
+    val adjustEnabled = !applying && !selectionLocked &&
+        hasAdjustableProposalItems(proposal, appliedKeys)
 
     Surface(
         modifier = Modifier.fillMaxWidth(),
@@ -220,12 +232,14 @@ fun ProposalCard(
                 )
             }
 
-            if (adjusting && pendingSelection == null) {
+            if (shouldShowProposalAdjustHint(adjusting, pendingSelection)) {
                 // The Web shows copy.hint in its live region while
                 // adjusting; the count follows the current sendable
                 // selection, so toggling checkboxes updates the text.
+                // The hint text IS approvalCopy.hint, whose action is the
+                // same string the apply button below renders.
                 Text(
-                    text = proposalAdjustHint(proposal, sendSelection, todayIso),
+                    text = approvalCopy.hint,
                     style = MaterialTheme.typography.bodySmall,
                     color = ChatColor.MutedForeground
                 )
@@ -238,7 +252,7 @@ fun ProposalCard(
             ) {
                 Surface(
                     onClick = onAdjust,
-                    enabled = !applying && !selectionLocked,
+                    enabled = adjustEnabled,
                     modifier = Modifier.heightIn(min = 44.dp),
                     shape = ChatShape.Pill,
                     color = ChatColor.Surface,
@@ -580,28 +594,40 @@ internal fun proposalItemDisplayTitle(
 }
 
 /**
- * The approval hint shown while adjusting, ported from the Web card's
- * `approvalCopy` (apps/web/src/conversation/proposal-card.tsx): the
- * wording depends on the target date, whether the target day is today
- * (Asia/Tokyo) with add-only selections, and the selected counts per
- * item kind. [selectedKeys] is the selection the hint describes (the
- * card passes its sendable selection).
+ * The approval copy for a proposal card, ported from the Web card's
+ * `approvalCopy` (apps/web/src/conversation/proposal-card.tsx): ONE
+ * generated [action] feeds BOTH the apply button's label and the
+ * adjusting hint (which quotes the action), so the two can never
+ * diverge (S16 review, required 1). The wording depends on the target
+ * date, whether the target day is today (Asia/Tokyo) with add-only
+ * selections, and the selected counts per item kind. [selectedKeys] is
+ * the selection the copy describes (the card passes its sendable
+ * selection).
  */
-internal fun proposalAdjustHint(
+internal data class ProposalApprovalCopy(val action: String, val hint: String)
+
+internal fun proposalApprovalCopy(
     proposal: TaskOrganizeProposal,
     selectedKeys: Set<String>,
     todayIso: String
-): String {
+): ProposalApprovalCopy {
     val addCount = proposal.add_user_tasks.count { it.item_key in selectedKeys }
     val delegateCount = proposal.delegate_ai_tasks.count { it.item_key in selectedKeys }
     val orderCount = proposal.reorder_user_tasks.count { it.item_key in selectedKeys }
     val linkCount = proposal.link_documents.count { it.item_key in selectedKeys }
     val total = addCount + delegateCount + orderCount + linkCount
     if (total > 0 && proposal.target_date == todayIso && addCount == total) {
-        return "追加する項目を選び、最後に「今日のタスクへ追加」を押してください（選択${total}件）。"
+        val action = "今日のタスクへ追加"
+        return ProposalApprovalCopy(
+            action = action,
+            hint = "追加する項目を選び、最後に「${action}」を押してください（選択${total}件）。"
+        )
     }
     if (total == 0) {
-        return "反映する項目を選択してください。選択0件のままでは反映できません。"
+        return ProposalApprovalCopy(
+            action = "反映する項目を選択",
+            hint = "反映する項目を選択してください。選択0件のままでは反映できません。"
+        )
     }
     val effects = listOfNotNull(
         if (addCount > 0) "本人タスクを追加 ${addCount}件" else null,
@@ -610,8 +636,35 @@ internal fun proposalAdjustHint(
         if (linkCount > 0) "ノートを紐づけ ${linkCount}件" else null
     ).joinToString("・")
     val action = "${formatTargetDate(proposal.target_date)}の選択${total}件を反映（${effects}）"
-    return "反映する項目を選び、対象日と効果を確認して「${action}」を押してください。"
+    return ProposalApprovalCopy(
+        action = action,
+        hint = "反映する項目を選び、対象日と効果を確認して「${action}」を押してください。"
+    )
 }
+
+/** The approval hint shown while adjusting: [proposalApprovalCopy]'s hint. */
+internal fun proposalAdjustHint(
+    proposal: TaskOrganizeProposal,
+    selectedKeys: Set<String>,
+    todayIso: String
+): String = proposalApprovalCopy(proposal, selectedKeys, todayIso).hint
+
+/**
+ * Whether any item can still be adjusted (S16 review, required 2): an
+ * item stops being adjustable only once it is APPLIED (its checkbox is
+ * locked). Unchecking every item by hand leaves them all adjustable,
+ * so this is deliberately NOT derived from the current selection.
+ */
+internal fun hasAdjustableProposalItems(
+    proposal: TaskOrganizeProposal,
+    appliedKeys: Set<String>
+): Boolean = proposal.allItemKeys().any { it !in appliedKeys }
+
+/** The adjusting hint is never shown while a pending operation exists. */
+internal fun shouldShowProposalAdjustHint(
+    adjusting: Boolean,
+    pendingSelection: Set<String>?
+): Boolean = adjusting && pendingSelection == null
 
 private fun formatTargetDate(targetDate: String): String {
     val date = runCatching { LocalDate.parse(targetDate) }.getOrNull() ?: return targetDate

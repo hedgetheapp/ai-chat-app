@@ -131,6 +131,33 @@ internal fun ConversationScreenActions(
     // new operation_id (handled inside the store).
     val proposalStore = services.proposalApplyStore
     val proposalStates by proposalStore.states.collectAsState()
+    // S16 review (required 3): "today" (Tokyo) for the proposal hint
+    // must follow the date across the Tokyo midnight, like TasksScreen:
+    // a bare LocalDate.now(...) evaluated during composition never
+    // re-runs when the date rolls over while this screen stays open.
+    // Re-evaluate on every resume, and wake exactly at the next Tokyo
+    // midnight (re-armed on resume, since `delay` does not count
+    // deep-sleep time — same reasoning as TasksScreen required 7).
+    var todayTokyo by remember {
+        mutableStateOf(dev.hedgetheapp.aichat.ui.tasks.todayInTokyo(Instant.now()))
+    }
+    var todayResumeTick by remember { mutableIntStateOf(0) }
+    val todayView = LocalView.current
+    DisposableEffect(todayView) {
+        val owner = todayView.findViewTreeLifecycleOwner()
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                todayTokyo = dev.hedgetheapp.aichat.ui.tasks.todayInTokyo(Instant.now())
+                todayResumeTick++
+            }
+        }
+        owner?.lifecycle?.addObserver(observer)
+        onDispose { owner?.lifecycle?.removeObserver(observer) }
+    }
+    LaunchedEffect(todayTokyo, todayResumeTick) {
+        delay(dev.hedgetheapp.aichat.ui.tasks.nextTokyoMidnightDelayMillis(Instant.now()))
+        todayTokyo = dev.hedgetheapp.aichat.ui.tasks.todayInTokyo(Instant.now())
+    }
     val applyProposal: (Message, TaskOrganizeProposal) -> Unit = { message, proposal ->
         val storeKey = proposalStore.key(conversationId, message.id)
         // The send runs on the store's process scope (AppServices), not on
@@ -391,7 +418,7 @@ internal fun ConversationScreenActions(
                                     pendingSelection = cardState.pending?.selection,
                                     error = cardState.error,
                                     adjusting = cardState.adjusting,
-                                    todayIso = LocalDate.now(ZoneId.of("Asia/Tokyo")).toString(),
+                                    todayIso = todayTokyo.toString(),
                                     onAdjust = { proposalStore.setAdjusting(storeKey, true) },
                                     onApply = { applyProposal(message, parsed) },
                                 )
