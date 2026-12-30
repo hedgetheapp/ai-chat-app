@@ -30,6 +30,7 @@ export interface OutboxLookupsState {
   readonly membersStatus: OutboxLookupStatus;
   readonly projectRostersById: ReadonlyMap<string, readonly OutboxMemberSummary[]>;
   readonly projectRostersStatus: OutboxLookupStatus;
+  readonly projectRostersStatusById: ReadonlyMap<string, OutboxLookupStatus>;
   readonly projectsById: ReadonlyMap<string, ReturnType<typeof useProjects>["projects"][number]>;
   readonly membersLoaded: boolean;
   readonly getAdoptedConversations: () => AdoptedConversationsSnapshot;
@@ -45,12 +46,43 @@ export function projectIdForConversation(
   conversation: OutboxConversationSummary | undefined,
   conversationsById: ReadonlyMap<string, OutboxConversationSummary>,
 ): string | null {
-  if (!conversation) return null;
-  if (conversation.project_id) return conversation.project_id;
-  if (conversation.parent_conversation_id) {
-    return conversationsById.get(conversation.parent_conversation_id)?.project_id ?? null;
+  const resolution = resolveConversationProject(conversation, conversationsById);
+  return resolution.kind === "project" ? resolution.projectId : null;
+}
+
+/**
+ * 会話の所属の解決結果 (U-23 R4 必須15)。
+ * - "main": メイン会話（またはメイン会話のスレッド）と確認できた
+ * - "project": 所属プロジェクトを確認できた
+ * - "unknown": 会話自体が未取得、親会話が未取得、または所属を辿れない。
+ *   未確認をメイン会話とみなして全体名鑑で検証してはならない。
+ */
+export type ConversationProjectResolution =
+  | { readonly kind: "main" }
+  | { readonly kind: "project"; readonly projectId: string }
+  | { readonly kind: "unknown" };
+
+export function resolveConversationProject(
+  conversation: OutboxConversationSummary | undefined,
+  conversationsById: ReadonlyMap<string, OutboxConversationSummary>,
+): ConversationProjectResolution {
+  if (!conversation) return { kind: "unknown" };
+  let current: OutboxConversationSummary | undefined = conversation;
+  const seen = new Set<string>();
+  while (current) {
+    if (seen.has(current.id)) return { kind: "unknown" };
+    seen.add(current.id);
+    if (current.project_id) return { kind: "project", projectId: current.project_id };
+    if (current.scope_type === "main" && !current.parent_conversation_id) return { kind: "main" };
+    if (current.scope_type === "project_stream") return { kind: "unknown" };
+    if (!current.parent_conversation_id) {
+      // 親を持たないのに main でも project_stream でもない会話は所属未確認。
+      return current.scope_type === "main" ? { kind: "main" } : { kind: "unknown" };
+    }
+    current = conversationsById.get(current.parent_conversation_id);
+    if (!current) return { kind: "unknown" };
   }
-  return null;
+  return { kind: "unknown" };
 }
 
 /** 複数の取得状態を「最も進んでいないもの」に合わせる（検証は未完了側へ倒す）。 */
@@ -89,6 +121,11 @@ export function useOutboxLookups(fetchFn: typeof fetch = globalThis.fetch): Outb
     ReadonlyMap<string, readonly OutboxMemberSummary[]>
   >(new Map());
   const [projectRostersStatus, setProjectRostersStatus] = useState<OutboxLookupStatus>("loading");
+  // U-23 R4 必須18: 取得状態はプロジェクト単位で保持する。無関係な
+  // プロジェクトの失敗が、正常なプロジェクトの検証まで error にしない。
+  const [projectRostersStatusById, setProjectRostersStatusById] = useState<
+    ReadonlyMap<string, OutboxLookupStatus>
+  >(new Map());
   const rostersControllerRef = useRef<AbortController | null>(null);
   const rostersRequestIdRef = useRef(0);
 
@@ -105,16 +142,33 @@ export function useOutboxLookups(fetchFn: typeof fetch = globalThis.fetch): Outb
       rostersControllerRef.current = controller;
       const requestId = rostersRequestIdRef.current + 1;
       rostersRequestIdRef.current = requestId;
+      const isCurrent = () =>
+        !controller.signal.aborted && rostersRequestIdRef.current === requestId;
       if (projectIds.size === 0) {
         setProjectRosters(new Map());
+        setProjectRostersStatusById(new Map());
         setProjectRostersStatus("success");
         return;
       }
+      // この取得対象に含まれないプロジェクトの古い結果は残さない。
+      setProjectRosters((prev) => new Map([...prev].filter(([pid]) => projectIds.has(pid))));
+      setProjectRostersStatusById(new Map([...projectIds].map((pid) => [pid, "loading" as const])));
       setProjectRostersStatus("loading");
-      try {
-        const entries = await Promise.all(
-          [...projectIds].map(async (pid) => {
+      // U-23 R4 必須18: プロジェクトごとに独立して取得し、成否も個別に
+      // 反映する (Promise.all で一括に倒さない)。
+      let settled = 0;
+      let anyError = false;
+      const finishOne = () => {
+        settled += 1;
+        if (settled === projectIds.size && isCurrent()) {
+          setProjectRostersStatus(anyError ? "error" : "success");
+        }
+      };
+      await Promise.all(
+        [...projectIds].map(async (pid) => {
+          try {
             const assignments = await fetchProjectMembers(pid, controller.signal, fetchFn);
+            if (!isCurrent()) return;
             const seen = new Set<string>();
             const roster: OutboxMemberSummary[] = [];
             for (const a of assignments) {
@@ -133,18 +187,19 @@ export function useOutboxLookups(fetchFn: typeof fetch = globalThis.fetch): Outb
                 });
               }
             }
-            return [pid, roster] as const;
-          }),
-        );
-        if (controller.signal.aborted || rostersRequestIdRef.current !== requestId) return;
-        setProjectRosters(new Map(entries));
-        setProjectRostersStatus("success");
-      } catch {
-        if (controller.signal.aborted || rostersRequestIdRef.current !== requestId) return;
-        // 取得できない roster は「有効な宛先なし」ではなく検証不能として
-        // error に倒し、確定を止める（画面側が status を合成する）。
-        setProjectRostersStatus("error");
-      }
+            setProjectRosters((prev) => new Map(prev).set(pid, roster));
+            setProjectRostersStatusById((prev) => new Map(prev).set(pid, "success"));
+          } catch {
+            if (!isCurrent()) return;
+            anyError = true;
+            // 取得できない roster は検証不能として、そのプロジェクトだけ
+            // error に倒す。他プロジェクトの成功結果は採用したままにする。
+            setProjectRostersStatusById((prev) => new Map(prev).set(pid, "error"));
+          } finally {
+            finishOne();
+          }
+        }),
+      );
     },
     [fetchFn],
   );
@@ -271,6 +326,7 @@ export function useOutboxLookups(fetchFn: typeof fetch = globalThis.fetch): Outb
     membersStatus,
     projectRostersById: projectRosters,
     projectRostersStatus,
+    projectRostersStatusById,
     projectsById,
     membersLoaded: membersStatus === "success",
     getAdoptedConversations,

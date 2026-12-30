@@ -37,12 +37,22 @@ private data class SheetData(
     val projectName: String?,
 )
 
+/**
+ * U-23 R4 必須17: 編成の書き込み中はシートを閉じられない。閉じる操作が
+ * 保存完了より先に会話側の再取得を発火すると、変更前の一覧が
+ * 「取得成功・送信可」として採用されてしまうため。
+ */
+internal fun sheetCloseAllowed(busy: Boolean): Boolean = !busy
+
 @Composable
 internal fun ProjectMembersSheet(
     services: AppServices,
     projectId: String,
     onClose: () -> Unit,
     onAuthExpired: () -> Unit,
+    // 保存がサーバーで確定した後に呼ばれる。会話側はこの通知を受けて
+    // 初めて再取得する (閉じる操作起点の再取得だけに頼らない)。
+    onMembersChanged: () -> Unit = {},
 ) {
     val scope = rememberCoroutineScope()
     val expire by rememberUpdatedState(onAuthExpired)
@@ -144,7 +154,13 @@ internal fun ProjectMembersSheet(
             try {
                 val result = withContext(Dispatchers.IO) { block() }
                 when (result) {
-                    is ApiResult.Ok -> onSuccess()
+                    is ApiResult.Ok -> {
+                        onSuccess()
+                        // U-23 R4 必須17: 保存結果が確定した時点で会話側へ
+                        // 再取得を通知する。シートが閉じられる前にサーバー
+                        // 反映が済んでいることが保証される。
+                        onMembersChanged()
+                    }
                     is ApiResult.Err -> {
                         onFailure?.invoke()
                         when (result.kind) {
@@ -193,7 +209,7 @@ internal fun ProjectMembersSheet(
     }
 
     Dialog(
-        onDismissRequest = onClose,
+        onDismissRequest = { if (sheetCloseAllowed(busy)) onClose() },
         properties = DialogProperties(usePlatformDefaultWidth = false),
     ) {
         Surface(modifier = Modifier.fillMaxSize()) {
@@ -209,7 +225,10 @@ internal fun ProjectMembersSheet(
                         style = MaterialTheme.typography.titleMedium,
                         modifier = Modifier.weight(1f),
                     )
-                    IconButton(onClick = onClose) {
+                    IconButton(
+                        onClick = { if (sheetCloseAllowed(busy)) onClose() },
+                        enabled = sheetCloseAllowed(busy),
+                    ) {
                         Icon(LucideIcons.X, contentDescription = "閉じる")
                     }
                 }
@@ -477,7 +496,10 @@ internal fun ProjectMembersSheet(
                     horizontalArrangement = Arrangement.End,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Button(onClick = onClose) { Text("完了") }
+                    Button(
+                        onClick = { if (sheetCloseAllowed(busy)) onClose() },
+                        enabled = sheetCloseAllowed(busy),
+                    ) { Text("完了") }
                 }
             }
         }

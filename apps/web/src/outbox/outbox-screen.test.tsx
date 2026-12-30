@@ -209,6 +209,8 @@ interface MockLookupOptions {
     readonly member_id: string;
     readonly is_active?: boolean;
   }[];
+  // U-23 R4 必須18: プロジェクト別の配属取得を差し替える (片方だけ失敗等)。
+  readonly projectMembersHandler?: (projectId: string) => Promise<Response> | Response;
 }
 
 function mockOutboxApis(options: MockLookupOptions = {}) {
@@ -259,6 +261,7 @@ function mockOutboxApis(options: MockLookupOptions = {}) {
     const projectMembersMatch = endpoint.pathname.match(/^\/api\/v1\/projects\/([^/]+)\/members$/);
     if (projectMembersMatch) {
       const projectId = decodeURIComponent(projectMembersMatch[1] ?? "");
+      if (options.projectMembersHandler) return await options.projectMembersHandler(projectId);
       const assignmentList =
         options.projectAssignments ??
         members
@@ -1054,6 +1057,170 @@ describe("S21 OutboxScreen", () => {
     expect(unassignedBox).toBeChecked();
     expect(within(form).getByRole("button", { name: "修正して再送を確定" })).toBeDisabled();
     expect(stub.replaceFailed).not.toHaveBeenCalled();
+  });
+
+  // 4f. U-23 R4 必須15: 会話一覧の取得が失敗している間は、所属未確認の
+  // プロジェクト会話をメイン会話とみなして確定できない
+  it("4f. blocks resend for a project entry while the conversations list failed to load", async () => {
+    mockOutboxApis({
+      conversationsHandler: () => jsonResponse({ error: "unavailable" }, 503),
+    });
+    const entry = makeEntry({
+      message_id: "m-400-conv-unknown",
+      conversation_id: "conv-proj-1",
+      state: "failed_permanent",
+      last_error_class: "http_400",
+      attempt_count: 1,
+      request: {
+        message_id: "m-400-conv-unknown",
+        content_md: "所属未確認の原文",
+        recipients: [{ member_id: "mem-1" }, { member_id: "mem-2" }],
+      },
+    });
+    const stub = new StubOutboxEngine(makeSnapshot({ entries: [entry] }));
+    renderOutboxScreen(stub);
+
+    const row = await screen.findByTestId("outbox-row-m-400-conv-unknown");
+    fireEvent.click(within(row).getByRole("button", { name: "修正して再送" }));
+    const form = screen.getByTestId("outbox-edit-form-m-400-conv-unknown");
+    fireEvent.change(within(form).getByLabelText("本文"), {
+      target: { value: "本文だけ修正" },
+    });
+    expect(within(form).getByRole("button", { name: "修正して再送を確定" })).toBeDisabled();
+    expect(stub.replaceFailed).not.toHaveBeenCalled();
+  });
+
+  // 4g. U-23 R4 必須15: 会話一覧の取得中も同様に確定できない
+  it("4g. blocks resend for a project entry while the conversations list is still loading", async () => {
+    mockOutboxApis({
+      conversationsHandler: () => new Promise<Response>(() => {}),
+    });
+    const entry = makeEntry({
+      message_id: "m-400-conv-loading",
+      conversation_id: "conv-proj-1",
+      state: "failed_permanent",
+      last_error_class: "http_400",
+      attempt_count: 1,
+      request: {
+        message_id: "m-400-conv-loading",
+        content_md: "取得中の原文",
+        recipients: [{ member_id: "mem-1" }],
+      },
+    });
+    const stub = new StubOutboxEngine(makeSnapshot({ entries: [entry] }));
+    renderOutboxScreen(stub);
+
+    const row = await screen.findByTestId("outbox-row-m-400-conv-loading");
+    fireEvent.click(within(row).getByRole("button", { name: "修正して再送" }));
+    const form = screen.getByTestId("outbox-edit-form-m-400-conv-loading");
+    expect(within(form).getByRole("button", { name: "修正して再送を確定" })).toBeDisabled();
+    expect(stub.replaceFailed).not.toHaveBeenCalled();
+  });
+
+  // 4h. U-23 R4 必須18: 無関係なプロジェクト P2 の配属取得失敗は、
+  // 正常なプロジェクト P1 の修正再送を止めない (P2 自身は止まる)
+  it("4h. keeps resend available for a healthy project when another project's roster fails", async () => {
+    const assignmentResponse = (projectId: string, memberId: string, name: string) =>
+      jsonResponse({
+        assignments: [
+          {
+            id: `as-${memberId}`,
+            project_id: projectId,
+            member_id: memberId,
+            is_active: true,
+            member: {
+              id: memberId,
+              name,
+              role_title: "",
+              icon_preset_id: null,
+              theme_color: null,
+              is_archived: false,
+            },
+          },
+        ],
+      });
+    mockOutboxApis({
+      conversations: [
+        {
+          id: "conv-proj-1",
+          scope_type: "project_stream" as const,
+          project_id: "proj-1",
+          parent_conversation_id: null,
+          title: "仕様議論",
+        },
+        {
+          id: "conv-proj-2",
+          scope_type: "project_stream" as const,
+          project_id: "proj-2",
+          parent_conversation_id: null,
+          title: "別プロジェクト",
+        },
+      ],
+      projects: [
+        { id: "proj-1", name: "開発プロジェクト", status: "active" as const, sort_order: 1 },
+        { id: "proj-2", name: "別プロジェクト", status: "active" as const, sort_order: 2 },
+      ],
+      projectMembersHandler: (projectId) =>
+        projectId === "proj-2"
+          ? jsonResponse({ error: "unavailable" }, 503)
+          : assignmentResponse(projectId, "mem-1", "司会 AI"),
+    });
+    const healthy = makeEntry({
+      message_id: "m-400-p1-ok",
+      conversation_id: "conv-proj-1",
+      state: "failed_permanent",
+      last_error_class: "http_400",
+      attempt_count: 1,
+      enqueue_seq: 1,
+      request: {
+        message_id: "m-400-p1-ok",
+        content_md: "P1の原文",
+        recipients: [{ member_id: "mem-1" }],
+      },
+    });
+    const broken = makeEntry({
+      message_id: "m-400-p2-ng",
+      conversation_id: "conv-proj-2",
+      state: "failed_permanent",
+      last_error_class: "http_400",
+      attempt_count: 1,
+      enqueue_seq: 2,
+      request: {
+        message_id: "m-400-p2-ng",
+        content_md: "P2の原文",
+        recipients: [{ member_id: "mem-1" }],
+      },
+    });
+    const stub = new StubOutboxEngine(makeSnapshot({ entries: [healthy, broken] }));
+    renderOutboxScreen(stub);
+
+    // P2 は配属を検証できないため確定できない
+    const rowNg = await screen.findByTestId("outbox-row-m-400-p2-ng");
+    fireEvent.click(within(rowNg).getByRole("button", { name: "修正して再送" }));
+    const formNg = screen.getByTestId("outbox-edit-form-m-400-p2-ng");
+    await waitFor(() => {
+      expect(within(formNg).getByRole("button", { name: "修正して再送を確定" })).toBeDisabled();
+    });
+
+    // P1 は P2 の失敗に巻き込まれず確定できる
+    const rowOk = screen.getByTestId("outbox-row-m-400-p1-ok");
+    fireEvent.click(within(rowOk).getByRole("button", { name: "修正して再送" }));
+    const formOk = screen.getByTestId("outbox-edit-form-m-400-p1-ok");
+    await waitFor(() => {
+      expect(within(formOk).getByRole("checkbox", { name: "司会 AI" })).toBeChecked();
+    });
+    fireEvent.change(within(formOk).getByLabelText("本文"), {
+      target: { value: "P1の修正本文" },
+    });
+    const confirmOk = within(formOk).getByRole("button", { name: "修正して再送を確定" });
+    expect(confirmOk).not.toBeDisabled();
+    fireEvent.click(confirmOk);
+    await waitFor(() => {
+      expect(stub.replaceFailed).toHaveBeenCalledWith("m-400-p1-ok", {
+        content_md: "P1の修正本文",
+        recipients: [{ member_id: "mem-1" }],
+      });
+    });
   });
 
   // 5. failed_permanent（403）
@@ -2021,8 +2188,18 @@ describe("S21 OutboxScreen", () => {
     });
 
     it("I-2c: allows selecting a loaded active member and submitting as soon as members arrive even while conversations lookup is still pending", async () => {
+      // U-23 R4 必須15 で契約を更新: 会話一覧が未取得の間は、その会話が
+      // メイン会話かプロジェクト会話かを区別できないため、所属未確認の
+      // 会話は全体名鑑による検証へ進めない (旧 I-2c の「会話未完了でも
+      // 送信可能」は、プロジェクト会話の配属検証を迂回できるため廃止)。
+      // メンバー到着後でも確定は所属確認まで待ち、会話一覧がメイン会話と
+      // 確認できた時点でただちに送信できることを固定する。
+      let resolveConversations: ((res: Response) => void) | null = null;
       mockOutboxApis({
-        conversationsHandler: () => new Promise<Response>(() => {}),
+        conversationsHandler: () =>
+          new Promise<Response>((resolve) => {
+            resolveConversations = resolve;
+          }),
         members: [
           { id: "mem-1", name: "司会 AI", is_archived: false },
           { id: "mem-2", name: "設計 AI", is_archived: false },
@@ -2049,21 +2226,42 @@ describe("S21 OutboxScreen", () => {
       fireEvent.click(within(row).getByRole("button", { name: "修正して再送" }));
       const form = screen.getByTestId("outbox-edit-form-m-i2-fast-members");
 
-      // Wait for mem-2 from /api/v1/members even though /api/v1/conversations never resolves
+      // メンバーは到着していても、所属未確認の間は宛先を確定できない
+      await act(async () => {});
+      expect(within(form).queryByRole("checkbox", { name: "設計 AI" })).toBeNull();
+      expect(within(form).getByRole("button", { name: "修正して再送を確定" })).toBeDisabled();
+      expect(stub.replaceFailed).not.toHaveBeenCalled();
+
+      // 会話一覧が届きメイン会話と確認できたら、全体名鑑で検証して送信できる
+      await act(async () => {
+        resolveConversations?.(
+          jsonResponse({
+            conversations: [
+              {
+                id: "conv-main",
+                scope_type: "main",
+                project_id: null,
+                parent_conversation_id: null,
+                title: null,
+              },
+            ],
+          }),
+        );
+      });
       await waitFor(() => {
         expect(within(form).getByRole("checkbox", { name: "設計 AI" })).toBeTruthy();
       });
       fireEvent.click(within(form).getByRole("checkbox", { name: "司会 AI" }));
       fireEvent.click(within(form).getByRole("checkbox", { name: "設計 AI" }));
       fireEvent.change(within(form).getByLabelText("本文"), {
-        target: { value: "会話未完了でも送信可能" },
+        target: { value: "所属確認後に送信可能" },
       });
       fireEvent.click(within(form).getByRole("button", { name: "修正して再送を確定" }));
 
       await waitFor(() => {
         expect(stub.replaceFailed).toHaveBeenCalledTimes(1);
         expect(stub.replaceFailed).toHaveBeenCalledWith("m-i2-fast-members", {
-          content_md: "会話未完了でも送信可能",
+          content_md: "所属確認後に送信可能",
           recipients: [{ member_id: "mem-2" }],
         });
       });

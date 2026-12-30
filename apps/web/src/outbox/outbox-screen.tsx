@@ -40,7 +40,7 @@ import { type EvictedResyncStatus, OutboxBanners } from "./outbox-banners";
 import { type ConflictCheckState, OutboxEntryRow } from "./outbox-entry-row";
 import {
   combineLookupStatus,
-  projectIdForConversation,
+  resolveConversationProject,
   useOutboxLookups,
 } from "./use-outbox-lookups";
 
@@ -848,16 +848,31 @@ export function OutboxScreen() {
                     // U-23 R3 必須15: プロジェクト会話とそのスレッドでは、名鑑の
                     // アーカイブ状態ではなく有効な配属一覧で宛先を検証する。
                     // 配属解除済みの宛先は、本人が外すまで確定できない。
-                    const entryProjectId = projectIdForConversation(
+                    // U-23 R4 必須15: 所属未確認 (unknown) の会話はメイン会話と
+                    // みなさず、検証不能として確定を止める。
+                    // U-23 R4 必須18: プロジェクト会話の検証状態は、その
+                    // プロジェクト自身の取得結果だけで決める。
+                    const resolution = resolveConversationProject(
                       lookups.conversationsById.get(entry.conversation_id),
                       lookups.conversationsById,
                     );
-                    const entryActiveMembers = entryProjectId
-                      ? (lookups.projectRostersById.get(entryProjectId) ?? [])
-                      : lookups.activeMembers;
-                    const entryMembersStatus = entryProjectId
-                      ? combineLookupStatus(lookups.membersStatus, lookups.projectRostersStatus)
-                      : lookups.membersStatus;
+                    const entryActiveMembers =
+                      resolution.kind === "project"
+                        ? (lookups.projectRostersById.get(resolution.projectId) ?? [])
+                        : resolution.kind === "main"
+                          ? lookups.activeMembers
+                          : [];
+                    const entryMembersStatus =
+                      resolution.kind === "project"
+                        ? combineLookupStatus(
+                            lookups.membersStatus,
+                            lookups.projectRostersStatusById.get(resolution.projectId) ?? "loading",
+                          )
+                        : resolution.kind === "main"
+                          ? lookups.membersStatus
+                          : lookups.conversationsStatus === "success"
+                            ? "error"
+                            : lookups.conversationsStatus;
 
                     return (
                       <OutboxEntryRow
