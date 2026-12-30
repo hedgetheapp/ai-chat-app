@@ -113,6 +113,9 @@ internal fun ProvidersUiState.applyProviderListRefresh(fresh: List<ProviderDto>)
     val freshTarget = fresh.firstOrNull { it.id == target.id } ?: return copy(providers = fresh)
     return if (!freshTarget.isEnabled) {
         copy(
+            // 確認が自動終了する時、失効した一覧取得が設定した読み込み状態も
+            // ここで終了させる。残すと一覧の再取得ボタンが無効のままになる（必須23）。
+            loading = false,
             providers = fresh,
             disableTarget = null,
             protection = null,
@@ -124,7 +127,9 @@ internal fun ProvidersUiState.applyProviderListRefresh(fresh: List<ProviderDto>)
             noticeFailed = false,
         )
     } else {
-        copy(providers = fresh, disableTarget = freshTarget)
+        // この取得自体が最新の一覧なので、失効した通常取得の読み込み状態は
+        // ここで終了させる（必須23）。
+        copy(loading = false, providers = fresh, disableTarget = freshTarget)
     }
 }
 
@@ -414,7 +419,11 @@ internal class ProvidersSettingsHolder(
     fun reloadProtection() {
         val target = state.value.disableTarget ?: return
         if (expired || state.value.disableSubmitting) return
-        state.update { it.copy(protection = ProviderProtectionUi(loading = true), disableError = null) }
+        // loadProtection が世代を進めるため、進行中の一覧取得は失効して
+        // loading を戻せなくなる。ここで読み込み状態も終了させる（必須23）。
+        state.update {
+            it.copy(loading = false, protection = ProviderProtectionUi(loading = true), disableError = null)
+        }
         loadProtection(target.id)
     }
 

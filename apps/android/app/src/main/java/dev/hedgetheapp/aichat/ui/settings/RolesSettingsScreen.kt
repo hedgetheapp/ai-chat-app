@@ -627,37 +627,39 @@ private fun RoleEditorView(state: RolesState, editor: RoleEdit, holder: RolesSet
         if (state.writeUncertain) {
             WriteUncertainNotice(observed = state.holdObserved, onConfirm = holder::refresh, onRelease = holder::releaseHold, enabled = !state.busy)
         }
-        if (state.writeUncertain && state.holdObserved) {
-            // 入力を保持したまま、最新の一覧と見比べられるようにする（必須21）。
-            // Web roles-screen は編集画面と一覧を同時に表示する形。
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text(
-                    "最新の一覧（入力は上の欄に保持しています）",
-                    style = MaterialTheme.typography.titleSmall,
-                    color = ChatColor.Foreground,
-                )
-                if (state.roles.isEmpty()) {
-                    Text(
-                        "登録済みの役割はありません",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = ChatColor.MutedForeground,
-                    )
-                } else {
-                    state.roles.forEach { role ->
-                        Text(
-                            text = "・${role.name}" +
-                                if (role.description.isBlank()) "" else "（${role.description}）",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = ChatColor.Foreground,
-                        )
-                    }
-                }
-            }
-        }
         Column(
             Modifier.fillMaxWidth().weight(1f).verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
+            if (state.writeUncertain && state.holdObserved) {
+                // 入力を保持したまま、最新の一覧と見比べられるようにする（必須21）。
+                // 一覧はスクロール領域の中に置く。外に置くと、役割数や説明が
+                // 多い時に一覧が画面の高さを消費し、下書き欄が見えなくなる。
+                // プロンプト本文まで表示し、保存済みプロンプトと下書きを
+                // 見比べられるようにする（名前・説明だけでは反映を判断できない）。
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        "最新の一覧（入力は下の欄に保持しています）",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = ChatColor.Foreground,
+                    )
+                    if (state.roles.isEmpty()) {
+                        Text(
+                            "登録済みの役割はありません",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = ChatColor.MutedForeground,
+                        )
+                    } else {
+                        state.roles.forEach { role ->
+                            Text(
+                                text = roleHoldComparisonLine(role),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = ChatColor.Foreground,
+                            )
+                        }
+                    }
+                }
+            }
             OutlinedTextField(
                 value = editor.name,
                 onValueChange = { value -> holder.edit { it.copy(name = value) } },
