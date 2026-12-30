@@ -80,6 +80,13 @@ internal interface ConversationPort {
     // Presentation-only member directory for resolving past speakers. It may
     // contain members who are no longer eligible recipients; never send to it.
     suspend fun displayMembers(): ApiResult<List<Member>> = members()
+    // Required 14 (round 6): the COMPLETE member directory, fetched with
+    // completeness verification (MembersApi.completeList). Only a success
+    // here may be used to judge that a member does NOT exist; the default
+    // is "unknown" so ports that cannot provide a verified-complete list
+    // never have their partial list treated as complete.
+    suspend fun completeMembers(): ApiResult<List<Member>> =
+        ApiResult.Err(HttpKind.UNKNOWN, 0, null)
     // Signals that the recipient roster may have changed elsewhere in the app
     // (e.g. the header member editor was confirmed). Default: never signals.
     val rosterChanges: Flow<Unit> get() = emptyFlow()
@@ -97,6 +104,7 @@ internal class ConversationServices(private val services: AppServices, private v
     override suspend fun sync(after: Long) = services.conversationApi.sync(id, afterSeq = after)
     override suspend fun members() = memberApi.list()
     override suspend fun displayMembers() = memberApi.list()
+    override suspend fun completeMembers() = memberApi.completeList()
     override val rosterChanges: Flow<Unit> = services.projectRosterChanges.map { }
     override suspend fun recipientRoster(): ApiResult<List<Member>> =
         when (val result = services.apiClient.getJson("/api/v1/conversations/" + segment(id))) {
@@ -385,6 +393,13 @@ internal data class ConversationState(
     // from [recipients] so a member whose assignment was removed still resolves
     // as the speaker of their past messages, without becoming sendable again.
     val displayMembers: Map<String, Member> = emptyMap(),
+    // Required 14 (round 6): true only when [displayMembers] came from a
+    // completeness-verified fetch (completeMembers) that succeeded.
+    // A partial / failed directory load leaves this false, and the
+    // proposal card must then treat the known-member set as unknown
+    // (null) instead of judging real members nonexistent from the
+    // recipient roster alone.
+    val displayMembersComplete: Boolean = false,
     val recipientIds: List<String> = emptyList(),
     // True only while [recipients] is a roster confirmed by a successful load
     // that no later roster-change signal has invalidated. A roster change (or a
@@ -638,12 +653,30 @@ internal class ConversationHolder(
                     wanted.any { id -> active.none { it.id == id } }
                 s.copy(recipients = active, recipientIds = wanted, recipientsInvalid = invalid)
             }
-            // Best-effort enrichment for history display only. A failure keeps
-            // the previous display map and never fails the recipient load.
-            val display = try { port.displayMembers() } catch (e: CancellationException) { throw e }
+            // Required 14 (round 6): the directory used to judge member
+            // EXISTENCE must be the completeness-verified list. Try it
+            // first: on success it also serves history display. On
+            // failure, fall back to the tolerant display fetch for
+            // names only and mark the directory NOT complete — a
+            // recipient roster (project assignments only) plus a failed
+            // directory fetch must never be treated as the full list of
+            // existing members.
+            mutable.update { s -> s.copy(displayMembersComplete = false) }
+            val complete = try { port.completeMembers() } catch (e: CancellationException) { throw e }
                 catch (_: Exception) { null }
-            if (display is ApiResult.Ok) {
-                mutable.update { s -> s.copy(displayMembers = display.value.associateBy { it.id }) }
+            if (complete is ApiResult.Ok) {
+                mutable.update { s ->
+                    s.copy(
+                        displayMembers = complete.value.associateBy { it.id },
+                        displayMembersComplete = true,
+                    )
+                }
+            } else {
+                val display = try { port.displayMembers() } catch (e: CancellationException) { throw e }
+                    catch (_: Exception) { null }
+                if (display is ApiResult.Ok) {
+                    mutable.update { s -> s.copy(displayMembers = display.value.associateBy { it.id }) }
+                }
             }
             return true
         } catch (e: CancellationException) { throw e }

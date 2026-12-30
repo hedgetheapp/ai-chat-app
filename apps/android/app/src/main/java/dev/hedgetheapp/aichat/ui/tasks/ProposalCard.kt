@@ -121,7 +121,7 @@ fun ProposalCard(
                     failure = failures[item.item_key],
                     blockedByNonRetryable = item.item_key in blockedKeys,
                     onToggle = onToggle,
-                    title = addCandidateTitle(proposal, item, projectNames),
+                    title = addCandidateTitle(proposal, item, projectNames, memberNames),
                     label = "タスク追加"
                 )
             }
@@ -468,14 +468,18 @@ private data class CandidateIdentity(
     val itemKey: String,
     val title: String,
     val projectId: String?,
-    val ownerMemberId: String?
+    val ownerMemberId: String?,
+    // Required 9 (round 6): ADD (the user's own task) and DELEGATE (an
+    // AI's task) are different kinds even when title / project coincide;
+    // the kind itself is part of the identity in a mixed group.
+    val delegate: Boolean = false
 )
 
 private fun proposalCandidates(proposal: TaskOrganizeProposal): List<CandidateIdentity> =
     proposal.add_user_tasks.map {
-        CandidateIdentity(it.item_key, it.title, it.project_id, null)
+        CandidateIdentity(it.item_key, it.title, it.project_id, null, delegate = false)
     } + proposal.delegate_ai_tasks.map {
-        CandidateIdentity(it.item_key, it.title, it.project_id, it.owner_member_id)
+        CandidateIdentity(it.item_key, it.title, it.project_id, it.owner_member_id, delegate = true)
     }
 
 private fun candidateTitle(
@@ -487,14 +491,30 @@ private fun candidateTitle(
     val sameTitle = proposalCandidates(proposal)
         .filter { it.itemKey != self.itemKey && it.title == self.title }
     if (sameTitle.isEmpty()) return self.title
-    // Parts that may separate this candidate from the same-named ones:
-    // resolved NAMES only. An unresolved project/member falls through
-    // to the item_key below — the identifier the reference labels use.
+    val group = sameTitle + self
+    // Parts that may separate this candidate from the same-named ones.
+    // Required 9 (round 6): EVERY labelling path (candidate rows,
+    // reference labels, re-send targets) must compute these parts from
+    // the SAME project / member name maps. Round 5 passed an EMPTY
+    // member map for ADD rows, so a mixed add+delegate group separated
+    // differently on the row than in a link reference to the same
+    // candidate. The absence of a project is itself a part when other
+    // same-named candidates have one, and an ADD in a mixed group is
+    // labelled as the user's own task, so all three candidates of a
+    // mixed group can be told apart by names alone.
     fun partsOf(candidate: CandidateIdentity): List<String> {
         val parts = mutableListOf<String>()
-        projectNames[candidate.projectId]?.let { parts += "プロジェクト：$it" }
-        candidate.ownerMemberId?.let { memberId ->
-            memberNames[memberId]?.let { parts += "担当AI：$it" }
+        if (candidate.projectId != null) {
+            projectNames[candidate.projectId]?.let { parts += "プロジェクト：$it" }
+        } else if (group.any { it.projectId != null }) {
+            parts += "プロジェクト：なし"
+        }
+        if (candidate.delegate) {
+            candidate.ownerMemberId?.let { memberId ->
+                memberNames[memberId]?.let { parts += "担当AI：$it" }
+            }
+        } else if (group.any { it.delegate }) {
+            parts += "担当：本人"
         }
         return parts
     }
@@ -502,24 +522,27 @@ private fun candidateTitle(
     val separated = sameTitle.all { partsOf(it) != ownParts }
     return if (separated && ownParts.isNotEmpty()) {
         self.title + "（" + ownParts.joinToString("、") + "）"
+    } else if (ownParts.isNotEmpty()) {
+        // Names alone cannot separate them (same project AND same
+        // assignee): the item_key is needed too, but the resolved
+        // names are shown ALONGSIDE it (round 6), not instead of it.
+        self.title + "（" + (ownParts + shortId(self.itemKey)).joinToString("、") + "）"
     } else {
-        // Names cannot separate them (same project AND same assignee,
-        // or no names resolved): the item_key is the only identifier,
-        // exactly like the reference labels use.
         self.title + "（" + shortId(self.itemKey) + "）"
     }
 }
 
-/** Row title for an add candidate (required 9, round 5). */
+/** Row title for an add candidate (required 9, rounds 5-6). */
 internal fun addCandidateTitle(
     proposal: TaskOrganizeProposal,
     item: AddUserTaskItem,
-    projectNames: Map<String, String> = emptyMap()
+    projectNames: Map<String, String> = emptyMap(),
+    memberNames: Map<String, String> = emptyMap()
 ): String = candidateTitle(
     proposal,
-    CandidateIdentity(item.item_key, item.title, item.project_id, null),
+    CandidateIdentity(item.item_key, item.title, item.project_id, null, delegate = false),
     projectNames,
-    emptyMap()
+    memberNames
 )
 
 /** Row title for a delegate candidate (required 9, round 5). */
@@ -530,7 +553,7 @@ internal fun delegateCandidateTitle(
     memberNames: Map<String, String> = emptyMap()
 ): String = candidateTitle(
     proposal,
-    CandidateIdentity(item.item_key, item.title, item.project_id, item.owner_member_id),
+    CandidateIdentity(item.item_key, item.title, item.project_id, item.owner_member_id, delegate = true),
     projectNames,
     memberNames
 )
@@ -546,7 +569,7 @@ internal fun proposalItemDisplayTitle(
     memberNames: Map<String, String> = emptyMap()
 ): String {
     proposal.add_user_tasks.firstOrNull { it.item_key == itemKey }
-        ?.let { return "タスク追加「${addCandidateTitle(proposal, it, projectNames)}」" }
+        ?.let { return "タスク追加「${addCandidateTitle(proposal, it, projectNames, memberNames)}」" }
     proposal.delegate_ai_tasks.firstOrNull { it.item_key == itemKey }
         ?.let { return "AIへ依頼「${delegateCandidateTitle(proposal, it, projectNames, memberNames)}」" }
     proposal.reorder_user_tasks.firstOrNull { it.item_key == itemKey }

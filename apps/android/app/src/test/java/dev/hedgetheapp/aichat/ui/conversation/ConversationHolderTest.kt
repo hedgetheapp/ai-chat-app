@@ -39,6 +39,9 @@ class ConversationHolderTest {
         var failSend = false
         override suspend fun sync(after: Long): ApiResult<Sync> { reads += after; return queue.removeFirst() }
         override suspend fun displayMembers(): ApiResult<List<Member>> = ApiResult.Ok(display, 200)
+        var completeImpl: (suspend () -> ApiResult<List<Member>>)? = null
+        override suspend fun completeMembers(): ApiResult<List<Member>> =
+            completeImpl?.invoke() ?: ApiResult.Err(HttpKind.UNKNOWN, 0, null)
         override suspend fun page(before: Long): ApiResult<OlderPage> {
             history += before; return ApiResult.Ok(pageImpl(before), 200)
         }
@@ -320,6 +323,33 @@ class ConversationHolderTest {
         h.edit("宛先確認")
         h.send()
         assertEquals(listOf("宛先確認" to listOf("a", "b")), p.enqueues)
+    }
+
+    // Required 14 (round 6): an INCOMPLETE directory must not be
+    // treated as the verified list of existing members. The recipient
+    // roster succeeds with A only while the complete directory fetch
+    // fails: display names may still resolve, but completeness is false,
+    // so the proposal card must keep knownMemberIds = null (B, who
+    // really exists, must not be judged nonexistent).
+    @Test fun failedCompleteDirectoryIsNotMarkedComplete() = runBlocking {
+        val p = Fake()
+        p.recipients = listOf(testMember("a"))
+        p.display = listOf(testMember("a"))
+        p.completeImpl = { ApiResult.Err(HttpKind.UNKNOWN, 0, null) }
+        val h = ConversationHolder("c", p) {}
+        h.loadMembers()
+        assertEquals(listOf("a"), h.state.value.recipients.map { it.id })
+        assertFalse(h.state.value.displayMembersComplete)
+    }
+
+    @Test fun successfulCompleteDirectoryIsMarkedComplete() = runBlocking {
+        val p = Fake()
+        p.recipients = listOf(testMember("a"))
+        p.completeImpl = { ApiResult.Ok(listOf(testMember("a"), testMember("b")), 200) }
+        val h = ConversationHolder("c", p) {}
+        h.loadMembers()
+        assertTrue(h.state.value.displayMembersComplete)
+        assertEquals(setOf("a", "b"), h.state.value.displayMembers.keys)
     }
 
     @Test fun splitsClosedFencesOnlyAndPreservesUnclosedAndInline() {

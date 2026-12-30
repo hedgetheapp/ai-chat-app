@@ -228,11 +228,15 @@ class TasksLogicTest {
                 moveCommitted = true, committedDay = "2026-01-03",
             ),
         )
-        // Committed elsewhere than the typed day (Worker's returned
-        // date wins over the unsaved value): the typed destination is
-        // not trusted.
+        // Round 6 (required 18-2): after a move committed to the
+        // Worker's returned date, the user may edit the date AGAIN in
+        // the sheet (reapply.day now differs from committedDay). The
+        // committed location and the unsaved desired date are
+        // independent: the reload must still fetch the COMMITTED date,
+        // not the stale row date. (Round 5 expected the row date here;
+        // that expectation encoded the bug.)
         assertEquals(
-            "2026-01-01",
+            "2026-01-02",
             editorReloadDate(
                 editing, reapply,
                 moveCommitted = true, committedDay = "2026-01-02",
@@ -285,6 +289,23 @@ class TasksLogicTest {
         assertNull(parseConflictCurrentDay("""{"error":"stale_state"}"""))
         assertNull(parseConflictCurrentDay("not json"))
         assertNull(parseConflictCurrentDay(null))
+    }
+
+    @Test
+    fun parseConflictCurrentDayReadsMoveDateShapeAndDistinguishesMissing() {
+        // Required 18 (round 6): the MOVE endpoint nests the task
+        // (`current.task.scheduled_date`) and adds list versions.
+        val moveBody = """{"error":"stale_state","current":{"task":{"id":"A","scheduled_date":"2026-12-30","revision":5},"from_list_version":8,"to_list_version":3}}"""
+        assertEquals("2026-12-30", parseConflictCurrentDay(moveBody)?.date)
+        // Explicit null inside the nested task: known-undated.
+        val moveUndated = """{"error":"stale_state","current":{"task":{"id":"A","scheduled_date":null,"revision":5},"from_list_version":8,"to_list_version":null}}"""
+        val parsedMoveUndated = parseConflictCurrentDay(moveUndated)
+        org.junit.Assert.assertNotNull(parsedMoveUndated)
+        assertNull(parsedMoveUndated?.date)
+        // A 409 whose current carries NO date field at all (e.g. only a
+        // list version) is UNKNOWN — it must not be read as "undated".
+        assertNull(parseConflictCurrentDay("""{"error":"stale_state","current":{"list_version":5}}"""))
+        assertNull(parseConflictCurrentDay("""{"error":"stale_state","current":{"task":{"id":"A","revision":5}}}"""))
     }
 
     // ---- Required 22 (round 5): draft↔request binding by generation ----

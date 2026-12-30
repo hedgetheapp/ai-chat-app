@@ -317,15 +317,24 @@ internal fun ConversationScreenActions(
                                 var proposalProjectNames by remember(parsed) {
                                     mutableStateOf<Map<String, String>>(emptyMap())
                                 }
-                                // Required 14 (round 5): the store needs
+                                // Required 14 (rounds 5-6): the store needs
                                 // to know which member ids actually exist
-                                // to classify `member_not_available`. An
-                                // empty (not yet loaded) directory stays
-                                // "unknown" (null), never an empty set.
-                                LaunchedEffect(storeKey, members) {
+                                // to classify `member_not_available`. ONLY
+                                // the completeness-verified directory
+                                // (s.displayMembers, and only when its
+                                // fetch succeeded completely) may supply
+                                // that set. The merged `members` map also
+                                // contains the recipient roster — for a
+                                // project conversation that is only the
+                                // project's active assignments — so using
+                                // it judged real members nonexistent when
+                                // the directory fetch had failed. While
+                                // completeness is unconfirmed the set stays
+                                // "unknown" (null).
+                                LaunchedEffect(storeKey, s.displayMembers, s.displayMembersComplete) {
                                     proposalStore.updateKnownMembers(
                                         storeKey,
-                                        members.keys.takeIf { it.isNotEmpty() }
+                                        if (s.displayMembersComplete) s.displayMembers.keys else null
                                     )
                                 }
                                 LaunchedEffect(parsed) {
