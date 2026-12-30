@@ -221,17 +221,24 @@ internal class FileApprovalPendingStore(
      */
     private fun recoveryFile(jobId: String) = File(fileFor(jobId).path + ".recovery")
     /**
-     * Round 14 (mandatory 13-2): failed-save tombstone. When a save has
-     * already reported failure but its commit evidence could not be
-     * revoked, the body could not be removed, and even the S: settled
-     * escalation failed to persist, this channel is the last resort: it
-     * durably names the operation as a FAILED save (never sent). Its
-     * shape cannot collide with a successful save — a successful save
-     * never writes it, and a later successful save of the same
-     * operation deletes it — so load() may honour it over every
-     * resurrection channel without ever misclassifying a committed
-     * save (the round-13 rejection of load-side discrimination was
-     * about shapes a successful save can also take; this is not one).
+     * Failed-save tombstone. Round 14 introduced it as the failure-side
+     * chain's last resort. Round 15 (mandatory 13) inverted its role:
+     * a NORMAL save now ARMS it (writes the operation id) BEFORE
+     * publishing anything, and DISARMS it (rewrites it to "C:<op>",
+     * see [readFailedSaveResult]) only as its very last step, after
+     * every success condition — body, recovery copy, and at least one
+     * commit channel — is durable. Its armed shape therefore cannot
+     * collide with a save that reported success: success requires the
+     * disarm rewrite to have been published, and every failure before
+     * that point leaves the armed form (or an unreadable file, which
+     * load() treats fail-closed) in place. This is what makes the
+     * guarantee independent of any post-failure cleanup succeeding:
+     * there is no "final fallback whose own failure reopens the hole"
+     * because the discriminating evidence is written FIRST, while
+     * storage is still healthy, not last. (The round-13 rejection of
+     * load-side discrimination was about shapes a successful save can
+     * also take at rest; an armed tombstone is not one, precisely
+     * because the disarm is part of the success condition.)
      */
     private fun failedSaveFile(jobId: String) = File(fileFor(jobId).path + ".failedsave")
 
@@ -718,11 +725,48 @@ internal class FileApprovalPendingStore(
             ReadResult.Absent -> ReadResult.Absent
             ReadResult.Failed -> ReadResult.Failed
             is ReadResult.Ok -> try {
-                val op = raw.value.decodeToString(throwOnInvalidSequence = true)
-                if (op.isBlank() || !isCompleteOperationId(op)) ReadResult.Absent
-                else ReadResult.Ok(op)
+                val text = raw.value.decodeToString(throwOnInvalidSequence = true)
+                // Round 15 (mandatory 13): the tombstone is ARMED before
+                // a normal save publishes anything and DISARMED (rewritten
+                // to "C:<op>") only as the save's final step, once every
+                // success condition is durable. A disarmed tombstone
+                // names no failed save. The bare "<op>" form is the
+                // round-14 shape (written by the failure-side chain) and
+                // still counts as armed; "F:<op>" is accepted as the
+                // same armed form.
+                when {
+                    text.startsWith("C:") -> ReadResult.Absent
+                    text.startsWith("F:") -> {
+                        val op = text.substring(2)
+                        if (op.isBlank() || !isCompleteOperationId(op)) ReadResult.Absent
+                        else ReadResult.Ok(op)
+                    }
+                    text.isBlank() || !isCompleteOperationId(text) -> ReadResult.Absent
+                    else -> ReadResult.Ok(text)
+                }
             } catch (_: Exception) { ReadResult.Failed }
         }
+    }
+
+    /**
+     * Round 15 (mandatory 13): disarms the failed-save tombstone by
+     * REWRITING it to its disarmed form through the atomic marker
+     * channel — never by deletion alone, because a deletion can fail
+     * while the armed form stays on disk and would misclassify a
+     * committed (and possibly already sent) save as a failed one.
+     * The rewrite is the save's final step: Verified /
+     * PublishedUnverified means the disarmed bytes are the ones the
+     * rename put in place, so the save may report success; any other
+     * outcome leaves the armed form in place and the save MUST report
+     * failure (nothing has been sent yet, so FailedUnsent is true).
+     * The file is then deleted best-effort; a leftover disarmed file
+     * is inert.
+     */
+    private fun disarmFailedSaveTombstone(jobId: String, operationId: String): Boolean {
+        val ok = writeMarkerBytes(failedSaveFile(jobId),
+            ("C:" + operationId).toByteArray(Charsets.UTF_8))
+        if (ok) deleteOp(failedSaveFile(jobId))
+        return ok
     }
 
     /**
@@ -1133,6 +1177,16 @@ internal class FileApprovalPendingStore(
             // when the sidecar could not be created and the main file was
             // never published.
             if (uncommitted != null && uncommitted.stateCheckOnly) {
+                // Round 15 (mandatories 12-2b/21-2): the settled
+                // exclusion applies to EVERY restoration exit, this one
+                // included. Rounds 13/14 applied it only to the
+                // unrestricted exits, so a restricted F:X whose reads
+                // recovered only after this load's settled cleanup was
+                // restored as Present(X) by the very load that had
+                // already confirmed X settled.
+                if (uncommitted.operationId == commitSettledOp) {
+                    return PendingApprovalLoad.None
+                }
                 return PendingApprovalLoad.Present(uncommitted)
             }
             // Mandatory 12: committed evidence that EXISTS but cannot be
@@ -1212,6 +1266,21 @@ internal class FileApprovalPendingStore(
                 // settled — never reclassified as erasable-unsent.
                 if (uncommitted.operationId == commitSettledOp) {
                     return PendingApprovalLoad.None
+                }
+                // Round 15 (mandatory 19-2): a readable RESTRICTED temp
+                // for this operation outranks the unrestricted F:
+                // record on this exit too. Rounds 13/14 consulted the
+                // temp only on the F:+committed exit, so with the commit
+                // evidence lost, an interrupted restriction update's
+                // complete restricted record was classified
+                // FailedUnsent — and the unsent cleanup then deleted
+                // the restricted temp itself (now also refused in
+                // eraseUnsent), erasing a possibly-sent operation's
+                // newest durable state.
+                val tempRec19 = (earlyTempState as? TempState.Known)?.record
+                if (tempRec19 != null && tempRec19.stateCheckOnly &&
+                    tempRec19.operationId == uncommitted.operationId) {
+                    return PendingApprovalLoad.Present(tempRec19)
                 }
                 // Mandatory 12-3 (round 14): a surviving .recovery for
                 // the SAME operation is proof its save reached the
@@ -1297,10 +1366,25 @@ internal class FileApprovalPendingStore(
             val settledRemnantOp = (committed as? ReadResult.Ok)?.value?.takeIf { op ->
                 cleared is ReadResult.Ok && cleared.value == op
             }
+            // Round 15 (mandatory 12-2a): this disposal must consult the
+            // recovery channel before returning None. A recovery copy
+            // that cannot be READ, or that names an operation other
+            // than the settled remnant being cleaned, is surviving
+            // evidence of a possibly-sent operation — disposing of the
+            // temp and returning None on its strength released that
+            // operation's suppression.
             if (tempState is TempState.DecodeFailed &&
                 marker is FailedMarker.Absent &&
                 restricted is ReadResult.Absent &&
                 (committed is ReadResult.Absent || settledRemnantOp != null)) {
+                when (val recForDisposal = readRecoveryResult(jobId)) {
+                    is ReadResult.Ok ->
+                        if (recForDisposal.value.operationId != settledRemnantOp) {
+                            return PendingApprovalLoad.Unreadable
+                        }
+                    ReadResult.Failed -> return PendingApprovalLoad.Unreadable
+                    ReadResult.Absent -> Unit
+                }
                 return if (gone(tempFile)) {
                     if (settledRemnantOp != null) {
                         deleteCommittedEvidence(jobId, settledRemnantOp)
@@ -1339,12 +1423,41 @@ internal class FileApprovalPendingStore(
                 return PendingApprovalLoad.Unreadable
             }
             val recovery = readRecoveryResult(jobId)
+            // Round 15 (mandatory 12-2a): a recovery channel that
+            // EXISTS but cannot be read is surviving evidence with
+            // unknown content — the tail must not fall through to None
+            // over it (the lone-.recovery form of the round-14 bug,
+            // with and without a settled cleanup earlier in the load).
+            if (recovery is ReadResult.Failed) return PendingApprovalLoad.Unreadable
             if (recovery is ReadResult.Ok) {
                 val commitNamesRecovery =
                     (marker is FailedMarker.Committed &&
                         marker.operationId == recovery.value.operationId) ||
                         (committed is ReadResult.Ok &&
                             committed.value == recovery.value.operationId)
+                // Round 15 (mandatory 23): a tombstone naming the
+                // recovery operation SETTLES it — this is the
+                // settlement path for a settled operation whose only
+                // remnant is its .recovery copy (clear() deleted the
+                // body and the commit evidence, the .recovery deletion
+                // failed once, and no commit channel survived for the
+                // commitSettledOp form to recognise). The recovery copy
+                // is dropped first and the tombstone only once its
+                // evidence is confirmed gone (the round-18/22 order),
+                // and the settled reading does not depend on the
+                // cleanup succeeding. Without this, the round-14
+                // lone-.recovery suppression stranded a SETTLED
+                // operation as permanently Unreadable. A commit channel
+                // naming the operation takes the commitSettledOp path
+                // above instead, so this fires only when none does.
+                if (!commitNamesRecovery && cleared is ReadResult.Ok &&
+                    cleared.value == recovery.value.operationId) {
+                    deleteCommittedEvidence(jobId, recovery.value.operationId)
+                    if (evidenceGone(jobId, recovery.value.operationId)) {
+                        deleteClearedIfSafe(jobId)
+                    }
+                    return PendingApprovalLoad.None
+                }
                 // Mandatory 6 (round 12): a CORRUPT marker may have held
                 // this operation's restriction (a damaged restricted
                 // F:) — the unrestricted recovery copy must not bypass
@@ -1378,15 +1491,13 @@ internal class FileApprovalPendingStore(
                 if (failedSave is ReadResult.Failed) {
                     return PendingApprovalLoad.Unreadable
                 }
-                // Mandatory 19-2 (round 14): a readable restricted
-                // temp for this operation is newer restriction
-                // evidence than an unrestricted recovery copy.
-                val tempRec2 = (initialTempState as? TempState.Known)?.record
-                if (tempRec2 != null && tempRec2.stateCheckOnly &&
-                    tempRec2.operationId == recovery.value.operationId &&
-                    !recovery.value.stateCheckOnly) {
-                    return PendingApprovalLoad.Present(tempRec2)
-                }
+                // (Round 15, optional 1: the round-14 restricted-temp
+                // check that stood here was unreachable — a Known temp
+                // is always judged by the temp branch above before this
+                // exit — so it was removed rather than left as dead
+                // code suggesting a protection that never fires. The
+                // live restricted-temp judgements are the F:-record
+                // exit and the temp branch.)
                 if (commitNamesRecovery && !blockedByCorruptMarker && !blockedByTombstone) {
                     return PendingApprovalLoad.Present(recovery.value)
                 }
@@ -1417,6 +1528,17 @@ internal class FileApprovalPendingStore(
                 if (failedSaveOp != null && marker.operationId == failedSaveOp &&
                     committed is ReadResult.Absent) {
                     deleteFailedMarker(jobId, marker.operationId)
+                    // Round 15 (mandatory 11-2): the tombstone is
+                    // dropped only once a fresh read confirms the
+                    // marker no longer names the operation — deleting
+                    // it on the strength of the deletion ATTEMPT left
+                    // a complete lone C:<op> behind when the marker
+                    // deletion failed, stranding the operation as
+                    // permanently Unreadable.
+                    val markerStillNames =
+                        (readFailedMarker(jobId) as? FailedMarker.Committed)
+                            ?.operationId == marker.operationId
+                    if (markerStillNames) return PendingApprovalLoad.Unreadable
                     deleteFailedSaveTombstone(jobId, marker.operationId)
                     return PendingApprovalLoad.None
                 }
@@ -1531,6 +1653,40 @@ internal class FileApprovalPendingStore(
             // erase it as unsent.)
             if (uncommitted != null && committedFor(uncommitted.operationId)) {
                 return PendingApprovalLoad.Unreadable
+            }
+            // Round 15 (mandatory 19-1): the temp protection applies on
+            // this path too — a temp whose READ failed has unknown
+            // content (it may be this operation's restricted update),
+            // and a readable restricted temp for this operation is its
+            // newest durable state. Neither may be bypassed into a
+            // known-unsent classification.
+            if (initialTempState is TempState.ReadFailed) {
+                return PendingApprovalLoad.Unreadable
+            }
+            val unreadableBodyTempRec = (initialTempState as? TempState.Known)?.record
+            if (uncommitted != null && unreadableBodyTempRec != null &&
+                unreadableBodyTempRec.stateCheckOnly &&
+                unreadableBodyTempRec.operationId == uncommitted.operationId) {
+                return PendingApprovalLoad.Present(unreadableBodyTempRec)
+            }
+            // Round 15 (mandatory 12-3): a surviving .recovery for this
+            // operation proves its save reached the commit point, so
+            // "never sent" is NOT proven even though the body cannot be
+            // read and the commit channels were lost — the same
+            // condition the body-absent and body-readable paths already
+            // apply. An unreadable recovery channel is fail-closed the
+            // same way. (Rounds 13/14 left this exit unchecked, and the
+            // misclassification also fed mandatory 5-2: retireUnsent
+            // then deleted the surviving recovery copy.)
+            if (uncommitted != null) {
+                when (val rec = readRecoveryResult(jobId)) {
+                    is ReadResult.Ok ->
+                        if (rec.value.operationId == uncommitted.operationId) {
+                            return PendingApprovalLoad.Unreadable
+                        }
+                    ReadResult.Failed -> return PendingApprovalLoad.Unreadable
+                    ReadResult.Absent -> Unit
+                }
             }
             // The main file may be exactly the record whose save failed
             // before any send (mandatory 11).
@@ -1652,14 +1808,14 @@ internal class FileApprovalPendingStore(
                 // failure has already revoked/neutralised its commit
                 // evidence, so this pair is a committed save's shape.)
                 committedFor(record.operationId) -> {
-                    val rec = readRecoveryResult(jobId)
-                    if (rec is ReadResult.Ok &&
-                        rec.value.operationId == record.operationId &&
-                        rec.value.stateCheckOnly) {
-                        PendingApprovalLoad.Present(rec.value)
-                    } else {
-                        PendingApprovalLoad.Present(record)
-                    }
+                    // Round 15 (optional 2): judged from the SINGLE
+                    // recovery read above — a restricted copy for this
+                    // operation already returned Present there, and an
+                    // unreadable one already returned Unreadable, so no
+                    // second read is consulted here (rounds 13/14
+                    // re-read the channel and let a fresh read failure
+                    // fall through to the unrestricted return).
+                    PendingApprovalLoad.Present(record)
                 }
                 committed is ReadResult.Failed -> PendingApprovalLoad.Unreadable
                 // Mandatory 12-3 (round 14): a surviving .recovery for
@@ -1736,7 +1892,25 @@ internal class FileApprovalPendingStore(
                 ?: (markerSnap as? FailedMarker.Committed)?.operationId
                 ?: (markerSnap as? FailedMarker.Settled)?.operationId,
             (readCommittedResult(record.jobId) as? ReadResult.Ok)?.value,
-            (readClearedResult(record.jobId) as? ReadResult.Ok)?.value,
+            // Round 15 (mandatory 6-3): a .cleared tombstone naming a
+            // DIFFERENT operation blocks this restriction save only
+            // while that operation still has live resurrection
+            // evidence. A lone tombstone whose operation's commit /
+            // recovery / marker evidence is all confirmed gone (via
+            // evidenceGone, the same judgement the tombstone's own
+            // deletion uses) settles nothing any more — the settled
+            // operation cannot resurrect, so the tombstone must not
+            // permanently block the CURRENT operation's restriction
+            // from being persisted. "Do not hide the old operation's
+            // evidence" and "let the current operation save" are both
+            // honoured: whenever any channel still names the old
+            // operation, evidenceGone is false and the refusal stands.
+            (readClearedResult(record.jobId) as? ReadResult.Ok)?.value
+                ?.takeIf {
+                    markerSnap !is FailedMarker.Corrupt &&
+                        markerSnap !is FailedMarker.ReadFailed &&
+                        !evidenceGone(record.jobId, it)
+                },
             (readRecoveryResult(record.jobId) as? ReadResult.Ok)?.value?.operationId,
         )
         return namedOps.any { it != record.operationId }
@@ -1799,7 +1973,16 @@ internal class FileApprovalPendingStore(
                     ?: (markerSnap as? FailedMarker.Committed)?.operationId
                     ?: (markerSnap as? FailedMarker.Settled)?.operationId,
                 (committedSnap as? ReadResult.Ok)?.value,
-                (clearedSnap as? ReadResult.Ok)?.value,
+                // Round 15 (mandatory 6-3): same tombstone exception as
+                // restrictionRefusedForOtherOperation — a .cleared whose
+                // operation has no resurrection evidence left does not
+                // refuse the current operation's restriction.
+                (clearedSnap as? ReadResult.Ok)?.value
+                    ?.takeIf {
+                        markerSnap !is FailedMarker.Corrupt &&
+                            markerSnap !is FailedMarker.ReadFailed &&
+                            !evidenceGone(record.jobId, it)
+                    },
                 (recoverySnap as? ReadResult.Ok)?.value?.operationId,
             )
             if (namedOps.any { it != record.operationId }) return false
@@ -1858,6 +2041,25 @@ internal class FileApprovalPendingStore(
      */
     private fun retireUnsent(jobId: String, operationId: String): Boolean {
         val path = fileFor(jobId)
+        // Round 15 (mandatory 5-2): re-verify the commit and recovery
+        // channels at retirement time, exactly as eraseUnsent does.
+        // deleteCommittedEvidence below deletes this operation's
+        // .recovery copy along with its .committed file; if the
+        // classification that brought us here was taken while the body
+        // could not be read (the mandatory 12-3 shape), a surviving
+        // .recovery proves the operation may have been sent, and
+        // retiring it here would destroy that proof BEFORE a
+        // restriction save's own other-operation check ever runs.
+        when (val c = readCommittedResult(jobId)) {
+            is ReadResult.Ok -> if (c.value == operationId) return false
+            ReadResult.Failed -> return false
+            ReadResult.Absent -> Unit
+        }
+        when (val r = readRecoveryResult(jobId)) {
+            is ReadResult.Ok -> if (r.value.operationId == operationId) return false
+            ReadResult.Failed -> return false
+            ReadResult.Absent -> Unit
+        }
         // Mandatory 15 (round 8): the marker is dropped ONLY after the
         // body is confirmed gone. An open fault on the body is Failed —
         // never Absent — so a transient fault can no longer skip the
@@ -2143,21 +2345,17 @@ internal class FileApprovalPendingStore(
         if (settledAfterCleanup is FailedMarker.ReadFailed) {
             return false
         }
-        // Mandatory 14 (round 10): if the marker cannot be READ at this
-        // final re-check, a settled remnant that load() saw a moment
-        // ago (its classification returned None precisely because the
-        // settled evidence suppresses restoration, while its body
-        // could not be deleted) cannot be ruled out. Publishing a new
-        // marker over it would pair the settled body with the new
-        // operation's marker and resurrect the settled operation as
-        // Present. So while a body is present (or its absence cannot
-        // be confirmed), an unreadable marker refuses the save; once
-        // the remnant cleanup has genuinely completed — body confirmed
-        // gone — the same-screen retry proceeds as before.
-        if (settledNow is FailedMarker.ReadFailed &&
-            existenceOf(fileFor(record.jobId)) != Existence.Absent) {
-            return false
-        }
+        // Round 15 (mandatory 18): the final re-check is judged by the
+        // LAST marker read (settledAfterCleanup) ALONE. Rounds 10–14
+        // ALSO consulted the older settledNow read here: when that
+        // read had failed transiently but the final read recovered
+        // (e.g. to a healthy C:), the stale failure still refused the
+        // save — a new explicit approval was reported as a save
+        // failure on evidence that no longer existed. The mandatory-14
+        // protection is fully carried by the settledAfterCleanup
+        // ReadFailed check above (an unreadable FINAL read refuses,
+        // whatever the body state), so no older read is consulted
+        // here any more.
         val outcome = saveInternal(record)
         val ok = outcome == SaveOutcome.Success
         if (!ok && !record.stateCheckOnly && outcome == SaveOutcome.FailedPublished) {
@@ -2378,10 +2576,14 @@ internal class FileApprovalPendingStore(
     //  - NORMAL save (stateCheckOnly=false): success requires ALL of
     //    (a) the body published by the verified temp+rename commit point,
     //    (b) at least ONE durable commit channel (C: marker rewrite OR
-    //    .committed — the mandatory-12 OR), and (c) the .recovery copy
-    //    durable (mandatory 21-3, round 12). If (c) fails after (b)
-    //    landed, the save FAILS and ensureFailedSaveNeverSendable()
-    //    must leave a state no load() can restore as Present.
+    //    .committed — the mandatory-12 OR), (c) the .recovery copy
+    //    durable (mandatory 21-3, round 12), and (d) the failed-save
+    //    tombstone DISARMED (round 15, mandatory 13). The write order
+    //    is what makes the failure side safe: the tombstone is armed
+    //    before publishing, the recovery copy is written before the
+    //    commit channels, and the disarm is last — so every failure
+    //    exit leaves a state no load() can restore as Present, with no
+    //    dependence on post-failure cleanup succeeding.
     //  - RESTRICTION update (stateCheckOnly=true): the operation was
     //    already sent by definition; success is the restriction being
     //    durable through the marker channel and/or the sidecar
@@ -2424,11 +2626,21 @@ internal class FileApprovalPendingStore(
             if (restrictionRefusedForOtherOperation(record)) {
                 return SaveOutcome.FailedUnpublished
             }
-            writeFailedMarker(record)
+            // Round 15 (mandatory 5-1): the restricted F: marker is
+            // written only AFTER markRestricted has made its decision.
+            // Rounds 13/14 wrote F: first, so when the other operation's
+            // evidence became readable only INSIDE markRestricted (which
+            // then correctly refused), the restricted F:A was already
+            // published and was never revoked — the refusal did not
+            // actually leave all evidence unchanged. markRestricted
+            // itself publishes nothing when it refuses (its snapshot
+            // check runs first), so this order makes "refused" mean
+            // "nothing of this save was published at all".
             sidecarDurable = markRestricted(record)
             if (!sidecarDurable && restrictionRefusedForOtherOperation(record)) {
                 return SaveOutcome.FailedUnpublished
             }
+            writeFailedMarker(record)
         }
         return try {
             val bytes = PendingApprovalRecord.encode(record)
@@ -2450,6 +2662,19 @@ internal class FileApprovalPendingStore(
                 deleteOp(temp)
                 ensureUnsentEvidence(record, temp)
                 return sidecarOutcome()
+            }
+            // Round 15 (mandatory 13): arm the failed-save tombstone
+            // BEFORE publishing anything. From here on, EVERY failure
+            // exit of this save leaves the armed tombstone in place, so
+            // no later load can restore this operation as Present,
+            // however many of the post-publish steps (recovery write,
+            // commit channels, marker/body deletions in the failure
+            // chain) also fail. If the tombstone cannot even be armed,
+            // abort before publishing — the main file is still
+            // untouched and this operation can never become sendable.
+            if (!record.stateCheckOnly && !writeFailedSaveTombstone(record.jobId, record.operationId)) {
+                if (!gone(temp)) ensureUnsentEvidence(record, temp)
+                return SaveOutcome.FailedUnpublished
             }
             // Mandatory 5/11: establish the durable uncommitted marker
             // BEFORE publishing. If it cannot be established, abort here —
@@ -2509,6 +2734,20 @@ internal class FileApprovalPendingStore(
             // classifies the record as known-unsent, which is true,
             // because no POST was started.
             if (!record.stateCheckOnly) {
+                // Round 15 (mandatory 13/21-3): the recovery copy is
+                // written FIRST, before either commit channel. Rounds
+                // 12–14 wrote it last, so its failure arrived with the
+                // commit evidence already durable and the whole
+                // guarantee depended on revoking that evidence
+                // afterwards — a chain whose own last steps could fail
+                // (round 15, mandatory 13-2). Written first, a recovery
+                // failure is trivially safe: no commit channel has been
+                // attempted, the pre-publish F: marker is intact, and
+                // the armed failed-save tombstone stands, so the record
+                // classifies FailedUnsent with no cleanup at all.
+                if (!writeRecoveryEvidence(record)) {
+                    return SaveOutcome.FailedPublishedMarkerIntact
+                }
                 // Mandatory 13: a channel whose rename published the
                 // evidence but whose read-back failed (PublishedUnverified)
                 // IS committed — the evidence is on disk and a later load
@@ -2543,6 +2782,10 @@ internal class FileApprovalPendingStore(
                     // turn a recoverable FailedUnsent into a corrupt,
                     // permanently Unreadable state. The chain now runs
                     // only when a mismatch actually destroyed the F:.
+                    // Round 15: even in the mismatch case the armed
+                    // tombstone stands behind the chain, so a chain
+                    // whose own final steps fail still cannot leave a
+                    // Present state behind.
                     if (commitResult == MarkerWriteResult.PublishedMismatch ||
                         commitResult == MarkerWriteResult.MismatchRemoved ||
                         evidenceResult == MarkerWriteResult.PublishedMismatch ||
@@ -2551,35 +2794,6 @@ internal class FileApprovalPendingStore(
                         return SaveOutcome.FailedPublishedHandled
                     }
                     return SaveOutcome.FailedPublishedMarkerIntact
-                }
-                // Mandatory 21 (round 11/12): with a commit channel
-                // durable, also persist the full record in the recovery
-                // channel, so a later body loss with only one commit
-                // channel surviving can still restore the record for
-                // the §5 same-ID resend. Round 12 (21-3): this is part
-                // of the save-success condition, NOT best effort — a
-                // save that reports success and starts the POST must
-                // guarantee a recovery path. If the recovery write
-                // fails, the save FAILS (no POST is started): the
-                // uncommitted marker is re-established so the record
-                // classifies as known-unsent (which is true — nothing
-                // was sent), and if even that fails the body is removed
-                // so no later load can resurrect it as sendable. This
-                // keeps the mandatory-12 OR judgement intact: success
-                // still requires (C: OR .committed) — plus, now, the
-                // recovery copy that makes that success recoverable.
-                if (!writeRecoveryEvidence(record)) {
-                    // Round 13 (mandatory 13/21-3): the commit evidence
-                    // above is ALREADY durable, so re-establishing F:
-                    // alone does not make this failure safe — a later
-                    // load paired F: with the surviving commit evidence
-                    // and restored the record as Present (the user had
-                    // been told nothing was sent). Run the verified
-                    // chain: revoke the commit evidence, and fall back
-                    // to settled evidence / body removal, verifying the
-                    // final state before reporting failure.
-                    ensureFailedSaveNeverSendable(record)
-                    return SaveOutcome.FailedPublishedHandled
                 }
             } else {
                 // A restricted record is already sent by definition; still
@@ -2607,17 +2821,29 @@ internal class FileApprovalPendingStore(
             // job. The sidecar is removed only when it is verifiably this
             // job's sidecar and not this record's own restriction channel.
             if (!record.stateCheckOnly) {
+                // Round 15 (mandatory 13): the disarm is the save's
+                // FINAL success condition. Every success ingredient
+                // (body, recovery copy, a commit channel) is durable
+                // at this point, but the armed tombstone still names
+                // this operation as a failed save; reporting success
+                // now would let the holder send an operation that
+                // load() classifies FailedUnsent — and, worse, the
+                // classification the user was told ("not sent") would
+                // depend on a later deletion succeeding. If the disarm
+                // rewrite cannot be published, the save FAILS instead:
+                // nothing has been sent, and the armed tombstone keeps
+                // every later load at FailedUnsent. The failure-side
+                // chain is NOT run here — the state is already exactly
+                // the safe one.
+                if (!disarmFailedSaveTombstone(record.jobId, record.operationId)) {
+                    return SaveOutcome.FailedPublishedHandled
+                }
                 if (readRestrictedResult(record.jobId) is ReadResult.Ok) {
                     deleteOp(restrictedFile(record.jobId))
                 }
                 if (readClearedResult(record.jobId) is ReadResult.Ok) {
                     deleteClearedIfSafe(record.jobId)
                 }
-                // Round 14 (mandatory 13-2): a successful save
-                // supersedes a failed-save tombstone for the SAME
-                // operation (an earlier failed attempt of this exact
-                // operation_id that a same-ID retry has now committed).
-                deleteFailedSaveTombstone(record.jobId, record.operationId)
             }
             SaveOutcome.Success
         } catch (_: Exception) {
@@ -2748,12 +2974,41 @@ internal class FileApprovalPendingStore(
      */
     private fun eraseUnsent(jobId: String, operationId: String): Boolean {
         val path = fileFor(jobId)
+        // Round 15 (mandatory 11-1): an ARMED failed-save tombstone for
+        // this operation is durable proof that its save reported
+        // failure and nothing was ever sent (round 15 made the arm /
+        // disarm part of the save procedure itself). Commit / recovery
+        // remnants of THAT operation are then known residue of the
+        // failed save, not evidence of a possibly-sent operation: the
+        // cleanup DELETES them and refuses only while a deletion
+        // actually fails. Rounds 12–14 refused on their mere PRESENCE,
+        // so once storage recovered the cleanup still never ran and
+        // the job stayed unusable for a new explicit approval forever.
+        // Without the tombstone proof, the round-12/12-3 refusals
+        // below stand unchanged.
+        val failedSaveProof =
+            (readFailedSaveResult(jobId) as? ReadResult.Ok)?.value == operationId
+        // Round 15 (mandatory 19): a KNOWN restricted temp for this
+        // operation is a post-send restriction update's record, never
+        // unsent scratch — the unsent cleanup must not dispose of it
+        // (deleteTempFor is only reached once this is excluded).
+        when (val ts = tempState(jobId)) {
+            is TempState.Known ->
+                if (ts.record.operationId == operationId && ts.record.stateCheckOnly) return false
+            else -> Unit
+        }
         // Mandatory 12: re-verify the committed channel at deletion time.
         // If it now proves this operation may have been sent — or cannot
         // be read at all — the record is NOT erased as known-unsent.
         when (val committedNow = readCommittedResult(jobId)) {
             is ReadResult.Ok ->
-                if (committedNow.value == operationId) return false
+                if (committedNow.value == operationId) {
+                    if (!failedSaveProof) return false
+                    deleteOp(committedFile(jobId))
+                    if ((readCommittedResult(jobId) as? ReadResult.Ok)?.value == operationId) {
+                        return false
+                    }
+                }
             ReadResult.Failed -> return false
             ReadResult.Absent -> Unit
         }
@@ -2762,10 +3017,21 @@ internal class FileApprovalPendingStore(
         // proves its save reached the commit point, so even when the
         // classification momentarily read FailedUnsent (the commit
         // channels were lost in between), the record — including the
-        // .recovery itself — is NOT erased as unsent.
+        // .recovery itself — is NOT erased as unsent. Round 15: the
+        // failed-save tombstone exception applies here exactly as for
+        // the committed channel — a tombstoned operation's recovery
+        // copy is failed-save residue (the round-15 save writes it
+        // before the commit channels, so a failed save can leave one).
         when (val recoveryNow = readRecoveryResult(jobId)) {
             is ReadResult.Ok ->
-                if (recoveryNow.value.operationId == operationId) return false
+                if (recoveryNow.value.operationId == operationId) {
+                    if (!failedSaveProof) return false
+                    deleteOp(recoveryFile(jobId))
+                    if ((readRecoveryResult(jobId) as? ReadResult.Ok)
+                            ?.value?.operationId == operationId) {
+                        return false
+                    }
+                }
             ReadResult.Failed -> return false
             ReadResult.Absent -> Unit
         }
@@ -2777,9 +3043,28 @@ internal class FileApprovalPendingStore(
         val mainGone = gone(path)
         val tempGone = deleteTempFor(jobId, operationId)
         if (mainGone && tempGone) {
-            deleteFailedMarker(jobId, operationId)
-            deleteOp(restrictedFile(jobId))
+            // Round 15 (mandatory 11-2): the evidence deletion order is
+            // the round-18/22 principle applied to the failed-save
+            // cleanup — an evidence file is dropped only once the
+            // evidence it protects is confirmed gone. Commit evidence
+            // first, then the marker, and the failed-save tombstone
+            // LAST, only after a fresh read confirms the marker no
+            // longer names this operation. Rounds 13/14 deleted the
+            // tombstone unconditionally after the marker deletion
+            // attempt, so a failed marker deletion left a complete
+            // lone C:<op> behind — permanent Unreadable for an
+            // operation that was never sent.
             deleteCommittedEvidence(jobId, operationId)
+            deleteFailedMarker(jobId, operationId)
+            val markerStillNames = when (val m = readFailedMarker(jobId)) {
+                is FailedMarker.Uncommitted -> m.record.operationId == operationId
+                is FailedMarker.Committed -> m.operationId == operationId
+                is FailedMarker.Settled -> m.operationId == operationId
+                FailedMarker.ReadFailed -> true
+                FailedMarker.Absent, FailedMarker.Corrupt -> false
+            }
+            if (markerStillNames) return false
+            deleteOp(restrictedFile(jobId))
             deleteFailedSaveTombstone(jobId, operationId)
         }
         return mainGone && tempGone

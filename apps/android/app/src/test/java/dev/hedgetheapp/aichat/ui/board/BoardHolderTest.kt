@@ -495,6 +495,54 @@ class BoardHolderTest {
         }
     }
 
+    @Test fun failedSaveCleanupAfterRecoveryAllowsNewExplicitApproval() {
+        // Mandatory 11-1 (round 15): the round-14 stuck state at holder
+        // level — the first save fails (nothing is sent), and after
+        // storage recovers a fresh holder must be able to carry a NEW
+        // explicit approval (new operation_id) all the way to a send.
+        // Round 14's cleanup refused on the surviving commit evidence
+        // forever, so the reopened sheet freed visually but approve()
+        // could never proceed. (This also strengthens the round-14
+        // optional-3 assertion: not merely "no auto-POST", but "a new
+        // explicit approval DOES post after recovery".)
+        val dir = java.io.File(System.getProperty("java.io.tmpdir"),
+            "u28-r15-" + System.nanoTime()).apply { mkdirs() }
+        try {
+            val faultyStore = FileApprovalPendingStore(dir, "scope",
+                markerWriteOp = { f, bytes ->
+                    when {
+                        f.path.endsWith(".recovery") -> false
+                        String(bytes, Charsets.UTF_8).startsWith("S:") -> false
+                        else -> {
+                            val t = java.io.File(f.path + ".tmp")
+                            t.writeBytes(bytes); t.renameTo(f)
+                        }
+                    }
+                },
+                deleteOp = { f ->
+                    if (f.path.endsWith(".committed")) false else f.delete()
+                })
+            val f1 = ApproveFixture(faultyStore)
+            val h1 = f1.holder()
+            h1.approve()
+            assertTrue("save failed, so nothing may be sent", f1.approveCalls.isEmpty())
+            assertTrue(h1.flow.value.approvalNotice!!.contains("保存できなかった"))
+            // Storage recovered: a fresh holder over a healthy store on
+            // the same directory. The user approves again explicitly.
+            val f2 = ApproveFixture(FileApprovalPendingStore(dir, "scope"))
+            val h2 = f2.holder()
+            assertFalse("the failed save must not suppress the sheet forever",
+                h2.flow.value.approvalPending)
+            h2.approve()
+            assertEquals("the new explicit approval must be sent exactly once",
+                1, f2.approveCalls.size)
+            assertTrue("the new operation must use a fresh operation_id",
+                f2.approveCalls[0].isNotBlank())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
     @Test fun holderDoesNotCallMarkRestrictedWhenReloadShowsDifferentOperation() {
         // Optional 1 (round 13): the store-level refusal of the
         // alternative restriction save is also verified through the

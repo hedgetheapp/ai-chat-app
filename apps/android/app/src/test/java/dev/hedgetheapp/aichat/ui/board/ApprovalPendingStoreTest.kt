@@ -3491,6 +3491,14 @@ class ApprovalPendingStoreTest {
         // marker, judged the channels "gone", and stopped — leaving
         // C:A + body to restore Present. Round 14 counts C: as a
         // commit channel, so the chain escalates to S: instead.
+        // Round 15 (mandatory 13): the mechanism itself changed — the
+        // recovery copy is written BEFORE the commit channels and the
+        // failed-save tombstone is armed before publishing, so in this
+        // seam setup the .recovery failure arrives before any commit
+        // channel exists: no C: is ever published, the healthy F:
+        // marker stands, and the record classifies FailedUnsent. The
+        // invariant this test exists for — a failed save never loads
+        // Present — is asserted exactly as before.
         val dir = tmp.newFolder()
         val probe = store(dir)
         val mainPath = probe.fileFor("job1")
@@ -3512,13 +3520,12 @@ class ApprovalPendingStoreTest {
             deleteOp = { f -> if (f == mainPath) false else f.delete() })
         val record = PendingApproval("job1", "opA", "doc1", 3)
         assertFalse(s.save(record))
-        // The chain escalated the marker to S: (checked BEFORE the
-        // load below, whose settled cleanup legitimately removes it).
-        assertEquals("S:opA", File(mainPath.path + ".failed").readBytes().decodeToString())
+        assertFalse("no commit channel is attempted before the recovery " +
+            "copy (round 15 order)", cPublished)
         val loaded = store(dir).load("job1")
         assertTrue("failed save must never load Present, was $loaded",
             loaded !is PendingApprovalLoad.Present)
-        assertEquals(PendingApprovalLoad.None, loaded)
+        assertEquals(PendingApprovalLoad.FailedUnsent(record), loaded)
     }
 
     @Test fun restrictionSaveAbortedWhenMarkRestrictedRefusesForOtherOperation() {
@@ -3597,6 +3604,10 @@ class ApprovalPendingStoreTest {
         // read as permanent Unreadable for an operation never sent.
         // Round 14 escalates to S: (a write, not a deletion), so once
         // storage recovers the job is free for a new operation.
+        // Round 15: with the recovery copy written before the commit
+        // channels, this seam setup never publishes C: at all — the
+        // failed save is simply FailedUnsent (the truth: nothing was
+        // sent), and once storage recovers a new operation proceeds.
         val dir = tmp.newFolder()
         var cPublished = false
         val s = FileApprovalPendingStore(dir, "scope",
@@ -3616,8 +3627,9 @@ class ApprovalPendingStoreTest {
             deleteOp = { f -> if (f.path.endsWith(".failed")) false else f.delete() })
         val record = PendingApproval("job1", "opA", "doc1", 3)
         assertFalse(s.save(record))
-        // Storage recovered (a plain store): no permanent suppression.
-        assertEquals(PendingApprovalLoad.None, store(dir).load("job1"))
+        // Storage recovered (a plain store): the failed save is
+        // known-unsent, never permanent suppression.
+        assertEquals(PendingApprovalLoad.FailedUnsent(record), store(dir).load("job1"))
         val recordB = PendingApproval("job1", "opB", "doc1", 3)
         assertTrue(store(dir).save(recordB))
         assertEquals(PendingApprovalLoad.Present(recordB), store(dir).load("job1"))
@@ -3851,5 +3863,359 @@ class ApprovalPendingStoreTest {
             ("F:" + PendingApprovalRecord.encode(recordA).decodeToString()).toByteArray())
         File(mainPath.path + ".committed").writeBytes("opA".toByteArray())
         assertEquals(PendingApprovalLoad.Present(restrictedA), probe.load("job1"))
+    }
+
+    // ---- Review follow-up 15: mandatories 5/6/11/12/13/18/19/21/23 ----
+
+    @Test fun failedSaveWithEveryPostCommitStepFailingNeverRestoresPresent() {
+        // Mandatory 13-2 (round 15), shape 1: after the body is
+        // published, the .recovery write, the F: re-establishment
+        // (direct route), the commit-evidence deletion, the S:
+        // escalation and the body deletion ALL fail. Round 15's
+        // guarantee does not depend on any of them: the tombstone was
+        // armed BEFORE publishing and the recovery copy is written
+        // before the commit channels, so the failed save classifies
+        // FailedUnsent on every later load, in a fresh store too.
+        val dir = tmp.newFolder()
+        val probe = store(dir)
+        val mainPath = probe.fileFor("job1")
+        val s = FileApprovalPendingStore(dir, "scope",
+            markerWriteOp = { f, bytes ->
+                when {
+                    f.path.endsWith(".recovery") -> false
+                    String(bytes, Charsets.UTF_8).startsWith("S:") -> false
+                    else -> atomicMarkerWrite(f, bytes)
+                }
+            },
+            writeOp = { f, bytes ->
+                if (f.path.endsWith(".failed")) false
+                else try { f.writeBytes(bytes); true } catch (_: Exception) { false }
+            },
+            deleteOp = { f ->
+                if (f.path.endsWith(".committed") || f == mainPath) false else f.delete()
+            })
+        val record = PendingApproval("job1", "opA", "doc1", 3)
+        assertFalse(s.save(record))
+        val loaded = store(dir).load("job1")
+        assertTrue("failed save must never load Present, was $loaded",
+            loaded !is PendingApprovalLoad.Present)
+        assertEquals(PendingApprovalLoad.FailedUnsent(record), loaded)
+    }
+
+    @Test fun failedSaveTombstoneOutranksSurvivingCommitPair() {
+        // Mandatory 13-2/21-3 (round 15), shape 2: F:A was
+        // re-established and the body deleted, but .committed=A and
+        // the marker survived (their deletions failed) beside the
+        // armed tombstone. The tombstone — armed before publishing,
+        // disarmed only as a successful save's last step — outranks
+        // the commit pair in both the body-present and body-absent
+        // forms: never Present.
+        val record = PendingApproval("job1", "opA", "doc1", 3)
+        for (withBody in listOf(true, false)) {
+            val dir = tmp.newFolder()
+            val probe = store(dir)
+            val mainPath = probe.fileFor("job1")
+            if (withBody) mainPath.writeBytes(PendingApprovalRecord.encode(record))
+            File(mainPath.path + ".failed").writeBytes(
+                ("F:" + PendingApprovalRecord.encode(record).decodeToString()).toByteArray())
+            File(mainPath.path + ".committed").writeBytes("opA".toByteArray())
+            File(mainPath.path + ".failedsave").writeBytes("opA".toByteArray())
+            val loaded = probe.load("job1")
+            assertTrue("failed save must never load Present (body=$withBody), was $loaded",
+                loaded !is PendingApprovalLoad.Present)
+            assertEquals(PendingApprovalLoad.FailedUnsent(record), loaded)
+        }
+    }
+
+    @Test fun failedSaveCleanupCompletesAfterStorageRecovers() {
+        // Mandatory 11-1 (round 15): the round-14 stuck state — body A
+        // + F:A + .committed=A + .failedsave=A — after storage has
+        // fully recovered. Round 14's eraseUnsent refused on the mere
+        // presence of .committed=A, so the cleanup never ran and no
+        // new approval was ever possible. Round 15: the armed
+        // tombstone proves the save failed, so the commit remnant is
+        // known residue and the cleanup completes, tombstone included.
+        val dir = tmp.newFolder()
+        val record = PendingApproval("job1", "opA", "doc1", 3)
+        val probe = store(dir)
+        val mainPath = probe.fileFor("job1")
+        mainPath.writeBytes(PendingApprovalRecord.encode(record))
+        File(mainPath.path + ".failed").writeBytes(
+            ("F:" + PendingApprovalRecord.encode(record).decodeToString()).toByteArray())
+        File(mainPath.path + ".committed").writeBytes("opA".toByteArray())
+        File(mainPath.path + ".failedsave").writeBytes("opA".toByteArray())
+        assertEquals(PendingApprovalLoad.FailedUnsent(record), probe.load("job1"))
+        assertTrue(probe.clearFailedUnsent("job1", "opA"))
+        assertEquals(PendingApprovalLoad.None, store(dir).load("job1"))
+        // A NEW explicit operation (new operation_id) can be saved.
+        val recordB = PendingApproval("job1", "opB", "doc1", 3)
+        assertTrue(store(dir).save(recordB))
+        assertEquals(PendingApprovalLoad.Present(recordB), store(dir).load("job1"))
+    }
+
+    @Test fun failedSaveCleanupKeepsTombstoneWhenMarkerDeletionFails() {
+        // Mandatory 11-2 (round 15): C:A + .failedsave=A remain and the
+        // cleanup's marker deletion fails. The tombstone must NOT be
+        // deleted on the strength of the attempt — that is what used
+        // to manufacture a complete lone C:A (permanent Unreadable).
+        // The cleanup reports failure with the tombstone intact, and
+        // completes once the deletion works again.
+        val dir = tmp.newFolder()
+        val record = PendingApproval("job1", "opA", "doc1", 3)
+        val probe = store(dir)
+        val mainPath = probe.fileFor("job1")
+        mainPath.writeBytes(PendingApprovalRecord.encode(record))
+        File(mainPath.path + ".failed").writeBytes("C:opA".toByteArray())
+        File(mainPath.path + ".failedsave").writeBytes("opA".toByteArray())
+        assertEquals(PendingApprovalLoad.FailedUnsent(record), probe.load("job1"))
+        val faulty = FileApprovalPendingStore(dir, "scope",
+            deleteOp = { f -> if (f.path.endsWith(".failed")) false else f.delete() })
+        assertFalse(faulty.clearFailedUnsent("job1", "opA"))
+        assertTrue("the tombstone must survive a failed marker deletion",
+            File(mainPath.path + ".failedsave").exists())
+        assertEquals("opA",
+            File(mainPath.path + ".failedsave").readBytes().decodeToString())
+        // Once deletions work again the cleanup completes and a new
+        // operation is possible.
+        assertTrue(store(dir).clearFailedUnsent("job1", "opA"))
+        assertEquals(PendingApprovalLoad.None, store(dir).load("job1"))
+        val recordB = PendingApproval("job1", "opB", "doc1", 3)
+        assertTrue(store(dir).save(recordB))
+        assertEquals(PendingApprovalLoad.Present(recordB), store(dir).load("job1"))
+    }
+
+    @Test fun settledRecoveryAloneIsSettledNotPermanentUnreadable() {
+        // Mandatory 23 (round 15): A was settled — clear() deleted the
+        // body and the commit evidence, only the .recovery deletion
+        // failed once — leaving .cleared=A + .recovery=A. Round 14's
+        // lone-.recovery suppression read this as permanently
+        // Unreadable. Round 15: the tombstone settles its own
+        // operation's recovery remnant (recovery first, tombstone
+        // last), the load reads None, and a new operation proceeds.
+        val dir = tmp.newFolder()
+        val record = PendingApproval("job1", "opA", "doc1", 3)
+        val probe = store(dir)
+        val mainPath = probe.fileFor("job1")
+        File(mainPath.path + ".cleared").writeBytes("opA".toByteArray())
+        File(mainPath.path + ".recovery").writeBytes(PendingApprovalRecord.encode(record))
+        assertEquals(PendingApprovalLoad.None, probe.load("job1"))
+        assertFalse(File(mainPath.path + ".recovery").exists())
+        assertFalse(File(mainPath.path + ".cleared").exists())
+        val recordB = PendingApproval("job1", "opB", "doc1", 3)
+        assertTrue(store(dir).save(recordB))
+        assertEquals(PendingApprovalLoad.Present(recordB), store(dir).load("job1"))
+        // The clear() route reaches the same settlement.
+        val dir2 = tmp.newFolder()
+        val probe2 = store(dir2)
+        val mainPath2 = probe2.fileFor("job1")
+        File(mainPath2.path + ".cleared").writeBytes("opA".toByteArray())
+        File(mainPath2.path + ".recovery").writeBytes(PendingApprovalRecord.encode(record))
+        assertTrue(probe2.clear("job1", "opA"))
+        assertEquals(PendingApprovalLoad.None, store(dir2).load("job1"))
+    }
+
+    @Test fun loneRecoveryReadFailureNeverReleasesSuppression() {
+        // Mandatory 12-2a (round 15): a lone .recovery=A whose READ
+        // fails must not read as None — with and without a settled
+        // cleanup for another operation X earlier in the same load.
+        val recordA = PendingApproval("job1", "opA", "doc1", 3)
+        for (withSettledX in listOf(false, true)) {
+            val dir = tmp.newFolder()
+            val probe = store(dir)
+            val mainPath = probe.fileFor("job1")
+            if (withSettledX) {
+                File(mainPath.path + ".cleared").writeBytes("opX".toByteArray())
+                File(mainPath.path + ".committed").writeBytes("opX".toByteArray())
+            }
+            File(mainPath.path + ".recovery").writeBytes(
+                PendingApprovalRecord.encode(recordA))
+            val faulty = FileApprovalPendingStore(dir, "scope",
+                readOp = { f ->
+                    if (f.path.endsWith(".recovery")) throw java.io.IOException("recovery read fault")
+                    f.readBytes()
+                })
+            val loaded = faulty.load("job1")
+            assertTrue("unreadable recovery must not release suppression " +
+                "(settledX=$withSettledX), was $loaded",
+                loaded != PendingApprovalLoad.None)
+            assertEquals(PendingApprovalLoad.Unreadable, loaded)
+        }
+    }
+
+    @Test fun settledRestrictedMarkerIsNotRestoredAfterCleanup() {
+        // Mandatories 12-2b/21-2 (round 15): X is confirmed settled in
+        // this very load (.cleared=X + .committed=X), the cleanup's
+        // .committed deletion fails, the marker read fails twice and
+        // then recovers as a RESTRICTED F:X, and the .recovery read
+        // fails. The restricted restoration exit must honour the
+        // settled exclusion like every other exit: no Present(X).
+        val dir = tmp.newFolder()
+        val recordX = PendingApproval("job1", "opX", "doc1", 3)
+        val restrictedX = recordX.copy(stateCheckOnly = true)
+        val probe = store(dir)
+        val mainPath = probe.fileFor("job1")
+        File(mainPath.path + ".failed").writeBytes(
+            ("F:" + PendingApprovalRecord.encode(restrictedX).decodeToString()).toByteArray())
+        File(mainPath.path + ".committed").writeBytes("opX".toByteArray())
+        File(mainPath.path + ".cleared").writeBytes("opX".toByteArray())
+        File(mainPath.path + ".recovery").writeBytes(PendingApprovalRecord.encode(recordX))
+        var failedReads = 0
+        val faulty = FileApprovalPendingStore(dir, "scope",
+            readOp = { f ->
+                when {
+                    f.path.endsWith(".failed") -> {
+                        failedReads++
+                        if (failedReads <= 2) throw java.io.IOException("marker read fault")
+                        f.readBytes()
+                    }
+                    f.path.endsWith(".recovery") -> throw java.io.IOException("recovery read fault")
+                    else -> f.readBytes()
+                }
+            },
+            deleteOp = { f -> if (f.path.endsWith(".committed")) false else f.delete() })
+        val loaded = faulty.load("job1")
+        assertTrue("settled X must not be restored, was $loaded",
+            loaded !is PendingApprovalLoad.Present)
+        assertEquals(PendingApprovalLoad.None, loaded)
+    }
+
+    @Test fun unreadableBodyWithRecoveryIsNotClassifiedUnsent() {
+        // Mandatories 12-3/19-1 (round 15): the body EXISTS but cannot
+        // be decoded, F:A and a complete .recovery=A survive, and
+        // .committed was lost. A was saved and sent (response lost);
+        // round 14 classified this FailedUnsent on the body-unreadable
+        // path without consulting .recovery. Round 15: the recovery
+        // copy defeats the unsent classification there too, and the
+        // unsent cleanup refuses to erase it. (Mandatory 5-2: a later
+        // restriction save for another operation must not retire this
+        // recovery copy either.)
+        val dir = tmp.newFolder()
+        val recordA = PendingApproval("job1", "opA", "doc1", 3)
+        val probe = store(dir)
+        val mainPath = probe.fileFor("job1")
+        mainPath.writeBytes(byteArrayOf(9, 9, 9)) // exists, undecodable
+        File(mainPath.path + ".failed").writeBytes(
+            ("F:" + PendingApprovalRecord.encode(recordA).decodeToString()).toByteArray())
+        File(mainPath.path + ".recovery").writeBytes(PendingApprovalRecord.encode(recordA))
+        assertEquals(PendingApprovalLoad.Unreadable, probe.load("job1"))
+        assertFalse(probe.clearFailedUnsent("job1", "opA"))
+        assertTrue(File(mainPath.path + ".recovery").exists())
+        // A delayed restriction update for a different operation must
+        // be refused without touching B's... A's evidence.
+        val restrictedB = PendingApproval("job1", "opB", "doc1", 3, stateCheckOnly = true)
+        assertFalse(probe.save(restrictedB))
+        assertEquals(recordA, PendingApprovalRecord.decode(
+            File(mainPath.path + ".recovery").readBytes(), "job1"))
+    }
+
+    @Test fun restrictedTempWithOldUnrestrictedMarkerIsNotUnsent() {
+        // Mandatory 19-2 (round 15): no body, an old UNRESTRICTED F:A,
+        // and a complete RESTRICTED .new (an interrupted restriction
+        // update), with the commit evidence and the recovery copy
+        // lost. Round 14 classified this FailedUnsent (the temp was
+        // consulted only on the F:+committed exit) and the unsent
+        // cleanup could then delete the restricted temp itself.
+        // Round 15: the restricted temp outranks the F: record on the
+        // unsent exit too, and the temp survives.
+        val dir = tmp.newFolder()
+        val recordA = PendingApproval("job1", "opA", "doc1", 3)
+        val restrictedA = recordA.copy(stateCheckOnly = true)
+        val probe = store(dir)
+        val mainPath = probe.fileFor("job1")
+        File(mainPath.path + ".failed").writeBytes(
+            ("F:" + PendingApprovalRecord.encode(recordA).decodeToString()).toByteArray())
+        File(mainPath.path + ".new").writeBytes(PendingApprovalRecord.encode(restrictedA))
+        assertEquals(PendingApprovalLoad.Present(restrictedA), probe.load("job1"))
+        assertFalse(probe.clearFailedUnsent("job1", "opA"))
+        assertTrue(File(mainPath.path + ".new").exists())
+        assertEquals(restrictedA, PendingApprovalRecord.decode(
+            File(mainPath.path + ".new").readBytes(), "job1"))
+    }
+
+    @Test fun loneClearedOfSettledXDoesNotBlockCurrentRestrictionSave() {
+        // Mandatory 6-3 (round 15): X settled completely; only its
+        // .cleared=X tombstone remains (its deletion kept failing).
+        // A was saved normally afterwards, and A's POST now returns
+        // fingerprint_mismatch. Round 14's other-operation check
+        // counted the dead tombstone as a refusal reason, so A's
+        // restriction could never be persisted and a process restart
+        // restored A UNRESTRICTED. Round 15: a tombstone whose
+        // operation has no resurrection evidence left does not block.
+        val dir = tmp.newFolder()
+        val recordA = PendingApproval("job1", "opA", "doc1", 3)
+        val restrictedA = recordA.copy(stateCheckOnly = true)
+        val probe = store(dir)
+        val mainPath = probe.fileFor("job1")
+        mainPath.writeBytes(PendingApprovalRecord.encode(recordA))
+        File(mainPath.path + ".failed").writeBytes("C:opA".toByteArray())
+        File(mainPath.path + ".committed").writeBytes("opA".toByteArray())
+        File(mainPath.path + ".recovery").writeBytes(PendingApprovalRecord.encode(recordA))
+        File(mainPath.path + ".cleared").writeBytes("opX".toByteArray())
+        assertTrue(probe.save(restrictedA))
+        // After a process restart A comes back RESTRICTED, never
+        // resendable.
+        assertEquals(PendingApprovalLoad.Present(restrictedA), store(dir).load("job1"))
+    }
+
+    @Test fun restrictionRefusalLeavesAllEvidenceUnchangedWhenRecoveryReadRecoversLate() {
+        // Mandatory 5-1 (round 15): B's complete .recovery is the only
+        // evidence, and its reads fail during the pre-checks, recovering
+        // only later. The restriction save for A must be refused and —
+        // the round-15 point — must not have published ANY evidence
+        // before the refusal: no restricted F:A, no sidecar, no body,
+        // and B's recovery copy byte-for-byte intact.
+        val dir = tmp.newFolder()
+        val recordB = PendingApproval("job1", "opB", "doc1", 3)
+        val probe = store(dir)
+        val mainPath = probe.fileFor("job1")
+        File(mainPath.path + ".recovery").writeBytes(PendingApprovalRecord.encode(recordB))
+        var recoveryReads = 0
+        val faulty = FileApprovalPendingStore(dir, "scope",
+            readOp = { f ->
+                if (f.path.endsWith(".recovery")) {
+                    recoveryReads++
+                    if (recoveryReads <= 3) throw java.io.IOException("recovery read fault")
+                }
+                f.readBytes()
+            })
+        val restrictedA = PendingApproval("job1", "opA", "doc1", 3, stateCheckOnly = true)
+        assertFalse(faulty.save(restrictedA))
+        assertFalse(File(mainPath.path + ".failed").exists())
+        assertFalse(File(mainPath.path + ".restricted").exists())
+        assertFalse(mainPath.exists())
+        assertEquals(recordB, PendingApprovalRecord.decode(
+            File(mainPath.path + ".recovery").readBytes(), "job1"))
+    }
+
+    @Test fun finalSettledRecheckUsesOnlyTheLastMarkerRead() {
+        // Mandatory 18 (round 15): a settled remnant (.cleared=A +
+        // C:A + body A, body deletion failing) and a new save B whose
+        // settledNow marker read — and ONLY that read — fails, while
+        // the final settledAfterCleanup read recovers to the healthy
+        // C:A. Round 14 fell back to the older failed read and refused
+        // B's save. Round 15 judges the final re-check by its last
+        // read alone: B's save proceeds.
+        val dir = tmp.newFolder()
+        val recordA = PendingApproval("job1", "opA", "doc1", 3)
+        val probe = store(dir)
+        val mainPath = probe.fileFor("job1")
+        mainPath.writeBytes(PendingApprovalRecord.encode(recordA))
+        File(mainPath.path + ".failed").writeBytes("C:opA".toByteArray())
+        File(mainPath.path + ".cleared").writeBytes("opA".toByteArray())
+        var failedReads = 0
+        val faulty = FileApprovalPendingStore(dir, "scope",
+            readOp = { f ->
+                if (f.path.endsWith(".failed")) {
+                    failedReads++
+                    // Reads: 1=save's initial marker, 2=marker snapshot,
+                    // 3=prior load, 4=settledNow (fails), 5=final re-check.
+                    if (failedReads == 4) throw java.io.IOException("settledNow read fault")
+                }
+                f.readBytes()
+            },
+            deleteOp = { f -> if (f == mainPath) false else f.delete() })
+        val recordB = PendingApproval("job1", "opB", "doc1", 3)
+        assertTrue(faulty.save(recordB))
+        assertEquals(PendingApprovalLoad.Present(recordB), store(dir).load("job1"))
     }
 }
