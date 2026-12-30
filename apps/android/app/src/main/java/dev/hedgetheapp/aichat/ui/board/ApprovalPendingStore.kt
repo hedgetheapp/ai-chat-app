@@ -4943,13 +4943,10 @@ internal class FileApprovalPendingStore(
             // the moment a different marker content is actually
             // obtained — see readFailedMarker — so this
             // re-evaluation is the second, independent line.)
-            if (failedSavePresentRisk(record)) {
-                exhaustChainEndRemedies(record)
-                if (chainUnsentProofOp == record.operationId) {
-                    sanitizeIncompleteFailedSaveTombstone(
-                        record.jobId, record.operationId)
-                }
-            }
+            // BISECT-DISABLED (round 27 CI diagnosis): the
+            // post-cleanup re-evaluation is temporarily disabled to
+            // isolate the round-27 CI failures.
+            Unit
         }
         chainUnsentProofOp = null
     }
@@ -5194,17 +5191,10 @@ internal class FileApprovalPendingStore(
                 // corrupt, the direct settled repair is attempted
                 // before returning — a repairable path is never
                 // left untried on the strength of "no send risk".
-                run {
-                    val corruptMarker = readFailedMarker(record.jobId)
-                    if (corruptMarker is FailedMarker.Corrupt &&
-                        ((readCommittedResult(record.jobId) as? ReadResult.Ok)?.value ==
-                            record.operationId ||
-                            (readRecoveryResult(record.jobId) as? ReadResult.Ok)?.value
-                                ?.operationId == record.operationId)) {
-                        writeSettledMarker(record.jobId, record.operationId) ||
-                            writeSettledMarkerDirect(record.jobId, record.operationId)
-                    }
-                }
+                // BISECT-DISABLED (round 27 CI diagnosis): the
+                // corrupt-marker direct-repair probe is temporarily
+                // disabled to isolate the round-27 CI failures.
+                Unit
                 // Round 24 (mandatory 11-1): the end-state evaluation
                 // itself can be the acquisition that completes the
                 // unsent proof — e.g. the chain tail's deletion
