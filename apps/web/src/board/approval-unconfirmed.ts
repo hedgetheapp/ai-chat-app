@@ -533,6 +533,46 @@ export async function clearUnconfirmedApprovalAfterPublish(
           entryRow !== null && !entryRow.meta.pending && lacksComplement(entryRow.meta);
         const slotLacks = slotMine !== null && (lacksComplement(slotMine.meta) || slotSeqMismatch);
         if (entryLacks || slotLacks) {
+          // Round 15, item 9-B①: the reflection target is decided
+          // from a FRESH re-read taken here — at the moment of the
+          // complement writes — never from the rows read at the top
+          // of this block. A delayed publication in another tab can
+          // rewind the confirmed entry to an older seq and then
+          // repair it again while this removal waits; the round-14
+          // code took its target from the FIRST read, so it could
+          // (a) write that temporarily-rewound seq into a slot that
+          // already held the correct, higher entry_seq — erasing the
+          // last copy of the correct seq from every copy — and
+          // (b) verify the result against the stale target instead
+          // of comparing the two re-read copies with each other, so
+          // a removal proceeded on copies it had itself just left
+          // inconsistent (entry 10 / slot 9). The goal below is
+          // therefore the MAXIMUM of the freshest entry seq and the
+          // slot's current entry_seq: a value smaller than what the
+          // slot already holds is never written, and the
+          // verification after the writes compares the re-read
+          // entry's seq directly against the re-read slot's
+          // entry_seq. While the two copies disagree, the record is
+          // NOT removed — the delayed publication's own post-write
+          // repair (or a later recovery) restores the entry first.
+          const entryFresh = readResolutionRow(entryKeyFor(jobId, operationId), jobId);
+          const slotFreshRow = readResolutionRow(`${RESOLUTION_KEY_PREFIX}${jobId}`, jobId);
+          const slotFresh =
+            slotFreshRow && slotFreshRow.resolution.operation_id === operationId
+              ? slotFreshRow
+              : null;
+          const freshEntrySeq =
+            entryFresh !== null && !entryFresh.meta.pending && entryFresh.meta.seq > 0
+              ? entryFresh.meta.seq
+              : 0;
+          const freshSlotEntrySeq = slotFresh?.meta.entry_seq ?? 0;
+          const entrySeqGoal = Math.max(freshEntrySeq, freshSlotEntrySeq);
+          const entryLacksNow =
+            entryFresh !== null && !entryFresh.meta.pending && lacksComplement(entryFresh.meta);
+          const slotLacksNow =
+            slotFresh !== null &&
+            (lacksComplement(slotFresh.meta) ||
+              (entrySeqGoal > 0 && slotFresh.meta.entry_seq !== entrySeqGoal));
           // Round 13, items 4-B①/7-B②: publication is complete only
           // when the complement is carried by BOTH published copies.
           // The round-12 rule ("either copy carries it") let the
@@ -546,12 +586,12 @@ export async function clearUnconfirmedApprovalAfterPublish(
           // a later recovery can retry the reflection.
           const carriesComplement = (m: ApprovalResolutionMeta): boolean =>
             !lacksComplement(m);
-          if (entryLacks && entryRow) {
+          if (entryLacksNow && entryFresh) {
             try {
               store.setItem(
                 entryKeyFor(jobId, operationId),
                 JSON.stringify({
-                  ...entryRow.meta,
+                  ...entryFresh.meta,
                   ...(existing.project_id !== undefined
                     ? { project_id: existing.project_id }
                     : {}),
@@ -562,17 +602,24 @@ export async function clearUnconfirmedApprovalAfterPublish(
               // Verified by the re-read below; the slot is still tried.
             }
           }
-          if (slotLacks && slotMine) {
+          if (slotLacksNow && slotFresh) {
             try {
               store.setItem(
                 `${RESOLUTION_KEY_PREFIX}${jobId}`,
                 JSON.stringify({
-                  ...slotMine.meta,
+                  ...slotFresh.meta,
                   ...(existing.project_id !== undefined
                     ? { project_id: existing.project_id }
                     : {}),
-                  record_seq: Math.max(slotMine.meta.record_seq, targetRecordSeq),
-                  ...(entrySeqTarget > 0 ? { entry_seq: entrySeqTarget } : {}),
+                  record_seq: Math.max(slotFresh.meta.record_seq, targetRecordSeq),
+                  // Round 15, item 9-B①: entry_seq is only ever
+                  // RAISED to the goal — a slot that already points
+                  // at (or beyond) the goal keeps its value, so a
+                  // temporarily rewound entry can never pull the
+                  // slot's correct seq down with it.
+                  ...(entrySeqGoal > freshSlotEntrySeq
+                    ? { entry_seq: entrySeqGoal }
+                    : {}),
                 }),
               );
             } catch {
@@ -581,15 +628,33 @@ export async function clearUnconfirmedApprovalAfterPublish(
           }
           const entryAfter = readResolutionRow(entryKeyFor(jobId, operationId), jobId);
           const slotAfter = readResolutionRow(`${RESOLUTION_KEY_PREFIX}${jobId}`, jobId);
+          const slotAfterMine =
+            slotAfter !== null && slotAfter.resolution.operation_id === operationId
+              ? slotAfter
+              : null;
+          // Round 15, item 9-B①: the correspondence is verified by
+          // comparing the two RE-READ copies directly — the entry's
+          // own seq against the slot's entry_seq — not against the
+          // target captured at the start of this block. While both
+          // copies exist and disagree, the publication is not
+          // complete in the round-13 sense and the record stays.
+          const seqConsistent =
+            entryAfter === null ||
+            entryAfter.meta.pending ||
+            slotAfterMine === null ||
+            slotAfterMine.meta.entry_seq === entryAfter.meta.seq;
           const entryOk =
             !entryRow ||
-            (entryAfter !== null && !entryAfter.meta.pending && carriesComplement(entryAfter.meta));
+            (entryAfter !== null &&
+              !entryAfter.meta.pending &&
+              carriesComplement(entryAfter.meta) &&
+              seqConsistent);
           const slotOk =
             !slotMine ||
-            (slotAfter !== null &&
-              slotAfter.resolution.operation_id === operationId &&
-              carriesComplement(slotAfter.meta) &&
-              (entrySeqTarget <= 0 || slotAfter.meta.entry_seq === entrySeqTarget));
+            (slotAfterMine !== null &&
+              carriesComplement(slotAfterMine.meta) &&
+              seqConsistent &&
+              (entrySeqGoal <= 0 || slotAfterMine.meta.entry_seq === entrySeqGoal));
           // Round 14, item 7-B②: record whether either shared copy
           // actually changed under the reflection, so the caller can
           // notify this tab's subscribers even when the removal is
@@ -921,14 +986,23 @@ export type PublishResolutionResult = "published" | "superseded" | "failed";
  * window, and this path's write then overwrites it. While the slot
  * still holds THIS operation's row, scan the newer operation's
  * evidence (its confirmed entry, or the staging row its incomplete
- * publication retained) and restore its slot row from it — the same
- * protection the fresh-publication path applies through
- * restoreSlotIfSuperseded(). Returns true when a row was restored.
+ * publication retained) and restore its slot row from it.
+ *
+ * Round 15, optional item B: this is the ONE restoration
+ * implementation. Every exit path that runs after this publication
+ * wrote the shared slot — published, failed, or superseded — goes
+ * through it (the fresh-publication path's restoreSlotIfSuperseded
+ * below is a thin wrapper), so no exit can silently skip the
+ * restoration the way the round-14 beforeConfirm early exit did
+ * (round 15, items 4/9). `onRestored` fires after a restore write
+ * lands, for callers that track whether shared storage changed.
+ * Returns true when a row was restored.
  */
 function restoreSlotFromNewerEvidence(
   jobId: string,
   operationId: string,
   floorRecordSeq: number,
+  onRestored?: () => void,
 ): boolean {
   const store = storage();
   if (!store) return false;
@@ -956,11 +1030,23 @@ function restoreSlotFromNewerEvidence(
         ...row,
         pending: undefined,
         pub_token: undefined,
+        // Round 12, item 9-B②: slot_seq served its purpose in the
+        // `seq` below; a normal slot row never carries the field, so
+        // the restored row must not either — keeping it made every
+        // restored row larger than a normal slot row, and a later
+        // re-restore of a newer operation could fail on quota purely
+        // because of those extra bytes, rewinding the shared result
+        // to the older operation.
         slot_seq: undefined,
+        // Round 11, item 9-B: a row that carries the slot seq of its
+        // own publication (entry/staging rows written by this build)
+        // restores the slot with THAT seq, so the slot seq survives
+        // the round trip; older rows fall back to their own seq.
         seq: row.slot_seq ?? row.seq,
         entry_seq: row.seq,
       }),
     );
+    onRestored?.();
   };
   const best = pickNewerThan(floorRecordSeq, operationId);
   if (!best) return false;
@@ -1414,80 +1500,15 @@ export async function saveApprovalResolution(
     // below). "Newer" is judged by the causal record order, never by
     // the wall clock. Runs after this attempt's own writes: the slot
     // is restored only while it still holds THIS operation's row.
+    // Round 15, optional item B: the restoration is the shared
+    // restoreSlotFromNewerEvidence above — this wrapper only binds
+    // this publication's record order as the floor and records the
+    // change. EVERY exit below that runs after this publication's
+    // slot write calls it, whatever the exit's own verdict is.
     const restoreSlotIfSuperseded = () => {
-      const slotRow = readResolutionRow(`${RESOLUTION_KEY_PREFIX}${jobId}`, jobId);
-      if (!slotRow || slotRow.resolution.operation_id !== operationId) return;
-      const pickNewerThan = (floorRecordSeq: number, excludeOperationId: string) => {
-        const candidates = [...loadResolutionEntries(jobId), ...loadPendingAttempts(jobId)].filter(
-          (row) => row.operation_id !== excludeOperationId && row.record_seq > floorRecordSeq,
-        );
-        let best: ApprovalResolutionMeta | null = null;
-        for (const row of candidates) {
-          if (
-            !best ||
-            row.record_seq > best.record_seq ||
-            (row.record_seq === best.record_seq && row.seq > best.seq)
-          )
-            best = row;
-        }
-        return best;
-      };
-      const writeRestored = (row: ApprovalResolutionMeta) => {
-        // Round 11, item 9-B: a row that carries the slot seq of its
-        // own publication (entry/staging rows written by this build)
-        // restores the slot with THAT seq, so the slot seq survives
-        // the round trip; older rows fall back to their own seq.
-        store.setItem(
-          `${RESOLUTION_KEY_PREFIX}${jobId}`,
-          JSON.stringify({
-            ...row,
-            pending: undefined,
-            pub_token: undefined,
-            // Round 12, item 9-B②: slot_seq served its purpose in
-            // the `seq` below; a normal slot row never carries the
-            // field, so the restored row must not either — keeping
-            // it made every restored row larger than a normal slot
-            // row, and a later re-restore of a newer operation could
-            // fail on quota purely because of those extra bytes,
-            // rewinding the shared result to the older operation.
-            slot_seq: undefined,
-            seq: row.slot_seq ?? row.seq,
-            entry_seq: row.seq,
-          }),
-        );
+      restoreSlotFromNewerEvidence(jobId, operationId, base.record_seq, () => {
         changed = true;
-      };
-      const best = pickNewerThan(base.record_seq, operationId);
-      if (!best) return;
-      try {
-        writeRestored(best);
-      } catch {
-        // Best effort: the evidence rows themselves remain stored.
-        return;
-      }
-      // Round 11, item 9-B②: the candidate selection and the restore
-      // write above are one synchronous block, but a NEWER operation's
-      // result can still land from another tab in the write window
-      // itself (its slot-only publication completing exactly then).
-      // Re-read in the same synchronous block: while the slot still
-      // holds the row just restored, scan once more for evidence of an
-      // operation newer than the restored one and restore that too,
-      // instead of leaving the slot rewound to the older candidate.
-      const slotAfterRestore = readResolutionRow(`${RESOLUTION_KEY_PREFIX}${jobId}`, jobId);
-      if (
-        slotAfterRestore &&
-        slotAfterRestore.resolution.operation_id === best.operation_id &&
-        slotAfterRestore.meta.record_seq === best.record_seq
-      ) {
-        const newer = pickNewerThan(best.record_seq, best.operation_id);
-        if (newer) {
-          try {
-            writeRestored(newer);
-          } catch {
-            // Best effort, as above.
-          }
-        }
-      }
+      });
     };
     try {
       // A slot already holding THIS operation's same result (stored by
@@ -1563,6 +1584,13 @@ export async function saveApprovalResolution(
       if (beforeConfirm.resolution.resolution !== resolution) {
         removeStaging();
         removeStagingKeysFor(jobId, operationId);
+        // Round 15, items 4/9: this attempt already wrote the shared
+        // slot above, so EVERY exit from here — superseded included —
+        // runs the newer-evidence restoration first: the slot write
+        // may have overwritten a newer operation's slot-only
+        // publication, and that result must not vanish from the
+        // shared readers because this exit's own verdict failed.
+        restoreSlotIfSuperseded();
         return "superseded";
       }
       // Round 14, items 7-B①/9-B①: the confirmed entry's existence
@@ -1573,7 +1601,19 @@ export async function saveApprovalResolution(
       // the staging cleanup — on the round-13 completion judgement;
       // while incomplete, keep the record and the staging rows and
       // report "failed".
-      if (!resolutionPublicationComplete(jobId, operationId)) return "failed";
+      if (!resolutionPublicationComplete(jobId, operationId)) {
+        // Round 15, items 4/9 (regression of the round-14 fix): this
+        // early exit returned "failed" WITHOUT the restoration,
+        // although this attempt's slot write above had already
+        // overwritten the shared slot — a newer operation whose
+        // publication had landed slot-only in the meantime lost its
+        // only shared copy. The restoration runs on this exit too,
+        // exactly as on the other post-slot-write failure exits
+        // below; the "failed" verdict and the record / staging
+        // retention are unchanged.
+        restoreSlotIfSuperseded();
+        return "failed";
+      }
       removeStaging();
       removeStagingKeysFor(jobId, operationId);
       restoreSlotIfSuperseded();
@@ -1812,7 +1852,17 @@ export async function saveApprovalResolution(
     changed = true;
     return "published";
   });
-  if (result === "published" && changed) notifyUnconfirmedChanged();
+  // Round 15, item 7-B: notify whenever a shared copy actually
+  // changed — NOT only on "published". A publication that stored the
+  // slot and then failed on the confirmed-entry save returns "failed"
+  // with changed set, and the shared readers can already see the new
+  // result; gating the notification on the verdict left this tab's
+  // board unaware of a result it could have adopted (the same
+  // sharedChanged rule round 14 applied to the pre-removal
+  // reflection in clearUnconfirmedApprovalAfterPublish). The
+  // "failed" verdict itself — and the record / staging retention
+  // that goes with it — is unchanged.
+  if (changed) notifyUnconfirmedChanged();
   return result;
 }
 
