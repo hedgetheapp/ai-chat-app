@@ -73,7 +73,17 @@ fun ProposalCard(
     memberNames: Map<String, String> = emptyMap(),
     // Ids of members that actually exist (required 14, round 5); null
     // while the directory is unknown.
-    knownMemberIds: Set<String>? = null
+    knownMemberIds: Set<String>? = null,
+    // Required 29 (round 7): the Worker's default project for an item
+    // whose `project_id` is OMITTED. For delegates the Worker resolves
+    // against the conversation's project, which the caller supplies
+    // here; the add items' default is the organize job's own project,
+    // which the client cannot see, so it stays unknown and an omitted
+    // add is displayed as unresolved — never as "no project".
+    delegateDefaultProjectId: String? = null,
+    delegateDefaultProjectKnown: Boolean = false,
+    addDefaultProjectId: String? = null,
+    addDefaultProjectKnown: Boolean = false
 ) {
     // While an outcome-unknown operation is pending, the checkboxes show
     // THAT operation's selection and cannot be changed (required 16), so
@@ -133,7 +143,10 @@ fun ProposalCard(
                     failure = failures[item.item_key],
                     blockedByNonRetryable = item.item_key in blockedKeys,
                     onToggle = onToggle,
-                    title = addCandidateTitle(proposal, item, projectNames, memberNames),
+                    title = addCandidateTitle(
+                        proposal, item, projectNames, memberNames,
+                        addDefaultProjectId, addDefaultProjectKnown
+                    ),
                     label = "タスク追加"
                 )
             }
@@ -147,7 +160,10 @@ fun ProposalCard(
                     failure = failures[item.item_key],
                     blockedByNonRetryable = item.item_key in blockedKeys,
                     onToggle = onToggle,
-                    title = delegateCandidateTitle(proposal, item, projectNames, memberNames),
+                    title = delegateCandidateTitle(
+                        proposal, item, projectNames, memberNames,
+                        delegateDefaultProjectId, delegateDefaultProjectKnown
+                    ),
                     label = "AIへ依頼"
                 )
             }
@@ -162,7 +178,9 @@ fun ProposalCard(
                     blockedByNonRetryable = item.item_key in blockedKeys,
                     onToggle = onToggle,
                     title = reorderItemTitle(
-                        proposal, item, taskTitles, taskProjectNames, projectNames, memberNames
+                        proposal, item, taskTitles, taskProjectNames, projectNames, memberNames,
+                        addDefaultProjectId, addDefaultProjectKnown,
+                        delegateDefaultProjectId, delegateDefaultProjectKnown
                     ),
                     label = "並び替え"
                 )
@@ -179,7 +197,9 @@ fun ProposalCard(
                     onToggle = onToggle,
                     title = linkItemTitle(
                         proposal, item, taskTitles, documentTitles, taskProjectNames,
-                        projectNames, memberNames
+                        projectNames, memberNames,
+                        addDefaultProjectId, addDefaultProjectKnown,
+                        delegateDefaultProjectId, delegateDefaultProjectKnown
                     ),
                     label = "ノート紐づけ"
                 )
@@ -197,7 +217,9 @@ fun ProposalCard(
                     text = "再送対象：" + pendingSelection.joinToString("、") { itemKey ->
                         proposalItemDisplayTitle(
                             proposal, itemKey, taskTitles, documentTitles, taskProjectNames,
-                            projectNames, memberNames
+                            projectNames, memberNames,
+                            addDefaultProjectId, addDefaultProjectKnown,
+                            delegateDefaultProjectId, delegateDefaultProjectKnown
                         )
                     },
                     style = MaterialTheme.typography.bodySmall,
@@ -399,16 +421,27 @@ internal fun proposalTaskRefLabel(
     taskTitles: Map<String, String> = emptyMap(),
     taskProjectNames: Map<String, String> = emptyMap(),
     projectNames: Map<String, String> = emptyMap(),
-    memberNames: Map<String, String> = emptyMap()
+    memberNames: Map<String, String> = emptyMap(),
+    addDefaultProjectId: String? = null,
+    addDefaultProjectKnown: Boolean = false,
+    delegateDefaultProjectId: String? = null,
+    delegateDefaultProjectKnown: Boolean = false
 ): String {
     ref.item_key?.let { itemKey ->
         // Required 9 (round 5): a reference to a new-task candidate uses
         // the SAME labelling as the candidate's own checkbox row
         // (project / assignee names, item_key as the last resort), so a
         // link or reorder target can be matched to its candidate row.
-        val candidate = proposalCandidates(proposal).firstOrNull { it.itemKey == itemKey }
+        val candidate = proposalCandidates(
+            proposal, addDefaultProjectId, addDefaultProjectKnown,
+            delegateDefaultProjectId, delegateDefaultProjectKnown
+        ).firstOrNull { it.itemKey == itemKey }
             ?: return "新規タスク（${shortId(itemKey)}）"
-        return "「${candidateTitle(proposal, candidate, projectNames, memberNames)}」"
+        return "「${candidateTitle(
+            proposal, candidate, projectNames, memberNames,
+            addDefaultProjectId, addDefaultProjectKnown,
+            delegateDefaultProjectId, delegateDefaultProjectKnown
+        )}」"
     }
     ref.task_id?.let { taskId ->
         val title = taskTitles[taskId] ?: return "タスク（ID: ${shortId(taskId)}）"
@@ -436,7 +469,11 @@ internal fun linkItemTitle(
     documentTitles: Map<String, String> = emptyMap(),
     taskProjectNames: Map<String, String> = emptyMap(),
     projectNames: Map<String, String> = emptyMap(),
-    memberNames: Map<String, String> = emptyMap()
+    memberNames: Map<String, String> = emptyMap(),
+    addDefaultProjectId: String? = null,
+    addDefaultProjectKnown: Boolean = false,
+    delegateDefaultProjectId: String? = null,
+    delegateDefaultProjectKnown: Boolean = false
 ): String {
     val noteTitle = documentTitles[item.document_id]
     val note = when {
@@ -448,7 +485,9 @@ internal fun linkItemTitle(
         else -> "ノート「${noteTitle}」"
     }
     return note + "を" + proposalTaskRefLabel(
-        proposal, item.task, taskTitles, taskProjectNames, projectNames, memberNames
+        proposal, item.task, taskTitles, taskProjectNames, projectNames, memberNames,
+        addDefaultProjectId, addDefaultProjectKnown,
+        delegateDefaultProjectId, delegateDefaultProjectKnown
     ) + "に紐づけ"
 }
 
@@ -459,11 +498,19 @@ internal fun reorderItemTitle(
     taskTitles: Map<String, String> = emptyMap(),
     taskProjectNames: Map<String, String> = emptyMap(),
     projectNames: Map<String, String> = emptyMap(),
-    memberNames: Map<String, String> = emptyMap()
+    memberNames: Map<String, String> = emptyMap(),
+    addDefaultProjectId: String? = null,
+    addDefaultProjectKnown: Boolean = false,
+    delegateDefaultProjectId: String? = null,
+    delegateDefaultProjectKnown: Boolean = false
 ): String {
     if (item.ordered_tasks.isEmpty()) return "タスクの並び替え（0件）"
     val order = item.ordered_tasks.joinToString(" → ") {
-        proposalTaskRefLabel(proposal, it, taskTitles, taskProjectNames, projectNames, memberNames)
+        proposalTaskRefLabel(
+            proposal, it, taskTitles, taskProjectNames, projectNames, memberNames,
+            addDefaultProjectId, addDefaultProjectKnown,
+            delegateDefaultProjectId, delegateDefaultProjectKnown
+        )
     }
     return "並び替え後の順序：$order"
 }
@@ -486,24 +533,65 @@ private data class CandidateIdentity(
     // Required 9 (round 6): ADD (the user's own task) and DELEGATE (an
     // AI's task) are different kinds even when title / project coincide;
     // the kind itself is part of the identity in a mixed group.
-    val delegate: Boolean = false
+    val delegate: Boolean = false,
+    // Required 29 (round 7): `project_id` omitted in the proposal JSON
+    // (the Worker then uses its default project) vs explicitly null
+    // (unassigned), plus the default this candidate's kind resolves
+    // against when the caller knows it.
+    val projectIdOmitted: Boolean = false,
+    val defaultProjectId: String? = null,
+    val defaultProjectKnown: Boolean = false
 )
 
-private fun proposalCandidates(proposal: TaskOrganizeProposal): List<CandidateIdentity> =
+private fun proposalCandidates(
+    proposal: TaskOrganizeProposal,
+    addDefaultProjectId: String? = null,
+    addDefaultProjectKnown: Boolean = false,
+    delegateDefaultProjectId: String? = null,
+    delegateDefaultProjectKnown: Boolean = false
+): List<CandidateIdentity> =
     proposal.add_user_tasks.map {
-        CandidateIdentity(it.item_key, it.title, it.project_id, null, delegate = false)
+        CandidateIdentity(
+            it.item_key, it.title, it.project_id, null, delegate = false,
+            projectIdOmitted = it.project_id_omitted,
+            defaultProjectId = addDefaultProjectId,
+            defaultProjectKnown = addDefaultProjectKnown
+        )
     } + proposal.delegate_ai_tasks.map {
-        CandidateIdentity(it.item_key, it.title, it.project_id, it.owner_member_id, delegate = true)
+        CandidateIdentity(
+            it.item_key, it.title, it.project_id, it.owner_member_id, delegate = true,
+            projectIdOmitted = it.project_id_omitted,
+            defaultProjectId = delegateDefaultProjectId,
+            defaultProjectKnown = delegateDefaultProjectKnown
+        )
     }
+
+/** The project this candidate will actually land in (Worker semantics). */
+private fun CandidateIdentity.effectiveProjectId(): String? =
+    dev.hedgetheapp.aichat.core.model.resolvedProposalProjectId(
+        projectId, projectIdOmitted, defaultProjectId, defaultProjectKnown
+    )
+
+/** False only when `project_id` was omitted AND the default is unknown. */
+private fun CandidateIdentity.projectKnown(): Boolean =
+    dev.hedgetheapp.aichat.core.model.proposalProjectResolutionKnown(
+        projectIdOmitted, defaultProjectKnown
+    )
 
 private fun candidateTitle(
     proposal: TaskOrganizeProposal,
     self: CandidateIdentity,
     projectNames: Map<String, String>,
-    memberNames: Map<String, String>
+    memberNames: Map<String, String>,
+    addDefaultProjectId: String? = null,
+    addDefaultProjectKnown: Boolean = false,
+    delegateDefaultProjectId: String? = null,
+    delegateDefaultProjectKnown: Boolean = false
 ): String {
-    val sameTitle = proposalCandidates(proposal)
-        .filter { it.itemKey != self.itemKey && it.title == self.title }
+    val sameTitle = proposalCandidates(
+        proposal, addDefaultProjectId, addDefaultProjectKnown,
+        delegateDefaultProjectId, delegateDefaultProjectKnown
+    ).filter { it.itemKey != self.itemKey && it.title == self.title }
     if (sameTitle.isEmpty()) return self.title
     val group = sameTitle + self
     // Parts that may separate this candidate from the same-named ones.
@@ -518,9 +606,16 @@ private fun candidateTitle(
     // mixed group can be told apart by names alone.
     fun partsOf(candidate: CandidateIdentity): List<String> {
         val parts = mutableListOf<String>()
-        if (candidate.projectId != null) {
-            projectNames[candidate.projectId]?.let { parts += "プロジェクト：$it" }
-        } else if (group.any { it.projectId != null }) {
+        // Required 29 (round 7): the part reflects the RESOLVED
+        // project (the Worker's resolveItemProjectId), not the raw
+        // field. An omitted project_id with an unknown default is
+        // "未確認" — it must never be shown as プロジェクト：なし,
+        // because the Worker will file it under its default project.
+        if (!candidate.projectKnown()) {
+            parts += "プロジェクト：未確認"
+        } else if (candidate.effectiveProjectId() != null) {
+            projectNames[candidate.effectiveProjectId()]?.let { parts += "プロジェクト：$it" }
+        } else if (group.any { !it.projectKnown() || it.effectiveProjectId() != null }) {
             parts += "プロジェクト：なし"
         }
         if (candidate.delegate) {
@@ -551,12 +646,23 @@ internal fun addCandidateTitle(
     proposal: TaskOrganizeProposal,
     item: AddUserTaskItem,
     projectNames: Map<String, String> = emptyMap(),
-    memberNames: Map<String, String> = emptyMap()
+    memberNames: Map<String, String> = emptyMap(),
+    addDefaultProjectId: String? = null,
+    addDefaultProjectKnown: Boolean = false,
+    delegateDefaultProjectId: String? = null,
+    delegateDefaultProjectKnown: Boolean = false
 ): String = candidateTitle(
     proposal,
-    CandidateIdentity(item.item_key, item.title, item.project_id, null, delegate = false),
+    CandidateIdentity(
+        item.item_key, item.title, item.project_id, null, delegate = false,
+        projectIdOmitted = item.project_id_omitted,
+        defaultProjectId = addDefaultProjectId,
+        defaultProjectKnown = addDefaultProjectKnown
+    ),
     projectNames,
-    memberNames
+    memberNames,
+    addDefaultProjectId, addDefaultProjectKnown,
+    delegateDefaultProjectId, delegateDefaultProjectKnown
 )
 
 /** Row title for a delegate candidate (required 9, round 5). */
@@ -564,12 +670,23 @@ internal fun delegateCandidateTitle(
     proposal: TaskOrganizeProposal,
     item: DelegateAiTaskItem,
     projectNames: Map<String, String> = emptyMap(),
-    memberNames: Map<String, String> = emptyMap()
+    memberNames: Map<String, String> = emptyMap(),
+    delegateDefaultProjectId: String? = null,
+    delegateDefaultProjectKnown: Boolean = false,
+    addDefaultProjectId: String? = null,
+    addDefaultProjectKnown: Boolean = false
 ): String = candidateTitle(
     proposal,
-    CandidateIdentity(item.item_key, item.title, item.project_id, item.owner_member_id, delegate = true),
+    CandidateIdentity(
+        item.item_key, item.title, item.project_id, item.owner_member_id, delegate = true,
+        projectIdOmitted = item.project_id_omitted,
+        defaultProjectId = delegateDefaultProjectId,
+        defaultProjectKnown = delegateDefaultProjectKnown
+    ),
     projectNames,
-    memberNames
+    memberNames,
+    addDefaultProjectId, addDefaultProjectKnown,
+    delegateDefaultProjectId, delegateDefaultProjectKnown
 )
 
 /** Display title of any proposal item, for per-item lists (e.g. re-send targets). */
@@ -580,16 +697,45 @@ internal fun proposalItemDisplayTitle(
     documentTitles: Map<String, String> = emptyMap(),
     taskProjectNames: Map<String, String> = emptyMap(),
     projectNames: Map<String, String> = emptyMap(),
-    memberNames: Map<String, String> = emptyMap()
+    memberNames: Map<String, String> = emptyMap(),
+    addDefaultProjectId: String? = null,
+    addDefaultProjectKnown: Boolean = false,
+    delegateDefaultProjectId: String? = null,
+    delegateDefaultProjectKnown: Boolean = false
 ): String {
     proposal.add_user_tasks.firstOrNull { it.item_key == itemKey }
-        ?.let { return "タスク追加「${addCandidateTitle(proposal, it, projectNames, memberNames)}」" }
+        ?.let {
+            return "タスク追加「${addCandidateTitle(
+                proposal, it, projectNames, memberNames,
+                addDefaultProjectId, addDefaultProjectKnown,
+                delegateDefaultProjectId, delegateDefaultProjectKnown
+            )}」"
+        }
     proposal.delegate_ai_tasks.firstOrNull { it.item_key == itemKey }
-        ?.let { return "AIへ依頼「${delegateCandidateTitle(proposal, it, projectNames, memberNames)}」" }
+        ?.let {
+            return "AIへ依頼「${delegateCandidateTitle(
+                proposal, it, projectNames, memberNames,
+                delegateDefaultProjectId, delegateDefaultProjectKnown,
+                addDefaultProjectId, addDefaultProjectKnown
+            )}」"
+        }
     proposal.reorder_user_tasks.firstOrNull { it.item_key == itemKey }
-        ?.let { return reorderItemTitle(proposal, it, taskTitles, taskProjectNames, projectNames, memberNames) }
+        ?.let {
+            return reorderItemTitle(
+                proposal, it, taskTitles, taskProjectNames, projectNames, memberNames,
+                addDefaultProjectId, addDefaultProjectKnown,
+                delegateDefaultProjectId, delegateDefaultProjectKnown
+            )
+        }
     proposal.link_documents.firstOrNull { it.item_key == itemKey }
-        ?.let { return linkItemTitle(proposal, it, taskTitles, documentTitles, taskProjectNames, projectNames, memberNames) }
+        ?.let {
+            return linkItemTitle(
+                proposal, it, taskTitles, documentTitles, taskProjectNames,
+                projectNames, memberNames,
+                addDefaultProjectId, addDefaultProjectKnown,
+                delegateDefaultProjectId, delegateDefaultProjectKnown
+            )
+        }
     return "項目（${shortId(itemKey)}）"
 }
 

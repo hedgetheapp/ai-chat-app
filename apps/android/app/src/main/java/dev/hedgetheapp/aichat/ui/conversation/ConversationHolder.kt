@@ -618,7 +618,15 @@ internal class ConversationHolder(
         // Invalidate the current roster for sending the moment a (re)load is
         // requested, even if the actual fetch has to wait for the gate: from
         // here on the old list must not be used to send.
-        mutable.update { it.copy(recipientsReady = false) }
+        // Required 14 (round 7): the same moment also invalidates the
+        // member directory's COMPLETENESS. Round 6 only cleared it
+        // inside loadMembersOnce AFTER the recipient roster had been
+        // fetched successfully, so a reload that failed earlier (e.g.
+        // the roster fetch) left the previous directory marked
+        // complete and a member created elsewhere was judged
+        // nonexistent from the stale list. Only a completeMembers()
+        // success in THIS load may set it again.
+        mutable.update { it.copy(recipientsReady = false, displayMembersComplete = false) }
         if (expired) return
         if (!membersGate.tryLock()) {
             membersReloadPending.set(true)

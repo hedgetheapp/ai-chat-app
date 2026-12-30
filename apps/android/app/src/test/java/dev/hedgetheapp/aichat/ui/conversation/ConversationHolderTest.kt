@@ -352,6 +352,25 @@ class ConversationHolderTest {
         assertEquals(setOf("a", "b"), h.state.value.displayMembers.keys)
     }
 
+    // Required 14 (round 7): a RELOAD that fails before the complete
+    // directory fetch (here the recipient roster itself fails) must
+    // invalidate the previous directory's completeness AT REQUEST
+    // TIME. Round 6 cleared the flag only after the roster succeeded,
+    // so the stale complete list kept judging real members
+    // nonexistent until a reload finally went all the way through.
+    @Test fun failedReloadInvalidatesPreviousDirectoryCompleteness() = runBlocking {
+        val p = Fake()
+        p.recipients = listOf(testMember("a"))
+        p.completeImpl = { ApiResult.Ok(listOf(testMember("a"), testMember("b")), 200) }
+        val h = ConversationHolder("c", p) {}
+        h.loadMembers()
+        assertTrue(h.state.value.displayMembersComplete)
+        // The reload's roster fetch now fails outright.
+        p.rosterImpl = { ApiResult.Err(HttpKind.SERVER_ERROR, 503, null) }
+        h.loadMembers()
+        assertFalse(h.state.value.displayMembersComplete)
+    }
+
     @Test fun splitsClosedFencesOnlyAndPreservesUnclosedAndInline() {
         assertEquals(listOf(BodyBlock("before\r\n", false), BodyBlock("val x = 1", true), BodyBlock("after", false)),
             splitBody("before\r\n```kt\r\nval x = 1\r\n```\r\nafter"))

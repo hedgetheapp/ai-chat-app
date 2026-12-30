@@ -182,12 +182,25 @@ internal fun ConversationScreenActions(
     // U-24: `/` note candidates are the notes of this conversation's project.
     // Auxiliary read only; any failure just leaves the feature without candidates.
     var noteCandidates by remember(conversationId) { mutableStateOf<List<NoteCandidate>>(emptyList()) }
+    // Required 29 (round 7): the conversation's project, which is the
+    // Worker's default for delegate candidates whose project_id is
+    // omitted. [conversationProjectKnown] distinguishes "the binding
+    // was read" (projectId may then legitimately be null) from "not
+    // read yet / unreadable", in which case the card must not assert
+    // any affiliation for an omitted project_id.
+    var conversationProjectId by remember(conversationId) { mutableStateOf<String?>(null) }
+    var conversationProjectKnown by remember(conversationId) { mutableStateOf(false) }
     LaunchedEffect(conversationId) {
         val segment = java.net.URLEncoder.encode(conversationId, "UTF-8").replace("+", "%20")
-        val projectId = when (val r = services.apiClient.getJson("/api/v1/conversations/" + segment)) {
-            is ApiResult.Ok -> confirmationBinding(conversationId, r.value)?.projectId
+        val binding = when (val r = services.apiClient.getJson("/api/v1/conversations/" + segment)) {
+            is ApiResult.Ok -> confirmationBinding(conversationId, r.value)
             is ApiResult.Err -> null
         }
+        if (binding != null) {
+            conversationProjectId = binding.projectId
+            conversationProjectKnown = true
+        }
+        val projectId = binding?.projectId
         if (projectId != null) {
             val listed = services.notesApi.listProject(projectId)
             if (listed is ApiResult.Ok) {
@@ -408,6 +421,8 @@ internal fun ConversationScreenActions(
                                     projectNames = proposalProjectNames,
                                     memberNames = memberNames,
                                     knownMemberIds = cardState.knownMemberIds,
+                                    delegateDefaultProjectId = conversationProjectId,
+                                    delegateDefaultProjectKnown = conversationProjectKnown,
                                     selection = proposalStore.effectiveSelection(storeKey, parsed),
                                     onToggle = { itemKey, checked ->
                                         proposalStore.toggle(storeKey, parsed, itemKey, checked)

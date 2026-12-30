@@ -22,7 +22,17 @@ data class AddUserTaskItem(
     val title: String,
     val description_md: String? = null,
     val project_id: String? = null,
-    val estimated_sec: Long? = null
+    val estimated_sec: Long? = null,
+    // Required 29 (round 7): whether `project_id` was OMITTED from the
+    // proposal JSON, as opposed to present with an explicit null. The
+    // Worker treats them differently (resolveItemProjectId in
+    // apps/worker/src/tasks/organize.ts): omitted means "the job's
+    // default project", explicit null means "unassigned". Plain
+    // decoding collapses both to null, so [parseTaskOrganizeProposal]
+    // fills this in from the raw JSON. It is @Transient: it describes
+    // the wire form, it is not itself a wire field.
+    @kotlinx.serialization.Transient
+    val project_id_omitted: Boolean = false
 )
 
 @Serializable
@@ -32,8 +42,34 @@ data class DelegateAiTaskItem(
     val owner_member_id: String,
     val description_md: String? = null,
     val project_id: String? = null,
-    val estimated_sec: Long? = null
+    val estimated_sec: Long? = null,
+    // Required 29 (round 7): see [AddUserTaskItem.project_id_omitted].
+    // For delegates the Worker's default is the conversation's project.
+    @kotlinx.serialization.Transient
+    val project_id_omitted: Boolean = false
 )
+
+/**
+ * Required 29 (round 7): the project a proposal candidate will
+ * actually be added under, following the Worker's
+ * `resolveItemProjectId`: an omitted `project_id` resolves to
+ * [defaultProjectId], an explicit null stays unassigned, and a string
+ * is used as-is. The result is only KNOWN when the item named its
+ * project (or omitted it while the default is known); an omitted
+ * project with an unknown default must never be displayed as
+ * "unassigned".
+ */
+fun resolvedProposalProjectId(
+    projectId: String?,
+    projectIdOmitted: Boolean,
+    defaultProjectId: String?,
+    defaultKnown: Boolean
+): String? = if (projectIdOmitted) defaultProjectId else projectId
+
+fun proposalProjectResolutionKnown(
+    projectIdOmitted: Boolean,
+    defaultKnown: Boolean
+): Boolean = !projectIdOmitted || defaultKnown
 
 @Serializable
 data class ReorderProposalItem(
@@ -89,9 +125,32 @@ fun parseTaskOrganizeProposal(structuredActionsJson: String?): TaskOrganizePropo
         return null
     }
 
-    return runCatching {
+    val decoded = runCatching {
         F3Wire.json.decodeFromJsonElement<TaskOrganizeProposal>(root)
-    }.getOrNull()
+    }.getOrNull() ?: return null
+
+    // Required 29 (round 7): restore the omitted-vs-null distinction
+    // for `project_id` from the raw JSON (decoding collapsed both to
+    // null). Items not found in the raw array keep omitted = false.
+    fun omittedByItemKey(arrayKey: String): Map<String, Boolean> {
+        val array = root[arrayKey] as? JsonArray ?: return emptyMap()
+        return array.mapNotNull { element ->
+            val obj = element as? JsonObject ?: return@mapNotNull null
+            val key = (obj["item_key"] as? JsonPrimitive)
+                ?.takeIf { it.isString }?.content ?: return@mapNotNull null
+            key to ("project_id" !in obj)
+        }.toMap()
+    }
+    val addOmitted = omittedByItemKey("add_user_tasks")
+    val delegateOmitted = omittedByItemKey("delegate_ai_tasks")
+    return decoded.copy(
+        add_user_tasks = decoded.add_user_tasks.map {
+            it.copy(project_id_omitted = addOmitted[it.item_key] ?: false)
+        },
+        delegate_ai_tasks = decoded.delegate_ai_tasks.map {
+            it.copy(project_id_omitted = delegateOmitted[it.item_key] ?: false)
+        }
+    )
 }
 
 fun applyOrganizationSelection(itemKeys: List<String>, selected: Set<String>): JsonElement {

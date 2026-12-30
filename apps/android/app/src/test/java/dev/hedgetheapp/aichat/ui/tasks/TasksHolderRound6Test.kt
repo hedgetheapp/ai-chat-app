@@ -233,6 +233,9 @@ class TasksHolderRound6Test {
                 holder.saveEdit(TaskEdit("Androidで変更", "", null, d0, false))
                 awaitTrue { holder.flow.value.editing?.revision == 5L }
                 assertEquals(d1.toString(), holder.flow.value.editing?.scheduled_date)
+                // Round 7 (optional): also wait for the save to fully
+                // finish — closeEditor() is ignored while savingEdit.
+                awaitTrue { !holder.flow.value.savingEdit }
                 // The user changes the date BACK to d0 in the sheet, then closes.
                 holder.updateEditDraft(TaskEdit("Androidで変更", "", null, d0, false))
                 holder.closeEditor()
