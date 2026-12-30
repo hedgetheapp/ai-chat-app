@@ -530,3 +530,43 @@ test("a rejected invalid detail response remains refused even though the API use
   expect(m.detail).toHaveBeenCalledTimes(1);
   expect(m.approve).not.toHaveBeenCalled();
 }, 30000);
+
+test("an uncertain approval survives the real target-specification round trip on the same store", async () => {
+  m.approve.mockRejectedValueOnce(Error("no response"));
+  const uuid = vi.spyOn(crypto, "randomUUID");
+  try {
+    const { store, rerender } = mount();
+    fireEvent.click(await screen.findByRole("button", { name: "承認" }));
+    fireEvent.click(await screen.findByRole("button", { name: "承認を確定" }));
+    await screen.findByText(/結果未確認/);
+    const original = m.approve.mock.calls[0];
+    expect(original?.[1].operationId).toEqual(expect.any(String));
+    expect(m.approve).toHaveBeenCalledTimes(1);
+    expect(uuid).toHaveBeenCalledTimes(1);
+
+    // Take the actual target-specification route of BoardSurface: a linked-task
+    // hash makes it drop CaseBoard (data.sections && !target) for the column face.
+    rerender(<BoardView store={store} visible taskLandingHash="#linked-task:m:task-1" />);
+    await screen.findByText(/対象タスクは表示範囲にありません/);
+    expect(screen.queryByRole("button", { name: "同じ承認の結果を確認" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "承認" })).toBeNull();
+    expect(m.approve).toHaveBeenCalledTimes(1);
+
+    // Back to the unspecified face on the same store: the uncertain approval is
+    // restored under its original operation ID, with no fresh read or write.
+    rerender(<BoardView store={store} visible />);
+    const same = await screen.findByRole("button", { name: "同じ承認の結果を確認" });
+    expect(screen.getByText(/結果未確認/)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "承認" })).toBeNull();
+    expect(m.detail).toHaveBeenCalledTimes(1);
+    expect(m.approve).toHaveBeenCalledTimes(1);
+    expect(uuid).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(same);
+    await screen.findByText("承認しました（会話に記録）");
+    expect(m.approve.mock.calls).toEqual([original, original]);
+    expect(uuid).toHaveBeenCalledTimes(1);
+  } finally {
+    uuid.mockRestore();
+  }
+}, 30000);
