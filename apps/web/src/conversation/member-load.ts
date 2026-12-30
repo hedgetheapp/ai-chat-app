@@ -15,10 +15,7 @@ export interface MemberLoadCallbacks {
   /** 全員名簿の成功を即時反映する（setAllMembers＋スレッド共有への通知）。 */
   onMembers: (members: readonly ConversationMember[]) => void;
   /** 指名候補の確定（setProjectCandidates＋表示メンバー通知）。 */
-  onCandidates: (
-    projectId: string | null,
-    members: readonly ConversationMember[],
-  ) => void;
+  onCandidates: (projectId: string | null, members: readonly ConversationMember[]) => void;
   /** 最初の失敗を反映する（エラー表示・候補を空にする・loading を落とす）。 */
   onError: (err: unknown) => void;
   /** 失敗なく全て完了した時に loading を落とす。 */
