@@ -274,6 +274,13 @@ describe("U-G3 S0", () => {
     ["missing", "pull_not_found"],
     ["claimed", "pull_claimed"],
     ["wrong gen", "pull_generation"],
+    ["wrong id", "pull_unavailable"],
+    ["cancelled request", "pull_unavailable"],
+    ["missing generation", "pull_unavailable"],
+    ["bad fingerprint", "pull_unavailable"],
+    ["bad cancel", "pull_unavailable"],
+    ["terminal", "pull_terminal"],
+    ["other", "pull_other"],
     ["unknown", "pull_unavailable"],
   ])("write-free wake: %s", async (mode, want) => {
     const h = harness(),
@@ -282,6 +289,7 @@ describe("U-G3 S0", () => {
     await h.alarm();
     p.observe.mockImplementationOnce(async () => {
       expect((await h.diag()).shadow[0].outcome).toBe("received");
+      if (mode === "terminal" || mode === "other") return { kind: mode };
       return mode === "missing"
         ? { kind: "not_found" }
         : mode === "claimed"
@@ -290,9 +298,11 @@ describe("U-G3 S0", () => {
             ? { kind: "unavailable" }
             : {
                 kind: "queued",
-                id,
-                generation: mode === "wrong gen" ? 0 : 1,
-                originBody: origin,
+                id: mode === "wrong id" ? "other-job" : id,
+                generation:
+                  mode === "missing generation" ? undefined : mode === "wrong gen" ? 0 : 1,
+                originFingerprint: mode === "bad fingerprint" ? 99 : await digest(origin),
+                cancelRequested: mode === "bad cancel" ? 0 : mode === "cancelled request",
               };
     });
     h.recv({
@@ -309,6 +319,7 @@ describe("U-G3 S0", () => {
     for (const f of [p.claim, p.inject, p.complete]) expect(f).not.toHaveBeenCalled();
     for (const x of [
       origin,
+      await digest(origin),
       h.imp,
       h.adm,
       h.keys.viewer.secret,
@@ -336,13 +347,20 @@ describe("U-G3 S0", () => {
     };
     h.recv(req);
     h.recv({ type: "seat_job_cancel", job_id: id });
-    done({ kind: "queued", id, generation: 0, originBody: "a" });
+    done({
+      kind: "queued",
+      id,
+      generation: 0,
+      originFingerprint: await digest("a"),
+      cancelRequested: false,
+    });
     await h.flush();
     p.observe.mockResolvedValue({
       kind: "queued",
       id,
       generation: 1,
-      originBody: "a",
+      originFingerprint: await digest("a"),
+      cancelRequested: false,
     });
     h.recv({ ...req, generation: 1 });
     await h.flush();

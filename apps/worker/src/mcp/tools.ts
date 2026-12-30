@@ -2,6 +2,7 @@ import type { WorkerEnv } from "../env";
 import { toolError } from "./errors";
 import { runGetIndex } from "./index-tool";
 import { runReadJobContext } from "./job-context-tool";
+import { runReadJobSignalState } from "./job-signal-tool";
 import { runListCandidates, runReadContext } from "./read-tools";
 import type { ReadableProject } from "./scope";
 import type { McpPrincipal, McpQualification, McpToolResult } from "./types";
@@ -21,7 +22,7 @@ export { auditDispatchRefusal } from "./write-tools";
 
 /**
  * 公開する道具の定義と振り分け（設計案 §0・§5〜§7・RM-01）。
- * 読み取り道具4点は viewer 接続、書き込み道具6点は actor 接続にだけ公開する。
+ * 読み取り道具5点は viewer 接続、書き込み道具6点は actor 接続にだけ公開する。
  */
 
 export type McpToolDefinition = {
@@ -94,6 +95,18 @@ export const MCP_TOOL_DEFINITIONS: McpToolDefinition[] = [
         limit: { type: "integer", minimum: 1, maximum: 100, default: 50 },
         cursor: { type: "string", description: "任意。前ページの続き" },
       },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "read_job_signal_state",
+    title: "Read job signal state",
+    description:
+      "viewer の許可範囲内で自メンバー宛てのジョブの状態分類を返す。起点が適格な queued の場合だけ世代・起点指紋・取消要求を含む。本文は返さず、claim や更新はしない。",
+    inputSchema: {
+      type: "object",
+      properties: { job_id: { type: "string" } },
+      required: ["job_id"],
       additionalProperties: false,
     },
   },
@@ -256,7 +269,7 @@ export const MCP_WRITE_TOOL_NAMES = new Set(
   MCP_WRITE_TOOL_DEFINITIONS.map((definition) => definition.name),
 );
 
-/** 資格ごとに公開する道具の定義。viewer は読み取り4点、actor は書き込み6点。 */
+/** 資格ごとに公開する道具の定義。viewer は読み取り5点、actor は書き込み6点。 */
 export function toolDefinitionsFor(qualification: McpQualification): McpToolDefinition[] {
   return qualification === "actor" ? MCP_WRITE_TOOL_DEFINITIONS : MCP_TOOL_DEFINITIONS;
 }
@@ -307,6 +320,8 @@ export async function callTool(
       return runListCandidates(context, rawArgs);
     case "read_context":
       return runReadContext(context, rawArgs);
+    case "read_job_signal_state":
+      return runReadJobSignalState(context, rawArgs);
     case "read_job_context":
       return runReadJobContext(context, rawArgs);
     case "claim_job":
