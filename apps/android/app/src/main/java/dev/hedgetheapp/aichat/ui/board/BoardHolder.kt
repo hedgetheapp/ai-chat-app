@@ -168,6 +168,38 @@ internal object ApprovalRestrictionRegistry {
     }
 }
 
+/**
+ * Process-wide registry of FAILED-SAVE remnants (mandatory 11-3,
+ * round 24). When a holder's own save() reports failure, that
+ * holder KNOWS the operation was never sent (it sends only after a
+ * successful save) — but the chain's end state can be a lone
+ * `.committed` beside a foreign-armed `.failedsave` ("opMismatch"),
+ * which load() must keep reading Unreadable (round 17: the shape is
+ * indistinguishable from a successful disarm for a reader that did
+ * not witness the failure). The registry carries the witnessing
+ * holder's knowledge process-wide, in the same spirit as
+ * [ApprovalRestrictionRegistry]: any holder in this process that
+ * meets the Unreadable remnant for a registered job may ask the
+ * store to erase exactly that remnant through
+ * [ApprovalPendingStore.clearFailedSaveRemnant], which re-verifies
+ * the shape before touching anything. Entries are removed once the
+ * remnant is cleaned or the operation settles.
+ */
+internal object FailedSaveRemnantRegistry {
+    private val byKey = mutableMapOf<String, PendingApproval>()
+    private fun key(scope: String, operationId: String) = "$scope\n$operationId"
+    @Synchronized fun put(scope: String, record: PendingApproval) {
+        byKey[key(scope, record.operationId)] = record
+    }
+    @Synchronized fun forJob(scope: String, jobId: String): PendingApproval? =
+        byKey.entries.firstOrNull { (k, v) ->
+            k.substringBefore('\n') == scope && v.jobId == jobId
+        }?.value
+    @Synchronized fun remove(scope: String, operationId: String) {
+        byKey.remove(key(scope, operationId))
+    }
+}
+
 internal class BoardHolder(
     private val api: BoardIo, private val projectId: String,
     private val guard: BoardWriteGuard,
@@ -435,6 +467,18 @@ internal class BoardHolder(
                 }
             }
             PendingApprovalLoad.Unreadable -> {
+                // Mandatory 11-3 (round 24): a witnessed failed-save
+                // remnant (this process's own save failure — the
+                // operation was never sent) can present as Unreadable.
+                // Erase exactly that remnant through the store's
+                // shape-verifying entry point; once it is gone the
+                // job is free, not suppressed.
+                if (tryCleanFailedSaveRemnant(id)) {
+                    pendingRecord = null; pendingUnreadable = false
+                    if (resumeJobId == id) resumeJobId = null
+                    change { it.copy(approvalPending = false, approvalUnreadable = false) }
+                    return
+                }
                 // Mandatory 9: this holder already settled this job's only
                 // outstanding operation and has no live pending record; the
                 // unreadable file is that settled record whose clear is
@@ -605,6 +649,25 @@ internal class BoardHolder(
         repeat(3) { if (store.clear(jobId, operationId)) return }
     }
 
+    /**
+     * Mandatory 11-3 (round 24): if this process holds witnessed
+     * failed-save knowledge for [jobId] (see
+     * [FailedSaveRemnantRegistry]), ask the store to erase the
+     * remnant shape. Returns true when the remnant is gone (the
+     * store confirmed the job now reads None). The store
+     * re-verifies the exact shape itself, so a registry entry can
+     * never erase anything but the witnessed failed save's own
+     * remnant.
+     */
+    private fun tryCleanFailedSaveRemnant(jobId: String): Boolean {
+        val store = pendingStore ?: return false
+        val scope = restrictionScope(jobId) ?: return false
+        val remnant = FailedSaveRemnantRegistry.forJob(scope, jobId) ?: return false
+        if (!store.clearFailedSaveRemnant(jobId, remnant.operationId)) return false
+        FailedSaveRemnantRegistry.remove(scope, remnant.operationId)
+        return true
+    }
+
     private fun resumeApproval(record: PendingApproval) {
         // A fingerprint-mismatch record is state-check-only (§5): reopening
         // or re-checking must never resend approve for it.
@@ -643,6 +706,13 @@ internal class BoardHolder(
         val store = pendingStore ?: return
         for (jobId in jobIds.distinct()) {
             val loaded = store.load(jobId)
+            if (loaded is PendingApprovalLoad.Unreadable) {
+                // Mandatory 11-3 (round 24): a witnessed failed-save
+                // remnant on the conversation route — erase exactly
+                // that remnant; never send anything for it.
+                tryCleanFailedSaveRemnant(jobId)
+                continue
+            }
             if (loaded is PendingApprovalLoad.FailedUnsent) {
                 // Mandatory 11/12: known-unsent — clean up through the
                 // purpose-specific entry point, never send.
@@ -737,10 +807,22 @@ internal class BoardHolder(
             // not match the code. Now it does: check -> mint -> save ->
             // send (§4-2).
             when (store.load(job.id)) {
-                is PendingApprovalLoad.Present, PendingApprovalLoad.Unreadable -> {
+                is PendingApprovalLoad.Present -> {
                     syncPending(job.id, resume = false)
                     change { it.copy(approving = false) }
                     return@launch
+                }
+                PendingApprovalLoad.Unreadable -> {
+                    // Mandatory 11-3 (round 24): an Unreadable that is
+                    // this process's witnessed failed-save remnant is
+                    // cleaned first; only a remnant-free Unreadable
+                    // (or one whose cleanup still fails) suppresses
+                    // the new operation.
+                    if (!tryCleanFailedSaveRemnant(job.id)) {
+                        syncPending(job.id, resume = false)
+                        change { it.copy(approving = false) }
+                        return@launch
+                    }
                 }
                 is PendingApprovalLoad.FailedUnsent -> {
                     syncPending(job.id, resume = false)
@@ -758,6 +840,21 @@ internal class BoardHolder(
             // generate -> save -> only then send.
             val saved = store.save(record)
             if (!saved) {
+                // Mandatory 11-3 (round 24): this holder KNOWS the
+                // save failed, so this operation was never sent.
+                // Register that witness knowledge process-wide and
+                // make a first attempt at erasing the failed-save
+                // remnant through the store's shape-verifying entry
+                // point — if storage has already recovered, the job
+                // is free for a NEW explicit operation right away;
+                // otherwise the registry entry lets a later reopen
+                // (this or another holder in this process) retry the
+                // cleanup instead of suppressing the job forever on
+                // a shape load() must keep reading Unreadable.
+                restrictionScope(record.jobId)?.let {
+                    FailedSaveRemnantRegistry.put(it, record)
+                }
+                tryCleanFailedSaveRemnant(record.jobId)
                 change { it.copy(approving = false,
                     approvalNotice = "承認の記録を保存できなかったため、送信していません。") }
                 return@launch
@@ -821,6 +918,7 @@ internal class BoardHolder(
                 restrictedOps.remove(record.operationId)
                 restrictedRecords.remove(record.jobId)
                 restrictionScope(record.jobId)?.let { ApprovalRestrictionRegistry.remove(it, record.operationId) }
+                restrictionScope(record.jobId)?.let { FailedSaveRemnantRegistry.remove(it, record.operationId) }
                 if (pendingRecord?.operationId == record.operationId) pendingRecord = null
                 // Mandatory 9-1: keep the internal suppression flag in
                 // sync with the settled sheet state for this job.
@@ -1097,6 +1195,7 @@ internal class BoardHolder(
         clearWithRetry(record.jobId, record.operationId)
         restrictedOps.remove(record.operationId)
         restrictionScope(record.jobId)?.let { ApprovalRestrictionRegistry.remove(it, record.operationId) }
+        restrictionScope(record.jobId)?.let { FailedSaveRemnantRegistry.remove(it, record.operationId) }
         if (restrictedRecords[record.jobId]?.operationId == record.operationId) {
             restrictedRecords.remove(record.jobId)
         }

@@ -2835,6 +2835,125 @@ class BoardHolderTest {
         }
     }
 
+    @Test fun failedSaveRemnantOpMismatchLoneCommittedAllowsNewHolderOperation() {
+        // Mandatory 11-3 (round 24): the failed-save chain's fault
+        // end state — body and F: marker gone, a lone .committed=<op>
+        // beside .failedsave="opMismatch" (a complete FOREIGN armed
+        // form) and a leftover .cleared=opX. load() must keep that
+        // shape Unreadable (round 17), and round 23's only cleanup
+        // was a direct store.clear() call with an externally
+        // supplied operation id — no real holder path could reach
+        // it, because the failed save's holder never registered the
+        // record as pending. Round 24: the holder whose save failed
+        // registers its witnessed never-sent operation; after
+        // storage recovers, a FRESH holder cleans exactly that
+        // remnant through the store's shape-verifying entry point
+        // (no direct clear() call) and a new explicit approval can
+        // be sent.
+        val dir = java.io.File(System.getProperty("java.io.tmpdir"),
+            "u28-r24-" + System.nanoTime()).apply { mkdirs() }
+        try {
+            val probe = FileApprovalPendingStore(dir, "scope")
+            val mainPath = probe.fileFor("j")
+            val fsPath = mainPath.path + ".failedsave"
+            val clearedPath = mainPath.path + ".cleared"
+            val failedPath = mainPath.path + ".failed"
+            java.io.File(clearedPath).writeBytes("opX".toByteArray())
+            val aside = java.io.File(mainPath.path + ".failedsave.disarmed")
+            aside.mkdirs()
+            java.io.File(aside, "blocker").writeBytes(byteArrayOf(1))
+            var mismatchPublished = false
+            var bodyDeleteAttempts = 0
+            var bodyDeleted = false
+            var markerFaultFired = false
+            val faultyStore = FileApprovalPendingStore(dir, "scope",
+                readOp = { f ->
+                    if (f.path == fsPath && mismatchPublished &&
+                        try { f.readBytes().decodeToString() == "opMismatch" }
+                        catch (_: Exception) { false }) {
+                        throw java.io.IOException("post-mismatch verify fault")
+                    }
+                    if (f.path == clearedPath && mismatchPublished) {
+                        throw java.io.IOException("continuing guard slot read fault")
+                    }
+                    if (f.path == failedPath && bodyDeleted && !markerFaultFired) {
+                        markerFaultFired = true
+                        throw java.io.IOException("marker read fault right after body deletion")
+                    }
+                    f.readBytes()
+                },
+                markerWriteOp = { f, bytes ->
+                    val text = String(bytes, Charsets.UTF_8)
+                    when {
+                        f.path == fsPath && text.startsWith("C:") -> {
+                            mismatchPublished = true
+                            f.writeBytes("opMismatch".toByteArray()); true
+                        }
+                        f.path == fsPath && mismatchPublished -> false
+                        text.startsWith("S:") -> false
+                        else -> {
+                            val t = java.io.File(f.path + ".tmp")
+                            t.writeBytes(bytes); t.renameTo(f)
+                        }
+                    }
+                },
+                writeOp = { f, bytes ->
+                    if (mismatchPublished &&
+                        (f.path == fsPath || f.path == fsPath + ".tmp" ||
+                            f.path == failedPath)) false
+                    else try { f.writeBytes(bytes); true } catch (_: Exception) { false }
+                },
+                deleteOp = { f ->
+                    when {
+                        f.path.endsWith(".committed") -> false
+                        f.path == mainPath.path -> {
+                            bodyDeleteAttempts++
+                            if (bodyDeleteAttempts <= 3) false
+                            else {
+                                val deleted = f.delete()
+                                if (deleted) bodyDeleted = true
+                                deleted
+                            }
+                        }
+                        else -> f.delete()
+                    }
+                })
+            val f1 = ApproveFixture(faultyStore)
+            val h1 = f1.holder()
+            h1.approve()
+            assertTrue("save failed, so nothing may be sent", f1.approveCalls.isEmpty())
+            assertTrue(h1.flow.value.approvalNotice!!.contains("保存できなかった"))
+            assertTrue("the mismatch stage must actually have been reached",
+                mismatchPublished)
+            // The fault end state: lone .committed + foreign armed
+            // tombstone, no body / marker / recovery.
+            assertFalse(mainPath.exists())
+            assertFalse(java.io.File(failedPath).exists())
+            val failedOp = java.io.File(mainPath.path + ".committed").readText()
+            assertEquals("opMismatch", java.io.File(fsPath).readText())
+            assertEquals(PendingApprovalLoad.Unreadable,
+                FileApprovalPendingStore(dir, "scope").load("j"))
+            // Storage recovered: a fresh holder over a healthy store
+            // on the same directory. Opening the detail must clean
+            // the witnessed remnant and free the job — without any
+            // direct clear() call from the test.
+            val f2 = ApproveFixture(FileApprovalPendingStore(dir, "scope"))
+            val h2 = f2.holder()
+            assertFalse("the failed-save remnant must not suppress the " +
+                "sheet forever", h2.flow.value.approvalPending)
+            assertEquals(PendingApprovalLoad.None,
+                FileApprovalPendingStore(dir, "scope").load("j"))
+            h2.approve()
+            assertEquals("the new explicit approval must be sent exactly once",
+                1, f2.approveCalls.size)
+            assertTrue("the new operation must use a fresh operation_id " +
+                "(the failed operation was $failedOp)",
+                f2.approveCalls[0] != failedOp)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
     @Test fun staleReadAndOverlappingPreflightCannotSettleOrSendNewAttempt() {
         val g = BoardWriteGuard(); val k = BoardWriteGuard.Key("p", "j")
         val t = Target("j", "p", "1", "running", false)
