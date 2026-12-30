@@ -904,6 +904,22 @@ internal class FileApprovalPendingStore(
      */
     private var foreignCommitEvidenceOp: String? = null
 
+    /**
+     * Round 24 (mandatory 5, regression guard): is the foreign
+     * commit evidence [writeCommittedEvidence] obtained already
+     * SETTLED evidence for its operation — a `.cleared` tombstone
+     * naming it, an S: marker for it, or a confirmed-gone entry in
+     * this save unit? A settled operation's leftover `.committed`
+     * is remnant cleanup material (the settled-remnant paths
+     * overwrite or delete it as a matter of course), not live
+     * evidence: the obtained-fact refusal applies only to evidence
+     * whose operation is not already settled.
+     */
+    private fun foreignCommitEvidenceSettled(jobId: String, foreignOp: String): Boolean =
+        foreignOp in confirmedGoneOps ||
+            (readClearedResult(jobId) as? ReadResult.Ok)?.value == foreignOp ||
+            (readFailedMarker(jobId) as? FailedMarker.Settled)?.operationId == foreignOp
+
     private fun writeCommittedEvidence(record: PendingApproval): MarkerWriteResult {
         foreignCommitEvidenceOp = null
         return writeMarkerBytesEx(committedFile(record.jobId),
@@ -5032,7 +5048,8 @@ internal class FileApprovalPendingStore(
                 // is never touched by it: its deletions name only
                 // this record's operation).
                 if (foreignCommitEvidenceOp != null &&
-                    foreignCommitEvidenceOp != record.operationId) {
+                    foreignCommitEvidenceOp != record.operationId &&
+                    !foreignCommitEvidenceSettled(record.jobId, foreignCommitEvidenceOp!!)) {
                     ensureFailedSaveNeverSendable(record)
                     return SaveOutcome.FailedPublishedHandled
                 }
@@ -5116,7 +5133,8 @@ internal class FileApprovalPendingStore(
                 // markRestricted) re-arbitrates with the evidence
                 // still standing.
                 if (foreignCommitEvidenceOp != null &&
-                    foreignCommitEvidenceOp != record.operationId) {
+                    foreignCommitEvidenceOp != record.operationId &&
+                    !foreignCommitEvidenceSettled(record.jobId, foreignCommitEvidenceOp!!)) {
                     return failed()
                 }
             }
