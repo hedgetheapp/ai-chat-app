@@ -209,3 +209,34 @@ test("retry quotes the original in a fresh turn only after confirmation, with th
     vi.unstubAllGlobals();
   }
 }, 30000);
+
+test("actual transport serializes exclusive job_detail mode and a quoted, normally accepted retry turn", async () => {
+  const api = await vi.importActual<typeof import("../conversation/api")>("../conversation/api");
+  const transport = vi.fn(async (_url: RequestInfo | URL, _init?: RequestInit) =>
+    Response.json({ job_ids: ["new"], status: "completed" }),
+  );
+  vi.stubGlobal("fetch", transport);
+  try {
+    await api.approveJobApi(
+      "job-a",
+      { operationId: "op", approvalSource: "job_detail" },
+      undefined,
+      transport,
+    );
+    await api.retryBoardTurn("conv", "member", "msg", "job-a", "new-message");
+    expect(String(transport.mock.calls[0]?.[0])).toContain("/api/v1/jobs/job-a/approve");
+    expect(JSON.parse(String(transport.mock.calls[0]?.[1]?.body))).toEqual({
+      operation_id: "op",
+      approval_source: "job_detail",
+    });
+    expect(String(transport.mock.calls[1]?.[0])).toContain("/api/v1/conversations/conv/messages");
+    expect(JSON.parse(String(transport.mock.calls[1]?.[1]?.body))).toEqual({
+      message_id: "new-message",
+      quote_message_id: "msg",
+      content_md: expect.stringContaining("job-a"),
+      recipients: [{ member_id: "member" }],
+    });
+  } finally {
+    vi.unstubAllGlobals();
+  }
+}, 30000);
