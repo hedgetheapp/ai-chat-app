@@ -8059,13 +8059,13 @@ class ApprovalPendingStoreTest {
                     }
                     f.path == fsPath && mismatchPublished -> false
                     text.startsWith("S:") -> when {
-                        // Atomic attempts before the first direct
-                        // write fail pre-publish, as in round 25.
-                        !directSettledWritten -> false
-                        // The atomic attempt after the direct write
-                        // publishes different bytes ("C:opA"); its
-                        // read-back (markerReadBackOp above) fails,
-                        // so the outcome is PublishedUnverified.
+                        // The chain's FIRST atomic S: attempt (its
+                        // settled escalation) publishes different
+                        // bytes ("C:opA"); its read-back
+                        // (markerReadBackOp above) fails, so the
+                        // outcome is PublishedUnverified. Every later
+                        // atomic attempt fails pre-publish, so the
+                        // only repair left is the direct write.
                         !unverifiedPublished -> {
                             unverifiedPublished = true
                             f.writeBytes("C:opA".toByteArray()); true
@@ -8099,7 +8099,7 @@ class ApprovalPendingStoreTest {
         assertEquals("the direct repair must run once the unverified " +
             "publication is not remembered as a healthy S: and the " +
             "actual C:opA content revokes any earlier fact",
-            2, settledWriteAttempts)
+            1, settledWriteAttempts)
         assertEquals("the repaired healthy S: marker must stand",
             "S:opA", File(failedPath).readText())
         val healthy = store(dir).load("job1")
