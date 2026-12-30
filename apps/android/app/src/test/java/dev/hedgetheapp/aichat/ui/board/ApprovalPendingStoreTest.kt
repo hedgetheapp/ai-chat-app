@@ -5962,6 +5962,736 @@ class ApprovalPendingStoreTest {
         assertEquals(PendingApprovalLoad.None, store(dir).load("job1"))
     }
 
+    @Test fun failedSaveChainEvalCommittedReadFaultDoesNotFreeCommitPair() {
+        // Mandatories 13/21 (round 22), residual 1: the round-21
+        // continuing-guard staging, plus ONE more fault — the
+        // .committed read performed by the chain-end evaluation
+        // (failedSavePresentRisk) itself fails transiently. Round 21
+        // collapsed a failed committed read to "does not name the
+        // operation", so the evaluation judged body + F:A +
+        // .committed=A as risk-free and no remedy ran. Round 22
+        // judges every evidence channel fail-closed: a failed read
+        // COULD name the operation, the risk stands, and the direct
+        // S: remedy settles it. Both recovery-deletion outcomes.
+        fun runVariant(recoveryDeletionFails: Boolean) {
+            val dir = tmp.newFolder()
+            val probe = store(dir)
+            val mainPath = probe.fileFor("job1")
+            val fsPath = mainPath.path + ".failedsave"
+            val clearedPath = mainPath.path + ".cleared"
+            val committedPath = mainPath.path + ".committed"
+            File(clearedPath).writeBytes("opX".toByteArray())
+            val aside = File(mainPath.path + ".failedsave.disarmed")
+            aside.mkdirs()
+            File(aside, "blocker").writeBytes(byteArrayOf(1))
+            var mismatchPublished = false
+            var committedReadsAfterMismatch = 0
+            var evalFaultFired = false
+            val faulty = FileApprovalPendingStore(dir, "scope",
+                readOp = { f ->
+                    if (f.path == fsPath && mismatchPublished &&
+                        try { f.readBytes().decodeToString() == "opMismatch" }
+                        catch (_: Exception) { false }) {
+                        throw java.io.IOException("post-mismatch verify fault")
+                    }
+                    if (f.path == clearedPath && mismatchPublished) {
+                        throw java.io.IOException("continuing guard slot read fault")
+                    }
+                    if (f.path == committedPath && mismatchPublished) {
+                        committedReadsAfterMismatch++
+                        // Reads after the mismatch, in order: the
+                        // chain's deleteCommittedEvidence, its two
+                        // commitFilesGone checks, the chain tail's
+                        // commitFilesGone — and the 5th is the
+                        // chain-end evaluation's own read.
+                        if (committedReadsAfterMismatch == 5) {
+                            evalFaultFired = true
+                            throw java.io.IOException("evaluation committed read fault")
+                        }
+                    }
+                    f.readBytes()
+                },
+                markerWriteOp = { f, bytes ->
+                    val text = String(bytes, Charsets.UTF_8)
+                    when {
+                        f.path == fsPath && text.startsWith("C:") -> {
+                            mismatchPublished = true
+                            f.writeBytes("opMismatch".toByteArray()); true
+                        }
+                        f.path == fsPath && mismatchPublished -> false
+                        text.startsWith("S:") -> false
+                        else -> atomicMarkerWrite(f, bytes)
+                    }
+                },
+                writeOp = { f, bytes ->
+                    if (mismatchPublished &&
+                        (f.path == fsPath || f.path == fsPath + ".tmp")) false
+                    else try { f.writeBytes(bytes); true } catch (_: Exception) { false }
+                },
+                deleteOp = { f ->
+                    if (f.path.endsWith(".committed") ||
+                        (recoveryDeletionFails && f.path.endsWith(".recovery"))) false
+                    else f.delete()
+                })
+            val record = PendingApproval("job1", "opA", "doc1", 3)
+            assertFalse("the save must report failure", faulty.save(record))
+            assertTrue("the mismatch stage must actually have been reached",
+                mismatchPublished)
+            assertTrue("the evaluation's committed read fault must actually " +
+                "have fired (reads=$committedReadsAfterMismatch)", evalFaultFired)
+            assertEquals("opA", File(committedPath).readText())
+            val healthy = store(dir).load("job1")
+            assertTrue("the failed save must not come back Present " +
+                "(recoveryDeletionFails=$recoveryDeletionFails), was $healthy",
+                healthy !is PendingApprovalLoad.Present)
+        }
+        runVariant(recoveryDeletionFails = true)
+        runVariant(recoveryDeletionFails = false)
+    }
+
+    @Test fun failedSaveChainBodyDeletedMarkerReadsFailThenRemediesBreakPair() {
+        // Mandatories 13/21 (round 22), residual 2: after the chain,
+        // the remedies delete the BODY successfully, but the marker
+        // deletion's pre-read and the next evaluation's marker read
+        // both fail, so F:A + .committed=A stand at that evaluation.
+        // Round 21's evaluation could not even see the F: record
+        // (ReadFailed) and judged risk-free. Round 22 treats a
+        // failed marker read as "could be this operation's F:", the
+        // risk stands, the remedies continue, and once the marker
+        // read recovers the F: is dropped — the lone .committed that
+        // remains is not sendable.
+        val dir = tmp.newFolder()
+        val probe = store(dir)
+        val mainPath = probe.fileFor("job1")
+        val fsPath = mainPath.path + ".failedsave"
+        val clearedPath = mainPath.path + ".cleared"
+        val failedPath = mainPath.path + ".failed"
+        File(clearedPath).writeBytes("opX".toByteArray())
+        val aside = File(mainPath.path + ".failedsave.disarmed")
+        aside.mkdirs()
+        File(aside, "blocker").writeBytes(byteArrayOf(1))
+        var mismatchPublished = false
+        var bodyDeleted = false
+        var markerFaultsAfterBodyDelete = 0
+        val faulty = FileApprovalPendingStore(dir, "scope",
+            readOp = { f ->
+                if (f.path == fsPath && mismatchPublished &&
+                    try { f.readBytes().decodeToString() == "opMismatch" }
+                    catch (_: Exception) { false }) {
+                    throw java.io.IOException("post-mismatch verify fault")
+                }
+                if (f.path == clearedPath && mismatchPublished) {
+                    throw java.io.IOException("continuing guard slot read fault")
+                }
+                if (f.path == failedPath && bodyDeleted &&
+                    markerFaultsAfterBodyDelete < 2) {
+                    markerFaultsAfterBodyDelete++
+                    throw java.io.IOException("marker read fault after body deletion")
+                }
+                f.readBytes()
+            },
+            markerWriteOp = { f, bytes ->
+                val text = String(bytes, Charsets.UTF_8)
+                when {
+                    f.path == fsPath && text.startsWith("C:") -> {
+                        mismatchPublished = true
+                        f.writeBytes("opMismatch".toByteArray()); true
+                    }
+                    f.path == fsPath && mismatchPublished -> false
+                    text.startsWith("S:") -> false
+                    else -> atomicMarkerWrite(f, bytes)
+                }
+            },
+            writeOp = { f, bytes ->
+                if (mismatchPublished &&
+                    (f.path == fsPath || f.path == fsPath + ".tmp" ||
+                        f.path == failedPath)) false
+                else try { f.writeBytes(bytes); true } catch (_: Exception) { false }
+            },
+            deleteOp = { f ->
+                if (f.path.endsWith(".committed")) false
+                else {
+                    val deleted = f.delete()
+                    if (deleted && f.path == mainPath.path) bodyDeleted = true
+                    deleted
+                }
+            })
+        val record = PendingApproval("job1", "opA", "doc1", 3)
+        assertFalse("the save must report failure", faulty.save(record))
+        assertTrue("the mismatch stage must actually have been reached",
+            mismatchPublished)
+        assertTrue("the body deletion must actually have succeeded", bodyDeleted)
+        assertEquals("both staged marker read faults must have fired",
+            2, markerFaultsAfterBodyDelete)
+        assertFalse("the F: marker must be dropped once its read recovers",
+            File(failedPath).exists())
+        assertEquals("opA", File(mainPath.path + ".committed").readText())
+        val healthy = store(dir).load("job1")
+        assertTrue("the failed save must not come back Present, was $healthy",
+            healthy !is PendingApprovalLoad.Present)
+    }
+
+    @Test fun failedSaveChainRecoveryReadFaultAtEvalKeepsRemediesRunning() {
+        // Mandatories 13/21 (round 22), residual 3: body and marker
+        // are deleted by the first remedy round while .committed +
+        // .recovery survive, and the NEXT evaluation's .recovery
+        // read alone fails. Round 21 judged the recovery pair only
+        // from a successfully read recovery copy, so the evaluation
+        // was risk-free. Round 22 treats the failed recovery read as
+        // "could be the complete unrestricted copy": the risk
+        // stands, the remedies continue, and the direct S: write
+        // (staged to succeed from its second attempt) settles the
+        // pair.
+        val dir = tmp.newFolder()
+        val probe = store(dir)
+        val mainPath = probe.fileFor("job1")
+        val fsPath = mainPath.path + ".failedsave"
+        val clearedPath = mainPath.path + ".cleared"
+        val failedPath = mainPath.path + ".failed"
+        val recoveryPath = mainPath.path + ".recovery"
+        File(clearedPath).writeBytes("opX".toByteArray())
+        val aside = File(mainPath.path + ".failedsave.disarmed")
+        aside.mkdirs()
+        File(aside, "blocker").writeBytes(byteArrayOf(1))
+        var mismatchPublished = false
+        var recoveryFaultFired = false
+        var directSettledAttempts = 0
+        val faulty = FileApprovalPendingStore(dir, "scope",
+            readOp = { f ->
+                if (f.path == fsPath && mismatchPublished &&
+                    try { f.readBytes().decodeToString() == "opMismatch" }
+                    catch (_: Exception) { false }) {
+                    throw java.io.IOException("post-mismatch verify fault")
+                }
+                if (f.path == clearedPath && mismatchPublished) {
+                    throw java.io.IOException("continuing guard slot read fault")
+                }
+                if (f.path == recoveryPath && mismatchPublished &&
+                    !File(failedPath).exists() && !recoveryFaultFired) {
+                    recoveryFaultFired = true
+                    throw java.io.IOException("evaluation recovery read fault")
+                }
+                f.readBytes()
+            },
+            markerWriteOp = { f, bytes ->
+                val text = String(bytes, Charsets.UTF_8)
+                when {
+                    f.path == fsPath && text.startsWith("C:") -> {
+                        mismatchPublished = true
+                        f.writeBytes("opMismatch".toByteArray()); true
+                    }
+                    f.path == fsPath && mismatchPublished -> false
+                    text.startsWith("S:") -> false
+                    else -> atomicMarkerWrite(f, bytes)
+                }
+            },
+            writeOp = { f, bytes ->
+                if (mismatchPublished &&
+                    (f.path == fsPath || f.path == fsPath + ".tmp")) false
+                else if (f.path == failedPath && mismatchPublished &&
+                    String(bytes, Charsets.UTF_8).startsWith("S:")) {
+                    directSettledAttempts++
+                    if (directSettledAttempts == 1) false
+                    else try { f.writeBytes(bytes); true } catch (_: Exception) { false }
+                }
+                else try { f.writeBytes(bytes); true } catch (_: Exception) { false }
+            },
+            deleteOp = { f ->
+                if (f.path.endsWith(".committed") || f.path.endsWith(".recovery")) false
+                else f.delete()
+            })
+        val record = PendingApproval("job1", "opA", "doc1", 3)
+        assertFalse("the save must report failure", faulty.save(record))
+        assertTrue("the mismatch stage must actually have been reached",
+            mismatchPublished)
+        assertTrue("the evaluation recovery read fault must actually have fired",
+            recoveryFaultFired)
+        assertFalse(mainPath.exists())
+        assertEquals("the second direct S: attempt must settle the pair",
+            "S:opA", File(failedPath).readText())
+        assertEquals("opA", File(mainPath.path + ".committed").readText())
+        assertTrue(File(recoveryPath).exists())
+        val healthy = store(dir).load("job1")
+        assertTrue("the failed save must not come back Present, was $healthy",
+            healthy !is PendingApprovalLoad.Present)
+    }
+
+    @Test fun failedSaveChainRecoveryOnlyProgressDoesNotEarlyExitRemedies() {
+        // Mandatories 13/21 (round 22), residual 4: the body deletion
+        // FAILS in the remedy round, but the commit-evidence deletion
+        // retry succeeds for .recovery alone (its second attempt),
+        // while .committed=A survives — body + F:A + .committed is
+        // still a sendable combination. Round 21's early exit judged
+        // "no progress" from the body and marker alone and stopped.
+        // Round 22 has no such early exit: the next evaluation sees
+        // the still-sendable combination and the remedies continue
+        // until the direct S: write (second attempt) settles it.
+        val dir = tmp.newFolder()
+        val probe = store(dir)
+        val mainPath = probe.fileFor("job1")
+        val fsPath = mainPath.path + ".failedsave"
+        val clearedPath = mainPath.path + ".cleared"
+        val failedPath = mainPath.path + ".failed"
+        val recoveryPath = mainPath.path + ".recovery"
+        File(clearedPath).writeBytes("opX".toByteArray())
+        val aside = File(mainPath.path + ".failedsave.disarmed")
+        aside.mkdirs()
+        File(aside, "blocker").writeBytes(byteArrayOf(1))
+        var mismatchPublished = false
+        var recoveryDeleteAttempts = 0
+        var directSettledAttempts = 0
+        val faulty = FileApprovalPendingStore(dir, "scope",
+            readOp = { f ->
+                if (f.path == fsPath && mismatchPublished &&
+                    try { f.readBytes().decodeToString() == "opMismatch" }
+                    catch (_: Exception) { false }) {
+                    throw java.io.IOException("post-mismatch verify fault")
+                }
+                if (f.path == clearedPath && mismatchPublished) {
+                    throw java.io.IOException("continuing guard slot read fault")
+                }
+                f.readBytes()
+            },
+            markerWriteOp = { f, bytes ->
+                val text = String(bytes, Charsets.UTF_8)
+                when {
+                    f.path == fsPath && text.startsWith("C:") -> {
+                        mismatchPublished = true
+                        f.writeBytes("opMismatch".toByteArray()); true
+                    }
+                    f.path == fsPath && mismatchPublished -> false
+                    text.startsWith("S:") -> false
+                    else -> atomicMarkerWrite(f, bytes)
+                }
+            },
+            writeOp = { f, bytes ->
+                if (mismatchPublished &&
+                    (f.path == fsPath || f.path == fsPath + ".tmp")) false
+                else if (f.path == failedPath && mismatchPublished &&
+                    String(bytes, Charsets.UTF_8).startsWith("S:")) {
+                    directSettledAttempts++
+                    if (directSettledAttempts == 1) false
+                    else try { f.writeBytes(bytes); true } catch (_: Exception) { false }
+                }
+                else try { f.writeBytes(bytes); true } catch (_: Exception) { false }
+            },
+            deleteOp = { f ->
+                when {
+                    f.path.endsWith(".committed") -> false
+                    f.path == mainPath.path -> false // body deletion fails
+                    f.path.endsWith(".recovery") -> {
+                        recoveryDeleteAttempts++
+                        // Attempt 1 is the chain's own deletion;
+                        // attempt 2 is the remedy round's retry —
+                        // the state change this test is about.
+                        if (recoveryDeleteAttempts <= 1) false else f.delete()
+                    }
+                    else -> f.delete()
+                }
+            })
+        val record = PendingApproval("job1", "opA", "doc1", 3)
+        assertFalse("the save must report failure", faulty.save(record))
+        assertTrue("the mismatch stage must actually have been reached",
+            mismatchPublished)
+        assertTrue("the recovery deletion retry must actually have " +
+            "succeeded in a remedy round (attempts=$recoveryDeleteAttempts)",
+            recoveryDeleteAttempts >= 2)
+        assertFalse("the recovery copy must be gone", File(recoveryPath).exists())
+        assertTrue("the body must still stand (its deletion always failed)",
+            mainPath.exists())
+        assertEquals("opA", File(mainPath.path + ".committed").readText())
+        assertEquals("the continued remedies must settle the operation",
+            "S:opA", File(failedPath).readText())
+        val healthy = store(dir).load("job1")
+        assertTrue("the failed save must not come back Present, was $healthy",
+            healthy !is PendingApprovalLoad.Present)
+    }
+
+    @Test fun failedSaveChainDirectSettledSurvivesVerifyFaultAndCommitFailure() {
+        // Mandatory 18 (round 22, reopened): the round-21 staging
+        // with recovery deletion succeeding, plus ONE fault — the
+        // confirming read of the direct S:A write fails. Round 21's
+        // remedy loop then deleted the body and called
+        // deleteFailedMarker() directly, which removed the healthy
+        // S:A while .committed=A still stood, destroying the settled
+        // evidence. Round 22 routes every marker deletion on the new
+        // path through deleteFailedMarkerGuardingSettled(), which
+        // refuses to delete an S: whose commit evidence is not
+        // confirmed gone.
+        val dir = tmp.newFolder()
+        val probe = store(dir)
+        val mainPath = probe.fileFor("job1")
+        val fsPath = mainPath.path + ".failedsave"
+        val clearedPath = mainPath.path + ".cleared"
+        val failedPath = mainPath.path + ".failed"
+        File(clearedPath).writeBytes("opX".toByteArray())
+        val aside = File(mainPath.path + ".failedsave.disarmed")
+        aside.mkdirs()
+        File(aside, "blocker").writeBytes(byteArrayOf(1))
+        var mismatchPublished = false
+        var directSettledWritten = false
+        var verifyFaultFired = false
+        val faulty = FileApprovalPendingStore(dir, "scope",
+            readOp = { f ->
+                if (f.path == fsPath && mismatchPublished &&
+                    try { f.readBytes().decodeToString() == "opMismatch" }
+                    catch (_: Exception) { false }) {
+                    throw java.io.IOException("post-mismatch verify fault")
+                }
+                if (f.path == clearedPath && mismatchPublished) {
+                    throw java.io.IOException("continuing guard slot read fault")
+                }
+                if (f.path == failedPath && directSettledWritten && !verifyFaultFired) {
+                    verifyFaultFired = true
+                    throw java.io.IOException("direct settled verify fault")
+                }
+                f.readBytes()
+            },
+            markerWriteOp = { f, bytes ->
+                val text = String(bytes, Charsets.UTF_8)
+                when {
+                    f.path == fsPath && text.startsWith("C:") -> {
+                        mismatchPublished = true
+                        f.writeBytes("opMismatch".toByteArray()); true
+                    }
+                    f.path == fsPath && mismatchPublished -> false
+                    text.startsWith("S:") -> false
+                    else -> atomicMarkerWrite(f, bytes)
+                }
+            },
+            writeOp = { f, bytes ->
+                if (mismatchPublished &&
+                    (f.path == fsPath || f.path == fsPath + ".tmp")) false
+                else {
+                    val ok = try { f.writeBytes(bytes); true } catch (_: Exception) { false }
+                    if (ok && f.path == failedPath && mismatchPublished &&
+                        String(bytes, Charsets.UTF_8).startsWith("S:")) {
+                        directSettledWritten = true
+                    }
+                    ok
+                }
+            },
+            deleteOp = { f ->
+                if (f.path.endsWith(".committed")) false
+                else f.delete()
+            })
+        val record = PendingApproval("job1", "opA", "doc1", 3)
+        assertFalse("the save must report failure", faulty.save(record))
+        assertTrue("the mismatch stage must actually have been reached",
+            mismatchPublished)
+        assertTrue("the direct settled write must actually have landed",
+            directSettledWritten)
+        assertTrue("its confirming read fault must actually have fired",
+            verifyFaultFired)
+        assertFalse("the body deletion must have succeeded", mainPath.exists())
+        assertEquals("the healthy S: marker must survive while commit " +
+            "evidence stands", "S:opA", File(failedPath).readText())
+        assertEquals("opA", File(mainPath.path + ".committed").readText())
+        val healthy = store(dir).load("job1")
+        assertTrue("the settled operation must not come back Present, was $healthy",
+            healthy !is PendingApprovalLoad.Present)
+    }
+
+    @Test fun failedSaveChainProofFromGoneCheckSurvivesLaterMarkerReadFaults() {
+        // Mandatory 11 (round 22), residual 1: the round-21
+        // re-acquired-proof staging (direct F:A write, confirming
+        // read-back fails, both commit evidences revoked, "C:12"
+        // standing), plus marker read faults on the acquisitions
+        // AFTER the commitChannelsGone check — the re-read the old
+        // code used for its proof, and the marker deletion's
+        // pre-read. Round 22 returns the complete F:A that
+        // commitChannelsGone itself obtained to the caller, so the
+        // proof成立 stands on THAT acquisition and the incomplete
+        // tombstone is sanitized without depending on the later
+        // re-reads.
+        val dir = tmp.newFolder()
+        val probe = store(dir)
+        val mainPath = probe.fileFor("job1")
+        val fsPath = mainPath.path + ".failedsave"
+        val failedPath = mainPath.path + ".failed"
+        val aside = File(mainPath.path + ".failedsave.disarmed")
+        aside.mkdirs()
+        File(aside, "blocker").writeBytes(byteArrayOf(1))
+        var mismatchPublished = false
+        var directWriteSeen = false
+        var verifyFaultFired = false
+        var postDirectMarkerReads = 0
+        val faulty = FileApprovalPendingStore(dir, "scope",
+            readOp = { f ->
+                if (f.path == failedPath && directWriteSeen) {
+                    if (!verifyFaultFired) {
+                        verifyFaultFired = true
+                        throw java.io.IOException("direct-write verify fault")
+                    }
+                    postDirectMarkerReads++
+                    if (postDirectMarkerReads == 2 || postDirectMarkerReads == 3) {
+                        throw java.io.IOException("post-proof marker read fault")
+                    }
+                }
+                f.readBytes()
+            },
+            markerWriteOp = { f, bytes ->
+                val text = String(bytes, Charsets.UTF_8)
+                when {
+                    f.path == fsPath && text.startsWith("C:") -> {
+                        mismatchPublished = true
+                        f.writeBytes("C:12".toByteArray()); true
+                    }
+                    f.path == fsPath && mismatchPublished -> false
+                    f.path == failedPath && text.startsWith("F:") && mismatchPublished -> false
+                    text.startsWith("S:") -> false
+                    else -> atomicMarkerWrite(f, bytes)
+                }
+            },
+            writeOp = { f, bytes ->
+                if (mismatchPublished &&
+                    (f.path == fsPath || f.path == fsPath + ".tmp")) false
+                else {
+                    if (f.path == failedPath && mismatchPublished) directWriteSeen = true
+                    try { f.writeBytes(bytes); true } catch (_: Exception) { false }
+                }
+            })
+        val record = PendingApproval("job1", "opA", "doc1", 3)
+        assertFalse("the save must report failure", faulty.save(record))
+        assertTrue("the incomplete disarm publication must actually " +
+            "have been reached", mismatchPublished)
+        assertTrue("the direct-write verify fault must actually have fired",
+            verifyFaultFired)
+        assertTrue("the gone check's own marker acquisition must actually " +
+            "have happened (postDirectReads=$postDirectMarkerReads)",
+            postDirectMarkerReads >= 1)
+        assertFalse(File(mainPath.path + ".committed").exists())
+        assertFalse(File(mainPath.path + ".recovery").exists())
+        assertFalse("the incomplete tombstone remnant must not survive " +
+            "the propagated proven-unsent exit", File(fsPath).exists())
+        assertEquals(PendingApprovalLoad.FailedUnsent(record), store(dir).load("job1"))
+        assertTrue(store(dir).clearFailedUnsent("job1", "opA"))
+        assertEquals(PendingApprovalLoad.None, store(dir).load("job1"))
+    }
+
+    @Test fun failedSaveChainSanitizeRetryAtChainEndAfterTransientReadFault() {
+        // Mandatory 11 (round 22), residual 2: unsent is PROVEN
+        // (direct F:A, both commit evidences revoked) and "C:12"
+        // stands, but the cleanup's own read of the tombstone fails
+        // transiently — exactly once, at the first tombstone read
+        // after the commit evidence is gone. The end-state
+        // evaluation afterwards reads the tombstone successfully
+        // (and judges its incomplete content fail-closed). Round 22
+        // retries the cleanup once more at the very end of the
+        // ending sequence, on the strength of the proof established
+        // earlier in the run, so the remnant does not strand the
+        // proven-unsent operation as permanently Unreadable.
+        val dir = tmp.newFolder()
+        val probe = store(dir)
+        val mainPath = probe.fileFor("job1")
+        val fsPath = mainPath.path + ".failedsave"
+        val failedPath = mainPath.path + ".failed"
+        val committedPath = mainPath.path + ".committed"
+        val aside = File(mainPath.path + ".failedsave.disarmed")
+        aside.mkdirs()
+        File(aside, "blocker").writeBytes(byteArrayOf(1))
+        var mismatchPublished = false
+        var directWriteSeen = false
+        var verifyFaultFired = false
+        var sanitizeFaultFired = false
+        val faulty = FileApprovalPendingStore(dir, "scope",
+            readOp = { f ->
+                if (f.path == failedPath && directWriteSeen && !verifyFaultFired) {
+                    verifyFaultFired = true
+                    throw java.io.IOException("direct-write verify fault")
+                }
+                if (f.path == fsPath && mismatchPublished &&
+                    !File(committedPath).exists() && !sanitizeFaultFired) {
+                    sanitizeFaultFired = true
+                    throw java.io.IOException("cleanup tombstone read fault")
+                }
+                f.readBytes()
+            },
+            markerWriteOp = { f, bytes ->
+                val text = String(bytes, Charsets.UTF_8)
+                when {
+                    f.path == fsPath && text.startsWith("C:") -> {
+                        mismatchPublished = true
+                        f.writeBytes("C:12".toByteArray()); true
+                    }
+                    f.path == fsPath && mismatchPublished -> false
+                    f.path == failedPath && text.startsWith("F:") && mismatchPublished -> false
+                    text.startsWith("S:") -> false
+                    else -> atomicMarkerWrite(f, bytes)
+                }
+            },
+            writeOp = { f, bytes ->
+                if (mismatchPublished &&
+                    (f.path == fsPath || f.path == fsPath + ".tmp")) false
+                else {
+                    if (f.path == failedPath && mismatchPublished) directWriteSeen = true
+                    try { f.writeBytes(bytes); true } catch (_: Exception) { false }
+                }
+            })
+        val record = PendingApproval("job1", "opA", "doc1", 3)
+        assertFalse("the save must report failure", faulty.save(record))
+        assertTrue("the incomplete disarm publication must actually " +
+            "have been reached", mismatchPublished)
+        assertTrue("the cleanup's transient read fault must actually " +
+            "have fired", sanitizeFaultFired)
+        assertFalse(File(mainPath.path + ".committed").exists())
+        assertFalse(File(mainPath.path + ".recovery").exists())
+        assertFalse("the end-of-sequence cleanup retry must remove the " +
+            "incomplete remnant", File(fsPath).exists())
+        assertEquals(PendingApprovalLoad.FailedUnsent(record), store(dir).load("job1"))
+        assertTrue(store(dir).clearFailedUnsent("job1", "opA"))
+        assertEquals(PendingApprovalLoad.None, store(dir).load("job1"))
+    }
+
+    @Test fun restrictionSaveRetainsTempEvidenceObtainedByPreClassification() {
+        // Mandatory 5 (round 22), residual 1: the pre-classification
+        // load() obtains another operation B's complete RESTRICTED
+        // temp (.new=B), and the arbitrations' own temp reads
+        // (#2–#4) all fail. Round 21's carriedOps collected only
+        // marker-channel evidence in save(), so B never reached the
+        // refusal judgements and A's restriction overwrote B's temp.
+        // Round 22 returns every operation load() obtained, from
+        // every channel, to save()'s retention set.
+        val dir = tmp.newFolder()
+        val recordA = PendingApproval("job1", "opA", "doc1", 3)
+        val restrictedB = PendingApproval("job1", "opB", "doc1", 3, stateCheckOnly = true)
+        val probe = store(dir)
+        val mainPath = probe.fileFor("job1")
+        mainPath.writeBytes(PendingApprovalRecord.encode(recordA))
+        File(mainPath.path + ".failed").writeBytes("C:opA".toByteArray())
+        File(mainPath.path + ".committed").writeBytes("opA".toByteArray())
+        File(mainPath.path + ".recovery").writeBytes(PendingApprovalRecord.encode(recordA))
+        val tempBytes = PendingApprovalRecord.encode(restrictedB)
+        File(mainPath.path + ".new").writeBytes(tempBytes)
+        var tempReads = 0
+        val faulty = FileApprovalPendingStore(dir, "scope",
+            readOp = { f ->
+                if (f.path == mainPath.path + ".new") {
+                    tempReads++
+                    if (tempReads in 2..4) {
+                        throw java.io.IOException("arbitration temp read fault")
+                    }
+                }
+                f.readBytes()
+            })
+        val restrictedA = recordA.copy(stateCheckOnly = true)
+        assertFalse("the restriction save must abort on the classification-" +
+            "obtained refusal", faulty.save(restrictedA))
+        assertTrue("the staged arbitration reads must actually have been " +
+            "reached (tempReads=$tempReads)", tempReads >= 2)
+        assertTrue("B's restricted temp must survive byte-for-byte",
+            File(mainPath.path + ".new").readBytes().contentEquals(tempBytes))
+        assertFalse(File(mainPath.path + ".restricted").exists())
+        assertEquals("C:opA", File(mainPath.path + ".failed").readText())
+        assertEquals(recordA, PendingApprovalRecord.decode(mainPath.readBytes(), "job1"))
+    }
+
+    @Test fun restrictionSaveRetainsCommittedEvidenceObtainedByPreClassification() {
+        // Mandatory 5 (round 22), residual 2: the pre-classification
+        // obtains .committed=B (its first read), and the
+        // arbitrations' committed reads (#2–#4) all fail. Round 21
+        // lost B, and the pre-write snapshot's recovered read then
+        // let A replace .committed=B. Round 22 carries the
+        // classification-obtained B into every refusal judgement, so
+        // the save aborts before anything is written.
+        val dir = tmp.newFolder()
+        val recordA = PendingApproval("job1", "opA", "doc1", 3)
+        val probe = store(dir)
+        val mainPath = probe.fileFor("job1")
+        mainPath.writeBytes(PendingApprovalRecord.encode(recordA))
+        File(mainPath.path + ".failed").writeBytes("C:opA".toByteArray())
+        File(mainPath.path + ".committed").writeBytes("opB".toByteArray())
+        File(mainPath.path + ".recovery").writeBytes(PendingApprovalRecord.encode(recordA))
+        var committedReads = 0
+        val faulty = FileApprovalPendingStore(dir, "scope",
+            readOp = { f ->
+                if (f.path == mainPath.path + ".committed") {
+                    committedReads++
+                    if (committedReads in 2..4) {
+                        throw java.io.IOException("arbitration committed read fault")
+                    }
+                }
+                f.readBytes()
+            })
+        val restrictedA = recordA.copy(stateCheckOnly = true)
+        assertFalse("the restriction save must abort on the classification-" +
+            "obtained refusal", faulty.save(restrictedA))
+        assertTrue("the staged arbitration reads must actually have been " +
+            "reached (committedReads=$committedReads)", committedReads >= 2)
+        assertEquals("B's committed evidence must not be overwritten",
+            "opB", File(mainPath.path + ".committed").readText())
+        assertEquals("C:opA", File(mainPath.path + ".failed").readText())
+        assertEquals(recordA, PendingApprovalRecord.decode(mainPath.readBytes(), "job1"))
+        assertFalse(File(mainPath.path + ".restricted").exists())
+    }
+
+    @Test fun settledPairConfirmedGoneDoesNotRefuseCurrentRestrictionSave() {
+        // Mandatory 6 (round 22, reopened): body A + .committed=A +
+        // .recovery=A stand beside an old operation X's confirmed
+        // settled pair (C:X marker + .cleared=X). The settlement
+        // inside the restriction arbitration cleans X's pair and
+        // confirms its evidence gone (targetEvidenceGone), yet round
+        // 21's carriedOps still held X and refused A's restriction
+        // save. Round 22 aligns the retention exclusion with the
+        // settlement exclusion: confirmed-gone evidence refuses
+        // nothing, the restriction save succeeds, and the restricted
+        // record survives a restart.
+        val dir = tmp.newFolder()
+        val recordA = PendingApproval("job1", "opA", "doc1", 3)
+        val probe = store(dir)
+        val mainPath = probe.fileFor("job1")
+        mainPath.writeBytes(PendingApprovalRecord.encode(recordA))
+        File(mainPath.path + ".failed").writeBytes("C:opX".toByteArray())
+        File(mainPath.path + ".committed").writeBytes("opA".toByteArray())
+        File(mainPath.path + ".recovery").writeBytes(PendingApprovalRecord.encode(recordA))
+        File(mainPath.path + ".cleared").writeBytes("opX".toByteArray())
+        val restrictedA = recordA.copy(stateCheckOnly = true)
+        assertTrue("the restriction save must succeed once X's evidence " +
+            "is confirmed gone", store(dir).save(restrictedA))
+        assertEquals("the restriction must survive a restart",
+            PendingApprovalLoad.Present(restrictedA), store(dir).load("job1"))
+    }
+
+    @Test fun settledBodyWithRestrictedTempReadFaultStaysUnreadable() {
+        // Mandatory 19 (round 22), residual: a settled body X with
+        // S:X stands beside another operation B's restricted temp,
+        // and the temp's FIRST read fails transiently (the file
+        // exists). Round 21's public-wrapper None block covered only
+        // a KNOWN restricted temp (TempState.Known), and the settled
+        // body exit inside loadInternal has no ReadFailed guard of
+        // its own, so the load returned None and released the
+        // suppression. Round 22 blocks centrally in the wrapper: an
+        // EXISTING temp whose read failed may be a restricted
+        // record, so the None is converted to Unreadable.
+        val dir = tmp.newFolder()
+        val probe = store(dir)
+        val mainPath = probe.fileFor("job1")
+        val recordX = PendingApproval("job1", "opX", "doc1", 3)
+        val restrictedB = PendingApproval("job1", "opB", "doc1", 3, stateCheckOnly = true)
+        mainPath.writeBytes(PendingApprovalRecord.encode(recordX))
+        File(mainPath.path + ".failed").writeBytes("S:opX".toByteArray())
+        File(mainPath.path + ".new").writeBytes(
+            PendingApprovalRecord.encode(restrictedB))
+        var tempReads = 0
+        val faulty = FileApprovalPendingStore(dir, "scope",
+            readOp = { f ->
+                if (f.path == mainPath.path + ".new") {
+                    tempReads++
+                    if (tempReads == 1) {
+                        throw java.io.IOException("temp first read fault")
+                    }
+                }
+                f.readBytes()
+            })
+        assertEquals("a settled body must not release the suppression " +
+            "while an existing temp's read failed",
+            PendingApprovalLoad.Unreadable, faulty.load("job1"))
+        assertTrue("the staged temp read fault must actually have fired",
+            tempReads >= 1)
+        assertTrue("B's restricted temp must survive",
+            File(mainPath.path + ".new").exists())
+    }
+
     @Test fun settledMarkerWithRestrictedTempStaysUnreadable() {
         // Mandatory 19 (round 21), residual 2: S:X settled evidence
         // stands beside another operation B's restricted temp, with

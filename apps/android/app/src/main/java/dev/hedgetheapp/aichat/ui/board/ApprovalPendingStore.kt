@@ -418,14 +418,31 @@ internal class FileApprovalPendingStore(
         }
     }
 
+    /**
+     * Round 22 (mandatory 5): while [loadInternal] runs, every
+     * operation id actually OBTAINED from an evidence channel is
+     * collected here (the read helpers below report into it). The
+     * public load() publishes the collected set as
+     * [loadObservedOpsSampledByLoad], and save() merges it into its
+     * carriedOps: evidence the pre-classification obtained — a
+     * restricted temp B, a `.committed=B` — must reach save()'s
+     * retention set whatever channel it arrived on, instead of being
+     * lost when the classification's final result names only its own
+     * operation and the arbitration re-reads then fail.
+     */
+    private var observedCollector: MutableSet<String>? = null
+    private var loadObservedOpsSampledByLoad: Set<String> = emptySet()
+
     private fun readRestrictedResult(jobId: String): ReadResult<PendingApproval> {
         val f = restrictedFile(jobId)
         return when (val raw = readRaw(f)) {
             ReadResult.Absent -> ReadResult.Absent
             ReadResult.Failed -> ReadResult.Failed
             is ReadResult.Ok -> try {
-                ReadResult.Ok(PendingApprovalRecord.decode(raw.value, jobId)
-                    .copy(stateCheckOnly = true))
+                val decoded = PendingApprovalRecord.decode(raw.value, jobId)
+                    .copy(stateCheckOnly = true)
+                observedCollector?.add(decoded.operationId)
+                ReadResult.Ok(decoded)
             } catch (_: Exception) { ReadResult.Failed }
         }
     }
@@ -439,7 +456,10 @@ internal class FileApprovalPendingStore(
                 val op = raw.value.decodeToString(throwOnInvalidSequence = true)
                 // A blank marker is a partially written one: its operation is
                 // unknown, which is a failure to confirm — not an absence.
-                if (op.isBlank()) ReadResult.Failed else ReadResult.Ok(op)
+                if (op.isBlank()) ReadResult.Failed else {
+                    observedCollector?.add(op)
+                    ReadResult.Ok(op)
+                }
             } catch (_: Exception) { ReadResult.Failed }
         }
     }
@@ -554,7 +574,7 @@ internal class FileApprovalPendingStore(
             ReadResult.Failed -> return FailedMarker.ReadFailed
             is ReadResult.Ok -> raw.value
         }
-        return try {
+        val parsed = try {
             val text = bytes.decodeToString(throwOnInvalidSequence = true)
             when {
                 // Mandatory 11 (round 12): a marker whose operation_id
@@ -580,6 +600,15 @@ internal class FileApprovalPendingStore(
                 else -> FailedMarker.Corrupt
             }
         } catch (_: Exception) { FailedMarker.Corrupt }
+        // Round 22 (mandatory 5): report the obtained id to the
+        // load-time collector (see observedCollector).
+        when (parsed) {
+            is FailedMarker.Uncommitted -> observedCollector?.add(parsed.record.operationId)
+            is FailedMarker.Committed -> observedCollector?.add(parsed.operationId)
+            is FailedMarker.Settled -> observedCollector?.add(parsed.operationId)
+            else -> Unit
+        }
+        return parsed
     }
 
     /**
@@ -815,7 +844,10 @@ internal class FileApprovalPendingStore(
                     // once the unsent operation it belonged to is
                     // cleaned up.
                     !isCompleteOperationId(op) -> ReadResult.Absent
-                    else -> ReadResult.Ok(op)
+                    else -> {
+                        observedCollector?.add(op)
+                        ReadResult.Ok(op)
+                    }
                 }
             } catch (_: Exception) { ReadResult.Failed }
         }
@@ -826,7 +858,11 @@ internal class FileApprovalPendingStore(
         return when (val raw = readRaw(f)) {
             ReadResult.Absent -> ReadResult.Absent
             ReadResult.Failed -> ReadResult.Failed
-            is ReadResult.Ok -> failedSaveVerdict(raw.value)
+            is ReadResult.Ok -> {
+                val verdict = failedSaveVerdict(raw.value)
+                if (verdict is ReadResult.Ok) observedCollector?.add(verdict.value)
+                verdict
+            }
         }
     }
 
@@ -1200,8 +1236,26 @@ internal class FileApprovalPendingStore(
         return true
     }
 
-    private fun commitChannelsGone(jobId: String, operationId: String): Boolean {
-        if (!commitFilesGone(jobId, operationId)) return false
+    private fun commitChannelsGone(jobId: String, operationId: String): Boolean =
+        commitChannelsGoneWithMarker(jobId, operationId).first
+
+    /**
+     * Round 22 (mandatory 11, residual 1): [commitChannelsGone] with
+     * the marker it obtained RETURNED to the caller. The marker read
+     * inside the gone check can itself be the acquisition that
+     * completes an unsent proof (a complete F:<op> standing while
+     * both commit files are confirmed gone); rounds 15–21 returned
+     * only the Boolean, so the proof was lost when the caller's very
+     * next marker re-read failed transiently, and the incomplete
+     * tombstone cleanup that the proof authorises was never reached.
+     * The second component is the marker obtained during THIS call
+     * (null when the commit files were not gone and no marker read
+     * was needed).
+     */
+    private fun commitChannelsGoneWithMarker(
+        jobId: String, operationId: String,
+    ): Pair<Boolean, FailedMarker?> {
+        if (!commitFilesGone(jobId, operationId)) return false to null
         // Mandatory 13-3 (round 14): the C: marker is a commit channel
         // too. Round 13 checked only .committed/.recovery, so a
         // surviving complete C:<op> passed as "gone" and the caller
@@ -1210,12 +1264,13 @@ internal class FileApprovalPendingStore(
         // read is not gone either. (An F: record is the unsent evidence
         // itself, and an S: marker is settled evidence — neither is a
         // live commit channel.)
-        when (val m = readFailedMarker(jobId)) {
-            is FailedMarker.Committed -> if (m.operationId == operationId) return false
-            FailedMarker.ReadFailed -> return false
-            else -> Unit
+        val m = readFailedMarker(jobId)
+        return when (m) {
+            is FailedMarker.Committed ->
+                (m.operationId != operationId) to m
+            FailedMarker.ReadFailed -> false to m
+            else -> true to m
         }
-        return true
     }
 
     /**
@@ -1374,7 +1429,9 @@ internal class FileApprovalPendingStore(
             ReadResult.Absent -> ReadResult.Absent
             ReadResult.Failed -> ReadResult.Failed
             is ReadResult.Ok -> try {
-                ReadResult.Ok(PendingApprovalRecord.decode(raw.value, jobId))
+                val decoded = PendingApprovalRecord.decode(raw.value, jobId)
+                observedCollector?.add(decoded.operationId)
+                ReadResult.Ok(decoded)
             } catch (_: Exception) { ReadResult.Failed }
         }
     }
@@ -1440,8 +1497,25 @@ internal class FileApprovalPendingStore(
      */
     private var settledOpSampledByLoad: String? = null
 
+    /**
+     * Round 22 (mandatory 19): whether the temp file EXISTED at the
+     * moment [loadInternal] sampled it for the most recent load()
+     * call (the existence oracle's answer, taken beside the single
+     * temp read). The public load() wrapper's None blocking needs
+     * it for the ReadFailed case: a temp that exists but could not
+     * be read may be a restricted record, so the block must engage
+     * on existence alone.
+     */
+    private var tempFileExistsSampledByLoad: Boolean = false
+
     override fun load(jobId: String): PendingApprovalLoad {
         val result = loadInternal(jobId)
+        // Round 22 (mandatory 5): publish the evidence this
+        // classification obtained (all channels) for save()'s
+        // carriedOps — see observedCollector. The collector is
+        // closed here so no later helper call can leak into it.
+        loadObservedOpsSampledByLoad = observedCollector?.toSet() ?: emptySet()
+        observedCollector = null
         // Round 18 (mandatory 19): a KNOWN-UNSENT classification for one
         // operation must not release the sheet's suppression while a
         // RESTRICTED temp of a DIFFERENT operation stands beside it.
@@ -1497,6 +1571,21 @@ internal class FileApprovalPendingStore(
                 temp.record.operationId != settledOpSampledByLoad) {
                 return PendingApprovalLoad.Unreadable
             }
+            // Round 22 (mandatory 19, residual): a temp whose READ
+            // failed is NOT exempt from the None block. Rounds 18–21
+            // blocked only a KNOWN restricted temp, so when the temp
+            // read failed transiently, the settled body/sidecar exits
+            // (which have no ReadFailed guard of their own) returned
+            // None over an existing temp that may be another
+            // operation's restricted record, and the sheet freed for
+            // a competing rejection. Judged centrally here — for
+            // EVERY None exit, including the branches loadInternal
+            // guards individually and the ones it does not — an
+            // EXISTING but unreadable temp blocks the release
+            // (fail-closed: the restricted temp may still stand).
+            if (temp is TempState.ReadFailed && tempFileExistsSampledByLoad) {
+                return PendingApprovalLoad.Unreadable
+            }
         }
         return result
     }
@@ -1504,6 +1593,11 @@ internal class FileApprovalPendingStore(
     private fun loadInternal(jobId: String): PendingApprovalLoad {
         tempStateSampledByLoad = null
         settledOpSampledByLoad = null
+        tempFileExistsSampledByLoad = false
+        // Round 22 (mandatory 5): collect every operation id this
+        // classification obtains, from every channel (see
+        // observedCollector).
+        observedCollector = mutableSetOf()
         val path = fileFor(jobId)
         // Round 12 (mandatory 12-2b): these are vars because the settled
         // cleanup below MUTATES the evidence — every judgement after
@@ -1535,6 +1629,10 @@ internal class FileApprovalPendingStore(
         // (see tempStateSampledByLoad) — the wrapper must not re-read
         // the temp and lose this fact to a transient re-read fault.
         tempStateSampledByLoad = initialTempState
+        // Round 22 (mandatory 19): the temp file's existence at
+        // sampling time, for the load() wrapper's ReadFailed block.
+        tempFileExistsSampledByLoad =
+            existenceOf(File(path.path + ".new")) == Existence.Present
         val committedFor: (String) -> Boolean = { op ->
             val c = committed
             c is ReadResult.Ok && c.value == op
@@ -2401,7 +2499,11 @@ internal class FileApprovalPendingStore(
             else PendingApprovalLoad.None
         }
         val record = if (bodyRaw is ReadResult.Ok) {
-            try { PendingApprovalRecord.decode(bodyRaw.value, jobId) } catch (_: Exception) { null }
+            try {
+                val decoded = PendingApprovalRecord.decode(bodyRaw.value, jobId)
+                observedCollector?.add(decoded.operationId)
+                decoded
+            } catch (_: Exception) { null }
         } else null
         // Mandatory 6-2/9-2 (round 8): the body file EXISTS but could not
         // be READ (as opposed to read-but-undecodable). Its content —
@@ -2790,8 +2892,63 @@ internal class FileApprovalPendingStore(
         // into this judgement by the caller — evidence once obtained
         // inside one save is a fact for the whole save, and a read
         // fault striking only the arbitration reads must not drop it.
+        // Round 22 (mandatory 6, reopened): EXCEPT an operation whose
+        // evidence is CONFIRMED gone — by THIS judgement's own
+        // settlement (settleTargetGone for the settled pair's
+        // operation) or by a fresh all-channels gone check
+        // (carriedOpEvidenceGone). Rounds 19–21 excluded the settled
+        // operation from settleNamedOps but kept it in carriedOps,
+        // so a settled pair the settlement itself had just cleaned
+        // (C:X + .cleared=X, targetEvidenceGone=true) still refused
+        // the current restriction save from the carried set. The
+        // retention exclusion and the settlement exclusion are the
+        // same condition — confirmed-gone evidence refuses nothing.
+        // (A later arbitration whose own settlement no longer runs —
+        // the pair is already cleaned — reaches the same exclusion
+        // through the all-channels check, which is fail-closed: any
+        // channel that cannot be read keeps the refusal.)
+        val effectiveCarriedOps = carriedOps.filter { op ->
+            !((settleTargetGone && op == clearedForSettle) ||
+                carriedOpEvidenceGone(record.jobId, op))
+        }
         return (namedOps + settleNamedOps).any { it != record.operationId } ||
-            carriedOps.any { it != record.operationId }
+            effectiveCarriedOps.any { it != record.operationId }
+    }
+
+    /**
+     * Round 22 (mandatory 6): is [operationId]'s evidence CONFIRMED
+     * gone from EVERY channel — commit files, recovery, marker,
+     * temp, restriction sidecar and body? Any channel that still
+     * names it, or that cannot be read right now, answers NO
+     * (fail-closed), so evidence obtained earlier in a save keeps
+     * refusing while there is any doubt; only a fully-read,
+     * fully-absent state lifts a carried refusal. Used to align the
+     * carriedOps retention exclusion with the settlement exclusion
+     * in the restriction arbitrations.
+     */
+    private fun carriedOpEvidenceGone(jobId: String, operationId: String): Boolean {
+        if (!evidenceGone(jobId, operationId)) return false
+        when (val t = tempState(jobId)) {
+            is TempState.Known -> if (t.record.operationId == operationId) return false
+            TempState.ReadFailed -> return false
+            else -> Unit
+        }
+        when (val r = readRestrictedResult(jobId)) {
+            is ReadResult.Ok -> if (r.value.operationId == operationId) return false
+            ReadResult.Failed -> return false
+            ReadResult.Absent -> Unit
+        }
+        when (val raw = readRaw(fileFor(jobId))) {
+            is ReadResult.Ok -> {
+                val bodyOp = try {
+                    PendingApprovalRecord.decode(raw.value, jobId).operationId
+                } catch (_: Exception) { return false }
+                if (bodyOp == operationId) return false
+            }
+            ReadResult.Failed -> return false
+            ReadResult.Absent -> Unit
+        }
+        return true
     }
 
     /**
@@ -2943,9 +3100,19 @@ internal class FileApprovalPendingStore(
             // before this call (carriedOps) refuses here too, as a
             // confirmed other-operation refusal — not a plain fault —
             // so the caller carries it for the rest of the save.
+            // Round 22 (mandatory 6, reopened): the same
+            // confirmed-gone exclusion as
+            // restrictionRefusedForOtherOperation — an operation
+            // whose evidence is confirmed gone (by this call's
+            // settlement, or by the fail-closed all-channels check)
+            // does not refuse from carriedOps either.
+            val effectiveCarriedOps = carriedOps.filter { op ->
+                !((settleTargetGone && op == clearedForSettle) ||
+                    carriedOpEvidenceGone(record.jobId, op))
+            }
             if (tempOtherOp || namedOps.any { it != record.operationId } ||
                 settleNamedOps.any { it != record.operationId } ||
-                carriedOps.any { it != record.operationId }) {
+                effectiveCarriedOps.any { it != record.operationId }) {
                 return MarkRestrictedOutcome.RefusedOtherOperation
             }
             if (snapshotFault) return MarkRestrictedOutcome.Failed
@@ -3137,6 +3304,14 @@ internal class FileApprovalPendingStore(
         // own re-verifications confirm the channels no longer name
         // it) — a mere failure to re-read it never removes it.
         val carriedOps = mutableSetOf<String>()
+        // Round 22 (mandatory 5): evidence obtained by the
+        // pre-classification load() is kept in its OWN set: the
+        // marker-channel retainAll below may drop marker evidence a
+        // successful final marker read proves gone, but it must not
+        // drop evidence load() obtained from OTHER channels (temp /
+        // committed / recovery) — those channels are exactly the ones
+        // whose arbitration re-reads may fail.
+        val loadCarriedOps = mutableSetOf<String>()
         fun collectMarkerEvidence(marker: FailedMarker) {
             when (marker) {
                 is FailedMarker.Uncommitted -> carriedOps += marker.record.operationId
@@ -3213,6 +3388,16 @@ internal class FileApprovalPendingStore(
         // read is never restored (fail-closed: the armed form stays).
         val failedSaveSnapshot = readRaw(failedSaveFile(record.jobId))
         var priorLoad = load(record.jobId)
+        // Round 22 (mandatory 5): EVERY operation the pre-classification
+        // obtained — from ANY channel (temp / committed / recovery /
+        // marker / body / sidecar), not only the operation its final
+        // result names — joins the carried set. Round 21 collected
+        // only marker-channel evidence in save() itself, so a
+        // restricted temp B or a .committed=B that loadInternal had
+        // actually read during classification was dropped, and the
+        // arbitrations' re-read faults then let A's restriction be
+        // published over B's evidence.
+        loadCarriedOps += loadObservedOpsSampledByLoad
         if (priorLoad is PendingApprovalLoad.Unreadable) {
             // Mandatory 5 (round 8): the prior state could not be
             // classified — never save on a guess. Re-classify the WHOLE
@@ -3229,6 +3414,9 @@ internal class FileApprovalPendingStore(
             // verification arbitrates, exactly as before (mandatory 5,
             // round 5 regression).
             val reloaded = load(record.jobId)
+            // Round 22 (mandatory 5): the re-classification's obtained
+            // evidence joins the carried set too.
+            loadCarriedOps += loadObservedOpsSampledByLoad
             if (reloaded is PendingApprovalLoad.Unreadable) {
                 val markerNow = readFailedMarker(record.jobId)
                 collectMarkerEvidence(markerNow)
@@ -3359,6 +3547,7 @@ internal class FileApprovalPendingStore(
             // evidence that still stands, not evidence this save has
             // provably removed.
             carriedOps -= priorLoad.record.operationId
+            loadCarriedOps -= priorLoad.record.operationId
         }
         // Mandatory 14 (round 9): an S: marker that only became readable
         // DURING the classification above (the initial marker read at
@@ -3444,7 +3633,7 @@ internal class FileApprovalPendingStore(
         // ReadFailed check above (an unreadable FINAL read refuses,
         // whatever the body state), so no older read is consulted
         // here any more.
-        val outcome = saveInternal(record, carriedOps.toSet())
+        val outcome = saveInternal(record, (carriedOps + loadCarriedOps).toSet())
         val ok = outcome == SaveOutcome.Success
         if (!ok && !record.stateCheckOnly && outcome == SaveOutcome.FailedPublished) {
             // Mandatory 15-2/16 (round 8; rooted round 9): THIS save's
@@ -3600,7 +3789,23 @@ internal class FileApprovalPendingStore(
      * write must not escalate the chain into destroying evidence that
      * is actually in place.
      */
+    /**
+     * Round 22 (mandatory 11): the operation whose UNSENT proof the
+     * current [ensureFailedSaveNeverSendable] run has established
+     * (a complete F: marker standing with this operation's commit
+     * evidence confirmed gone — by a verified write, by a
+     * re-acquisition, or by the marker [commitChannelsGoneWithMarker]
+     * obtained). While it is set, the incomplete-tombstone cleanup
+     * is owed: it is attempted on the chain exit itself AND once
+     * more at the very end of the end-state remedies, so a cleanup
+     * read that fails transiently does not strand the tombstone when
+     * a later read in the same ending sequence (e.g. the end-state
+     * evaluation) obtains the incomplete content successfully.
+     */
+    private var chainUnsentProofOp: String? = null
+
     private fun ensureFailedSaveNeverSendable(record: PendingApproval) {
+        chainUnsentProofOp = null
         ensureFailedSaveNeverSendableChain(record)
         // Round 21 (mandatories 13/21): the chain's exits are NOT the
         // guarantee — the END STATE is. Rounds 19/20 ended the chain
@@ -3619,6 +3824,17 @@ internal class FileApprovalPendingStore(
         // this operation survives, every remedy still available at
         // that point is exhausted before the chain is allowed to end.
         exhaustChainEndRemedies(record)
+        // Round 22 (mandatory 11, residual 2): one last cleanup
+        // attempt at the very end of the ending sequence. The
+        // chain-exit cleanup may have failed its single read
+        // transiently while the end-state evaluation afterwards
+        // obtained the incomplete tombstone content successfully —
+        // the proof established earlier in this run authorises
+        // returning to the cleanup now that reads may have recovered.
+        if (chainUnsentProofOp == record.operationId) {
+            sanitizeIncompleteFailedSaveTombstone(record.jobId, record.operationId)
+        }
+        chainUnsentProofOp = null
     }
 
     /**
@@ -3638,6 +3854,22 @@ internal class FileApprovalPendingStore(
      * A channel whose read FAILS right now is judged worst-case (it
      * does not block): the question is what the state classifies as
      * once reads recover, not what it classifies as mid-fault.
+     *
+     * Round 22 (mandatories 13/21): the fail-closed judgement now
+     * covers EVERY channel symmetrically. Round 21 treated a FAILED
+     * read of an EVIDENCE channel as "evidence not established"
+     * (committedNames collapsed to false), so three sendable
+     * combinations were missed whenever exactly the evaluation's own
+     * read of that channel failed: body + F: + .committed, body-less
+     * F: + .committed (with the marker read failing too), and
+     * body-less .committed + .recovery (with the recovery read
+     * failing). A read failure now means "this channel COULD name
+     * the operation" for every evidence channel (committed /
+     * recovery / marker), exactly as it already meant "does not
+     * block" for every blocking channel (settled / cleared /
+     * tombstone / restriction). Risk-free may only be concluded
+     * when every channel was read successfully and the combination
+     * is confirmed not to hold.
      */
     private fun failedSavePresentRisk(record: PendingApproval): Boolean {
         val jobId = record.jobId
@@ -3654,7 +3886,15 @@ internal class FileApprovalPendingStore(
             ReadResult.Failed -> Unit // transient: worst-case, does not block
             ReadResult.Absent -> Unit
         }
-        val committedNames = (readCommittedResult(jobId) as? ReadResult.Ok)?.value == op
+        // Evidence channels, fail-closed: a FAILED read could name
+        // this operation once reads recover.
+        val committedResult = readCommittedResult(jobId)
+        val committedNames = committedResult is ReadResult.Ok &&
+            committedResult.value == op
+        val committedCouldName = committedResult is ReadResult.Failed ||
+            committedNames ||
+            (marker is FailedMarker.Committed && marker.operationId == op) ||
+            marker is FailedMarker.ReadFailed
         val recovery = readRecoveryResult(jobId)
         // Readable restriction evidence for THIS operation downgrades
         // every restoration of it to state-check-only — never the
@@ -3680,22 +3920,33 @@ internal class FileApprovalPendingStore(
             return when (marker) {
                 FailedMarker.Corrupt -> false
                 is FailedMarker.Committed ->
-                    marker.operationId == op || committedNames
-                is FailedMarker.Uncommitted -> committedNames
+                    marker.operationId == op || committedCouldName
+                is FailedMarker.Uncommitted -> committedCouldName
                 is FailedMarker.Settled -> true // another operation's S: does not settle this body
                 FailedMarker.Absent, FailedMarker.ReadFailed -> true
             }
         }
-        // Body absent: the two restoration pairs.
-        if (recovery is ReadResult.Ok && recovery.value.operationId == op &&
-            !recovery.value.stateCheckOnly &&
-            marker !is FailedMarker.Corrupt &&
-            (committedNames ||
-                (marker is FailedMarker.Committed && marker.operationId == op))) {
+        // Body absent: the two restoration pairs, fail-closed on
+        // every channel.
+        val recoveryCouldRestore = when (recovery) {
+            is ReadResult.Ok -> recovery.value.operationId == op &&
+                !recovery.value.stateCheckOnly
+            ReadResult.Failed -> true // could be the complete unrestricted copy
+            ReadResult.Absent -> false
+        }
+        if (recoveryCouldRestore && marker !is FailedMarker.Corrupt &&
+            committedCouldName) {
             return true
         }
-        if (uncommitted != null && uncommitted.operationId == op &&
-            !uncommitted.stateCheckOnly && committedNames) return true
+        val uncommittedCouldStand = when {
+            uncommitted != null -> uncommitted.operationId == op &&
+                !uncommitted.stateCheckOnly
+            // The marker could not be read: it could be the complete
+            // unrestricted F: record of this operation.
+            marker is FailedMarker.ReadFailed -> true
+            else -> false
+        }
+        if (uncommittedCouldStand && committedCouldName) return true
         return false
     }
 
@@ -3737,27 +3988,65 @@ internal class FileApprovalPendingStore(
             if (writeFailedSaveTombstone(jobId, op)) return@repeat
             if (writeClearedMarkerGuarded(jobId, op)) {
                 if (gone(fileFor(jobId))) {
-                    deleteFailedMarker(jobId, op)
+                    // Round 22 (mandatory 18): the guarded deletion —
+                    // an S: marker is deleted only once this
+                    // operation's commit evidence is confirmed gone.
+                    deleteFailedMarkerGuardingSettled(jobId, op)
                 }
                 return@repeat
             }
             // Break the sendable combinations directly: the body
             // first (while the F: marker still classifies it), then
             // this operation's marker, then the commit evidence.
+            // Round 22 (mandatory 18): EVERY marker deletion on this
+            // new path goes through the guarded deletion — round 21
+            // called deleteFailedMarker() directly here, so a
+            // healthy S:<op> the direct settled write had just
+            // established was deleted again while .committed still
+            // named the operation, destroying the settled evidence
+            // the existing settledMarkerSurvivesWhenCommittedDeletionFails
+            // guarantee protects.
             val bodyWasPresent = existenceOf(fileFor(jobId)) == Existence.Present
             val bodyGone = gone(fileFor(jobId))
-            if (bodyGone) deleteFailedMarker(jobId, op)
+            if (bodyGone) deleteFailedMarkerGuardingSettled(jobId, op)
             deleteCommittedEvidence(jobId, op)
+            // Round 22 (mandatories 13/21, residual 4): the early
+            // exit that used to stand here judged "no progress" from
+            // the body and the marker ALONE, without looking at what
+            // THIS round's commit-evidence deletion retry actually
+            // did — a round in which only the .recovery deletion
+            // succeeded (or only .committed's state changed) still
+            // counted as progress toward breaking the sendable
+            // combination, and a state change on the FINAL round was
+            // never evaluated at all. There is no early exit any
+            // more: the loop head re-evaluates the end state after
+            // every round, and after the loop a FINAL evaluation
+            // runs below, so the last round's changes are always
+            // judged before this function returns.
             if (!bodyWasPresent && !bodyGone) return@repeat
-            if (bodyWasPresent && !bodyGone &&
-                (readFailedMarker(jobId) as? FailedMarker.Uncommitted)
-                    ?.record?.operationId == op) {
-                // Nothing in this round changed the sendable state:
-                // the body stands, its marker stands, and every
-                // evidence channel has failed. Further rounds would
-                // repeat the same failures.
+        }
+        // Round 22 (mandatories 13/21, residual 4): the final
+        // evaluation after the loop. If the last round's remedies
+        // changed the state, this is where it is judged; while a
+        // sendable combination STILL survives it, one more full
+        // remedy round runs (the same remedies, in the same order),
+        // and only a round that leaves the risk standing with every
+        // remedy attempted ends the exhaustion — the identification
+        // limit, reached by exhaustion rather than assumed.
+        if (failedSavePresentRisk(record)) {
+            if (writeSettledMarker(jobId, op) || writeSettledMarkerDirect(jobId, op)) {
                 return
             }
+            if (writeFailedSaveTombstone(jobId, op)) return
+            if (writeClearedMarkerGuarded(jobId, op)) {
+                if (gone(fileFor(jobId))) {
+                    deleteFailedMarkerGuardingSettled(jobId, op)
+                }
+                return
+            }
+            val bodyGoneFinal = gone(fileFor(jobId))
+            if (bodyGoneFinal) deleteFailedMarkerGuardingSettled(jobId, op)
+            deleteCommittedEvidence(jobId, op)
         }
     }
 
@@ -3790,11 +4079,29 @@ internal class FileApprovalPendingStore(
             // and its commit evidence is gone — do not leave an
             // INCOMPLETE tombstone remnant behind on this exit (see
             // sanitizeIncompleteFailedSaveTombstone).
+            chainUnsentProofOp = op
             sanitizeIncompleteFailedSaveTombstone(jobId, op)
             return
         }
-        if (commitChannelsGone(jobId, op)) {
+        // Round 22 (mandatory 11, residual 1): the gone check's OWN
+        // marker acquisition is used as proof when it obtained one —
+        // the marker it read is judged HERE, not only by a fresh
+        // re-read that may fail transiently right after.
+        val (channelsGone, proofMarker) = commitChannelsGoneWithMarker(jobId, op)
+        if (channelsGone) {
             if (unsentWritten) {
+                chainUnsentProofOp = op
+                sanitizeIncompleteFailedSaveTombstone(jobId, op)
+                return
+            }
+            val proofFromGoneCheck = when (proofMarker) {
+                is FailedMarker.Uncommitted ->
+                    proofMarker.record.operationId == op
+                is FailedMarker.Settled -> proofMarker.operationId == op
+                else -> false
+            }
+            if (proofFromGoneCheck) {
+                chainUnsentProofOp = op
                 sanitizeIncompleteFailedSaveTombstone(jobId, op)
                 return
             }
@@ -3810,11 +4117,13 @@ internal class FileApprovalPendingStore(
                         // failed (unsentWritten=false) left a "C:12"
                         // remnant standing and stranded the proven-
                         // unsent operation as permanently Unreadable.
+                        chainUnsentProofOp = op
                         sanitizeIncompleteFailedSaveTombstone(jobId, op)
                         return
                     }
                 is FailedMarker.Settled ->
                     if (markerNow.operationId == op) {
+                        chainUnsentProofOp = op
                         sanitizeIncompleteFailedSaveTombstone(jobId, op)
                         return
                     }
@@ -4329,7 +4638,9 @@ internal class FileApprovalPendingStore(
             ReadResult.Absent -> TempState.Absent
             ReadResult.Failed -> TempState.ReadFailed
             is ReadResult.Ok -> try {
-                TempState.Known(PendingApprovalRecord.decode(raw.value, jobId))
+                val decoded = PendingApprovalRecord.decode(raw.value, jobId)
+                observedCollector?.add(decoded.operationId)
+                TempState.Known(decoded)
             } catch (_: Exception) { TempState.DecodeFailed }
         }
     }
