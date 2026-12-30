@@ -23,6 +23,7 @@ import androidx.compose.ui.res.dimensionResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -213,7 +214,7 @@ internal fun NavigationFrame(
                 drawerState = drawer,
                 // While Back is closing the drawer, revoke an in-flight drag so it cannot
                 // take ownership back from the dismissal. Normal gesture behavior is unchanged.
-                gesturesEnabled = command?.action != DrawerCommand.BackClose,
+                gesturesEnabled = drawerAvailable(dest) && command?.action != DrawerCommand.BackClose,
                 drawerContent = {
                     ModalDrawerSheet(modifier = Modifier.width(width).onSizeChanged { motion.sheetWidthPx = it.width }) {
                         DrawerContent(state, groups, dest, appName,
@@ -230,11 +231,20 @@ internal fun NavigationFrame(
                         WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)
                     )) {
                         Row(Modifier.fillMaxWidth().height(52.dp), verticalAlignment = Alignment.CenterVertically) {
-                            IconButton(onClick = { requestDrawer(DrawerCommand.Open) }) {
-                                Icon(LucideIcons.Menu, contentDescription = "メニュー")
+                            if (drawerAvailable(dest)) {
+                                IconButton(onClick = { requestDrawer(DrawerCommand.Open) }) {
+                                    Icon(LucideIcons.Menu, contentDescription = "メニュー")
+                                }
+                            } else {
+                                // U-35: child screens / full-screen sheets get a back
+                                // arrow instead of the drawer handle.
+                                IconButton(onClick = onBack) {
+                                    Icon(LucideIcons.ArrowLeft, contentDescription = "戻る")
+                                }
                             }
                             Row(Modifier.weight(1f).padding(end = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-                                Text(destinationTitle(dest, projects, chats, appName), Modifier.weight(1f, fill = false),
+                                Text(destinationTitle(dest, projects, chats, appName),
+                                    Modifier.weight(1f, fill = false).semantics { heading() },
                                     maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleMedium)
                                 if (vm != null) VmDot(vm)
                             }
@@ -352,11 +362,15 @@ private class DrawerMotion(private val drawer: DrawerState) {
         running = self
         try {
             when (request.action) {
-                DrawerCommand.Open -> drawer.open()
-                DrawerCommand.Close -> drawer.close()
+                // U-35: explicit M-01 durations instead of the Material 3 defaults.
+                DrawerCommand.Open -> drawer.animateTo(DrawerValue.Open,
+                    tween(drawerMillis(opening = true), easing = ChatMotion.Easing))
+                DrawerCommand.Close -> drawer.animateTo(DrawerValue.Closed,
+                    tween(drawerMillis(opening = false), easing = ChatMotion.Easing))
                 DrawerCommand.BackClose -> supervisorScope {
                     while (true) {
-                        val attempt = async { drawer.close() }
+                        val attempt = async { drawer.animateTo(DrawerValue.Closed,
+                            tween(drawerMillis(opening = false), easing = ChatMotion.Easing)) }
                         try {
                             attempt.await()
                             break

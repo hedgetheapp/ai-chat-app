@@ -113,7 +113,7 @@ internal fun copyWholeMessage(context: Context, body: String) {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun MessageActionSheet(selecting: Boolean, rawBody: String, dismiss: () -> Unit,
-    choose: (MessageAction) -> Unit) {
+    choose: (MessageAction) -> Unit, actions: List<MessageAction> = messageActions) {
     ModalBottomSheet(onDismissRequest = dismiss,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
         shape = RoundedCornerShape(topStart = 18.dp, topEnd = 18.dp),
@@ -136,7 +136,7 @@ internal fun MessageActionSheet(selecting: Boolean, rawBody: String, dismiss: ()
             }
         } else {
             Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState())) {
-                messageActions.forEachIndexed { i, a ->
+                actions.forEachIndexed { i, a ->
                     if (i > 0) Spacer(Modifier.fillMaxWidth().height(1.dp).background(Color(0xFFEDEFF2)))
                     Row(Modifier.fillMaxWidth().height(44.dp).clickable(role = Role.Button) { choose(a) }
                         .padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
