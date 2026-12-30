@@ -201,7 +201,14 @@ test("retry quotes the original in a fresh turn only after confirmation, with th
     fireEvent.click(await screen.findByRole("button", { name: "再実行" }));
     expect(m.retry).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: "再実行を依頼する" }));
-    fireEvent.click(await screen.findByRole("button", { name: "同じ依頼の結果を確認" }));
+    await screen.findByRole("button", { name: "同じ依頼の結果を確認" });
+    fireEvent.click(screen.getByRole("button", { name: "このPJ" }));
+    expect(screen.queryByRole("button", { name: "同じ依頼の結果を確認" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "全案件" }));
+    const retrySame = await screen.findByRole("button", { name: "同じ依頼の結果を確認" });
+    expect(screen.queryByRole("button", { name: "再実行を依頼する" })).toBeNull();
+    expect(m.retry).toHaveBeenCalledTimes(1);
+    fireEvent.click(retrySame);
     expect(await screen.findByText("元の会話で同じ担当へ再実行を依頼しました。")).toBeTruthy();
     expect(m.retry.mock.calls[0]).toEqual(["c", "m", "origin", "failed", expect.any(String)]);
     expect(m.retry.mock.calls[1]).toEqual(m.retry.mock.calls[0]);
@@ -241,4 +248,118 @@ test("actual transport serializes exclusive job_detail mode and a quoted, normal
   } finally {
     vi.unstubAllGlobals();
   }
+}, 30000);
+
+function withSecondMember() {
+  const data = board("@all");
+  const card = data.sections?.find((s) => s.section === "working")?.cards[0];
+  if (!card) throw Error("missing fixture");
+  card.member_id = "other";
+  card.member_name = "担当B";
+  return data;
+}
+
+test("approval stays pending across a filter unmount, including a late unknown response; reconciling reuses the one operation", async () => {
+  m.global.mockResolvedValue(withSecondMember());
+  let reject!: (error: Error) => void;
+  m.approve.mockImplementationOnce(
+    () =>
+      new Promise((_, no) => {
+        reject = no;
+      }),
+  );
+  mount();
+  fireEvent.click(await screen.findByRole("button", { name: "承認" }));
+  fireEvent.click(await screen.findByRole("button", { name: "承認を確定" }));
+  const original = m.approve.mock.calls[0];
+  expect(original?.[1].operationId).toEqual(expect.any(String));
+  fireEvent.click(screen.getByRole("button", { name: "担当B" }));
+  expect(screen.queryByText("確認するジョブ")).toBeNull();
+  reject(Error("no response"));
+  fireEvent.click(screen.getByRole("button", { name: "全員" }));
+  await screen.findByText(/結果未確認/);
+  expect(screen.queryByRole("button", { name: "承認" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "戻る" })).toBeNull();
+  expect(m.approve).toHaveBeenCalledTimes(1);
+  fireEvent.click(screen.getByRole("button", { name: "同じ承認の結果を確認" }));
+  await screen.findByText("承認しました（会話に記録）");
+  expect(m.approve.mock.calls).toEqual([original, original]);
+}, 30000);
+
+test("a changed snapshot of the same job holds its previous uncertain approval without permitting another operation", async () => {
+  const global = withSecondMember();
+  const original = global.sections?.[0]?.cards[0];
+  if (!original) throw Error();
+  original.updated_at = "2026-12-02T00:00:00.000Z";
+  m.global.mockResolvedValue(global);
+  m.approve.mockRejectedValueOnce(Error("unknown"));
+  mount();
+  fireEvent.click(await screen.findByRole("button", { name: "承認" }));
+  fireEvent.click(await screen.findByRole("button", { name: "承認を確定" }));
+  await screen.findByText(/結果未確認/);
+  fireEvent.click(screen.getByRole("button", { name: "このPJ" }));
+  expect(await screen.findByText(/対象が変わったため保留/)).toBeTruthy();
+  expect(
+    screen.queryByRole("button", { name: /承認を確定|^承認$|同じ承認の結果を確認/ }),
+  ).toBeNull();
+  expect(m.approve).toHaveBeenCalledTimes(1);
+});
+
+test("a detail with a different job ID but otherwise valid target evidence cannot be approved", async () => {
+  m.detail.mockResolvedValue({
+    job: {
+      id: "other-job",
+      status: "waiting_approval",
+      result_message_id: "request",
+      message_id: "origin",
+      conversation_id: "c",
+      project_id: "p",
+    },
+    conversation: { id: "c", project_id: "p" },
+  });
+  mount();
+  fireEvent.click(await screen.findByRole("button", { name: "承認" }));
+  await screen.findByText("最新の依頼を元の会話で確認してください。");
+  expect(screen.queryByRole("button", { name: "承認を確定" })).toBeNull();
+  expect(m.approve).not.toHaveBeenCalled();
+});
+
+test("past history filters the completed set before paging it by twenty and resets the limit on return", async () => {
+  const data = board("@all");
+  const completed = data.sections?.find((s) => s.section === "completed");
+  const card = completed?.cards[0];
+  if (!completed || !card) throw Error();
+  completed.cards = [
+    card,
+    {
+      ...card,
+      card_key: "boundary",
+      title: "ちょうど7日前",
+      updated_at: "2026-11-24T00:00:00.000Z",
+    },
+    ...Array.from({ length: 41 }, (_, i) => ({
+      ...card,
+      card_key: "old-" + i,
+      title: "過去案件" + i,
+      updated_at: "2026-11-23T23:59:59.999Z",
+    })),
+  ];
+  m.global.mockResolvedValue(data);
+  mount();
+  const section = await screen.findByRole("region", { name: "完了・中止" });
+  const ui = within(section);
+  fireEvent.click(ui.getByRole("button", { name: /完了・中止 43件/ }));
+  expect(section.querySelectorAll("article")).toHaveLength(20);
+  fireEvent.click(ui.getByRole("button", { name: /過去の履歴を見る/ }));
+  expect(ui.queryByText("完了した案件")).toBeNull();
+  expect(ui.queryByText("ちょうど7日前")).toBeNull();
+  expect(section.querySelectorAll("article")).toHaveLength(20);
+  fireEvent.click(ui.getByRole("button", { name: "もっと見る" }));
+  expect(section.querySelectorAll("article")).toHaveLength(40);
+  fireEvent.click(ui.getByRole("button", { name: "もっと見る" }));
+  expect(section.querySelectorAll("article")).toHaveLength(41);
+  expect(ui.queryByRole("button", { name: "もっと見る" })).toBeNull();
+  fireEvent.click(ui.getByRole("button", { name: "直近の履歴に戻る" }));
+  expect(section.querySelectorAll("article")).toHaveLength(20);
+  expect(ui.getByText("完了した案件")).toBeTruthy();
 }, 30000);
