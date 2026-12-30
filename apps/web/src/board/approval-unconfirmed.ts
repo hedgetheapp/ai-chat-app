@@ -224,6 +224,17 @@ export function unconfirmedApprovalsVersion(): number {
 
 if (typeof window !== "undefined") {
   window.addEventListener("storage", (event) => {
+    // Round 10, item 10-A: a record removed by ANOTHER tab ends this
+    // tab's direct-confirmation registry entry for that operation too.
+    // The storage event is the only signal this tab gets of that
+    // removal: the removed record's operation is recovered from the
+    // event's oldValue when it can be parsed; otherwise every registry
+    // entry for the job ends (a whole-storage clear ends them all).
+    if (event.key === null) {
+      endAllDirectConfirmations();
+    } else if (event.key.startsWith(KEY_PREFIX) && event.newValue === null) {
+      endDirectConfirmationsForRemovedRecord(event.key.slice(KEY_PREFIX.length), event.oldValue);
+    }
     if (
       event.key === null ||
       event.key.startsWith(KEY_PREFIX) ||
@@ -501,6 +512,13 @@ export type ApprovalResolutionMeta = {
   // rollback "this pending entry is still mine" from "another tab's
   // publication has since taken over this entry". The token can.
   pub_token?: string;
+  // Round 10, items 4-B/7-B: on a SLOT row only, the seq that the same
+  // publication stamped on its per-operation ENTRY. The slot's own seq
+  // is a separate allocation (allocated after the entry's), so without
+  // this field a delayed entry write that overwrote a completed
+  // publication's entry could restore every field EXCEPT that entry's
+  // exact seq. The post-write reconciliation reads it back from here.
+  entry_seq?: number;
 };
 
 function parseResolutionRow(
@@ -534,6 +552,8 @@ function parseResolutionRow(
   };
   if (typeof row.project_id === "string" && row.project_id.length > 0)
     meta.project_id = row.project_id;
+  if (typeof row.entry_seq === "number" && Number.isFinite(row.entry_seq) && row.entry_seq > 0)
+    meta.entry_seq = row.entry_seq;
   if (row.pending === true) meta.pending = true;
   if (typeof row.pub_token === "string" && row.pub_token.length > 0) meta.pub_token = row.pub_token;
   return { resolution, meta };
@@ -599,6 +619,73 @@ function findPendingAttempt(
     return null;
   }
   return null;
+}
+
+/**
+ * Round 10, items 4-B/7-B: merge the two stored copies (shared slot and
+ * per-operation entry) of the SAME operation's resolution. Neither copy
+ * alone is guaranteed to be the richest: a publication that completed
+ * in another tab may have enriched one copy (a backfilled project_id, a
+ * higher record_seq) while a delayed write overwrote the other with an
+ * older snapshot. The merged view takes the copy with the higher
+ * publication seq as the base and fills every field it lacks — or that
+ * the other copy carries further — from the other copy, so a completed
+ * enrichment is never lost to a later overwrite of a single copy.
+ */
+function mergeSameOperationMeta(
+  a: ApprovalResolutionMeta,
+  b: ApprovalResolutionMeta,
+): ApprovalResolutionMeta {
+  const primary = b.seq > a.seq ? b : a;
+  const secondary = primary === a ? b : a;
+  return {
+    ...primary,
+    project_id: primary.project_id ?? secondary.project_id,
+    record_seq: Math.max(primary.record_seq, secondary.record_seq),
+    entry_seq: primary.entry_seq ?? secondary.entry_seq,
+  };
+}
+
+/** Every in-flight (pending) staging row stored for a job, any operation. */
+function loadPendingAttempts(jobId: string): ApprovalResolutionMeta[] {
+  const store = storage();
+  if (!store) return [];
+  const rows: ApprovalResolutionMeta[] = [];
+  try {
+    for (let i = 0; i < store.length; i += 1) {
+      const key = store.key(i);
+      if (!key || !key.startsWith(`${RESOLUTION_ENTRY_KEY_PREFIX}${jobId}:`)) continue;
+      if (!key.includes(":pending:")) continue;
+      const parsed = readResolutionRow(key, jobId);
+      if (parsed?.meta.pending) rows.push(parsed.meta);
+    }
+  } catch {
+    return rows;
+  }
+  return rows;
+}
+
+/** Removes every staging row of one operation (its own and retained ones). */
+function removeStagingKeysFor(jobId: string, operationId: string): void {
+  const store = storage();
+  if (!store) return;
+  const prefix = `${RESOLUTION_ENTRY_KEY_PREFIX}${jobId}:${operationId}:pending:`;
+  try {
+    const keys: string[] = [];
+    for (let i = 0; i < store.length; i += 1) {
+      const key = store.key(i);
+      if (key?.startsWith(prefix)) keys.push(key);
+    }
+    for (const key of keys) {
+      try {
+        store.removeItem(key);
+      } catch {
+        // Best effort, as with a single staging removal.
+      }
+    }
+  } catch {
+    // Best effort.
+  }
 }
 
 function loadResolutionEntries(jobId: string): ApprovalResolutionMeta[] {
@@ -693,9 +780,27 @@ export async function saveApprovalResolution(
           (!entryRow || entryRow.meta.pending)
         ) {
           try {
+            // Round 10, item 7-B: completing the entry must use the
+            // freshest addressing this publication knows — the project
+            // / record order passed by the caller or carried by the
+            // record as currently stored — not only the (possibly
+            // older) slot snapshot the entry is copied from.
+            const heldNow = loadUnconfirmedApproval(jobId);
             store.setItem(
               entryKeyFor(jobId, operationId),
-              JSON.stringify({ ...existingMeta, pending: undefined }),
+              JSON.stringify({
+                ...existingMeta,
+                pending: undefined,
+                project_id:
+                  existingMeta.project_id ??
+                  meta?.projectId ??
+                  (heldNow?.operation_id === operationId ? heldNow.project_id : undefined),
+                record_seq: Math.max(
+                  existingMeta.record_seq,
+                  meta?.recordSeq ?? 0,
+                  heldNow?.operation_id === operationId ? (heldNow.seq ?? 0) : 0,
+                ),
+              }),
             );
           } catch {
             return "failed";
@@ -707,17 +812,23 @@ export async function saveApprovalResolution(
       if (!held || held.operation_id !== operationId) return "superseded";
     }
     const held = loadUnconfirmedApproval(jobId);
+    // Round 10, item 7-B: the row this publication stores is built from
+    // the freshest values known AT THIS MOMENT — the record as stored
+    // right now (another tab may have enriched it with the project, or
+    // a seq, while this publication waited on its lock/allocations)
+    // merged with the caller's values — never from a stale snapshot
+    // taken when the attempt started.
+    const freshProjectId =
+      (held?.operation_id === operationId ? held.project_id : undefined) ?? meta?.projectId;
     const base = {
       job_id: jobId,
       operation_id: operationId,
       resolution,
-      record_seq: meta?.recordSeq ?? (held?.operation_id === operationId ? (held.seq ?? 0) : 0),
-      ...((meta?.projectId ?? (held?.operation_id === operationId ? held.project_id : undefined))
-        ? {
-            project_id:
-              meta?.projectId ?? (held?.operation_id === operationId ? held.project_id : undefined),
-          }
-        : {}),
+      record_seq: Math.max(
+        meta?.recordSeq ?? 0,
+        held?.operation_id === operationId ? (held.seq ?? 0) : 0,
+      ),
+      ...(freshProjectId ? { project_id: freshProjectId } : {}),
     };
     // Review round 6, items 4-B/10-B: both order stamps are allocated
     // BEFORE anything is written, and a failed allocation makes the
@@ -812,22 +923,92 @@ export async function saveApprovalResolution(
       removeStaging();
       return stagedEntry.resolution.resolution === resolution ? "published" : "superseded";
     }
-    try {
-      // A slot already holding THIS operation's same result (stored by
-      // the other tab's completed publication) is left untouched, so
-      // its stamps survive; any other slot state is this publication's
-      // to write.
-      const slotNow = readResolutionRow(`${RESOLUTION_KEY_PREFIX}${jobId}`, jobId);
-      if (
-        !(
-          slotNow &&
-          slotNow.resolution.operation_id === operationId &&
-          slotNow.resolution.resolution === resolution
+    // Round 10, item 9-B (slot side): if this publication's slot write
+    // overwrote the slot of a NEWER operation whose own publication
+    // could not complete (its confirmed entry failed on quota, so the
+    // slot was the only shared copy of its result), restore that
+    // operation's slot row from the evidence it left behind — its
+    // confirmed entry, or the staging row its failed publication
+    // retained (kept exactly for this, see the entry-write failure
+    // below). "Newer" is judged by the causal record order, never by
+    // the wall clock. Runs after this attempt's own writes: the slot
+    // is restored only while it still holds THIS operation's row.
+    const restoreSlotIfSuperseded = () => {
+      const slotRow = readResolutionRow(`${RESOLUTION_KEY_PREFIX}${jobId}`, jobId);
+      if (!slotRow || slotRow.resolution.operation_id !== operationId) return;
+      const candidates = [...loadResolutionEntries(jobId), ...loadPendingAttempts(jobId)].filter(
+        (row) => row.operation_id !== operationId && row.record_seq > base.record_seq,
+      );
+      let best: ApprovalResolutionMeta | null = null;
+      for (const row of candidates) {
+        if (
+          !best ||
+          row.record_seq > best.record_seq ||
+          (row.record_seq === best.record_seq && row.seq > best.seq)
         )
-      ) {
+          best = row;
+      }
+      if (!best) return;
+      try {
         store.setItem(
           `${RESOLUTION_KEY_PREFIX}${jobId}`,
-          JSON.stringify({ ...base, at: Date.now(), seq: slotSeq }),
+          JSON.stringify({
+            ...best,
+            pending: undefined,
+            pub_token: undefined,
+            entry_seq: best.seq,
+          }),
+        );
+        changed = true;
+      } catch {
+        // Best effort: the evidence rows themselves remain stored.
+      }
+    };
+    try {
+      // A slot already holding THIS operation's same result (stored by
+      // the other tab's completed publication) is merged, not blindly
+      // kept or blindly overwritten (round 10, items 4-B/7-B): the
+      // merged row keeps the richer of the two copies — the other
+      // tab's higher stamps and backfilled project survive, and this
+      // publication's fresher addressing is added — so whichever copy
+      // a later delayed write overwrites, the other still carries the
+      // completed information for the post-write reconciliation below.
+      const slotNow = readResolutionRow(`${RESOLUTION_KEY_PREFIX}${jobId}`, jobId);
+      if (
+        slotNow &&
+        slotNow.resolution.operation_id !== operationId &&
+        base.record_seq > 0 &&
+        slotNow.meta.record_seq > base.record_seq
+      ) {
+        // Round 10, item 9-B: the slot already holds a NEWER
+        // operation's result (both sides carry causal record order, so
+        // the comparison is conclusive). This (older) operation's
+        // publication must not overwrite it; its own per-operation
+        // entry below is where its result lives. A record_seq of 0 on
+        // this side proves nothing about the order, so the guard does
+        // not fire then — the post-write restoration below covers the
+        // legacy case from the newer operation's own evidence.
+      } else if (
+        slotNow &&
+        slotNow.resolution.operation_id === operationId &&
+        slotNow.resolution.resolution === resolution
+      ) {
+        const merged = {
+          ...mergeSameOperationMeta(slotNow.meta, {
+            ...base,
+            at: Date.now(),
+            seq: slotSeq,
+          }),
+          entry_seq: slotNow.meta.entry_seq ?? entrySeq,
+        };
+        if (JSON.stringify(merged) !== JSON.stringify(slotNow.meta)) {
+          store.setItem(`${RESOLUTION_KEY_PREFIX}${jobId}`, JSON.stringify(merged));
+          changed = true;
+        }
+      } else {
+        store.setItem(
+          `${RESOLUTION_KEY_PREFIX}${jobId}`,
+          JSON.stringify({ ...base, at: Date.now(), seq: slotSeq, entry_seq: entrySeq }),
         );
         changed = true;
       }
@@ -855,21 +1036,81 @@ export async function saveApprovalResolution(
     const beforeConfirm = readResolutionRow(entryKeyFor(jobId, operationId), jobId);
     if (beforeConfirm && !beforeConfirm.meta.pending) {
       removeStaging();
+      removeStagingKeysFor(jobId, operationId);
       if (beforeConfirm.resolution.resolution !== resolution) return "superseded";
+      restoreSlotIfSuperseded();
       changed = true;
       return "published";
     }
+    const myEntry: ApprovalResolutionMeta = {
+      ...base,
+      at: Date.now(),
+      seq: entrySeq,
+      pub_token: pubToken,
+    };
     try {
-      store.setItem(
-        entryKeyFor(jobId, operationId),
-        JSON.stringify({ ...base, at: Date.now(), seq: entrySeq, pub_token: pubToken }),
-      );
+      store.setItem(entryKeyFor(jobId, operationId), JSON.stringify(myEntry));
     } catch {
-      removeStaging();
+      // Round 10, item 9-B: the slot above WAS stored, so this staging
+      // row is retained instead of removed — it is the evidence from
+      // which a delayed older publication that overwrites this
+      // operation's slot restores it (restoreSlotIfSuperseded), and
+      // from which this operation's own retry reuses its seq. A later
+      // completed publication of this operation removes it.
+      restoreSlotIfSuperseded();
       changed = true;
       return "failed";
     }
+    // Round 10, items 4-B/7-B/9-B: post-write reconciliation. The
+    // check→write window above cannot be closed by re-reading alone —
+    // another tab's publication can complete between the last check
+    // and this write (its lock may have been granted while this
+    // attempt's was rejected). But that tab's completed publication
+    // also updated the shared SLOT with its own stamps (the slot merge
+    // above guarantees the slot carries them), so if the slot now
+    // shows this operation with a higher seq, a richer record order or
+    // a project this entry lacks, the other tab's information won the
+    // race and this entry is rewritten from the merged copies —
+    // restoring exactly what the overwrite displaced. If the entry no
+    // longer holds this attempt's token, another write already landed
+    // after it and is left alone.
+    const writtenEntry = readResolutionRow(entryKeyFor(jobId, operationId), jobId);
+    const slotAfter = readResolutionRow(`${RESOLUTION_KEY_PREFIX}${jobId}`, jobId);
+    if (
+      writtenEntry &&
+      !writtenEntry.meta.pending &&
+      writtenEntry.meta.pub_token === pubToken &&
+      slotAfter &&
+      slotAfter.resolution.operation_id === operationId &&
+      slotAfter.resolution.resolution === resolution
+    ) {
+      const mergedFromSlot = mergeSameOperationMeta(writtenEntry.meta, slotAfter.meta);
+      // The slot's own seq is a different allocation than the entry's;
+      // the completed publication's exact entry seq travels on the slot
+      // row as entry_seq, and THAT is what the restored entry must carry
+      // (falling back to the merged seq for rows written by older
+      // builds, which carry no entry_seq).
+      const merged = slotAfter.meta.entry_seq
+        ? { ...mergedFromSlot, seq: slotAfter.meta.entry_seq }
+        : mergedFromSlot;
+      if (
+        merged.seq !== writtenEntry.meta.seq ||
+        merged.record_seq !== writtenEntry.meta.record_seq ||
+        merged.project_id !== writtenEntry.meta.project_id
+      ) {
+        try {
+          store.setItem(
+            entryKeyFor(jobId, operationId),
+            JSON.stringify({ ...merged, pub_token: pubToken }),
+          );
+        } catch {
+          // The slot copy still carries the merged information.
+        }
+      }
+    }
     removeStaging();
+    removeStagingKeysFor(jobId, operationId);
+    restoreSlotIfSuperseded();
     changed = true;
     return "published";
   });
@@ -914,12 +1155,12 @@ export function loadApprovalResolutionMeta(jobId: string): ApprovalResolutionMet
       // copy a project backfill may have reached when the slot copy
       // could not be written (round 8, item 7-B: old-format records
       // with record_seq 0 included — the record_seq gate used to hide
-      // an entry-only backfill entirely). Adopt the entry, filling any
-      // field it lacks from the slot copy of the SAME operation.
-      return {
-        ...newest,
-        project_id: newest.project_id ?? parsed.meta.project_id,
-      };
+      // an entry-only backfill entirely). Round 10, items 4-B/7-B:
+      // merge the two copies — a delayed write may have overwritten
+      // one of them with an older snapshot after the other was
+      // enriched, and the reader must still see the completed
+      // publication's stamps and project.
+      return mergeSameOperationMeta(newest, parsed.meta);
     }
     if (newest.record_seq > 0 && parsed.meta.record_seq < newest.record_seq) return newest;
   }
@@ -1135,11 +1376,57 @@ export function loadConfirmedResolutionEntryFor(
 // the same job — keeps its suppression untouched.
 const directlyConfirmed = new Map<string, ApprovalResolutionKind>();
 
+// Round 10, item 10-A: the registry entry's lifecycle is tied to the
+// unconfirmed RECORD, however the record ends. A removal performed by
+// another tab is observed only through the "storage" event (wired up
+// near the top of this module; these helpers are function declarations
+// so the handler can call them before this section is evaluated).
+function endDirectConfirmationsForRemovedRecord(jobId: string, oldValue: string | null): void {
+  let operationId: string | null = null;
+  if (oldValue) {
+    try {
+      const row: unknown = JSON.parse(oldValue);
+      if (row && typeof row === "object" && !Array.isArray(row)) {
+        const candidate = (row as Record<string, unknown>).operation_id;
+        if (typeof candidate === "string" && candidate.length > 0) operationId = candidate;
+      }
+    } catch {
+      operationId = null;
+    }
+  }
+  let changed = false;
+  if (operationId) {
+    changed = directlyConfirmed.delete(`${jobId}:${operationId}`);
+  } else {
+    for (const key of [...directlyConfirmed.keys()]) {
+      if (key.startsWith(`${jobId}:`)) {
+        directlyConfirmed.delete(key);
+        changed = true;
+      }
+    }
+  }
+  if (changed) notifyUnconfirmedChanged();
+}
+
+function endAllDirectConfirmations(): void {
+  if (directlyConfirmed.size === 0) return;
+  directlyConfirmed.clear();
+  notifyUnconfirmedChanged();
+}
+
 export function noteDirectlyConfirmedResolution(
   jobId: string,
   operationId: string,
   resolution: ApprovalResolutionKind,
 ): void {
+  // Round 10, item 10-A: a late-arriving response for an operation
+  // whose record ANOTHER tab already resolved and removed must not
+  // (re)register: the record is gone, so the registry entry could
+  // never end through the usual removal path and would outlive the
+  // operation it describes. Registration requires the record for this
+  // exact operation to still be held.
+  const held = loadUnconfirmedApproval(jobId);
+  if (!held || held.operation_id !== operationId) return;
   const key = `${jobId}:${operationId}`;
   if (directlyConfirmed.get(key) === resolution) return;
   directlyConfirmed.set(key, resolution);

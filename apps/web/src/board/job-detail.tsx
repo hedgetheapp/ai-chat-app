@@ -1498,6 +1498,9 @@ export function useApprovalRecovery(
   // fail. If the GET fails, the debt survives in storage and the board
   // store re-triggers the paying refresh on the next notification.
   const debtRecheckIssued = useRef(false);
+  // Round 10, optional item A: a confirmed refusal settled by an
+  // earlier tap of this mount (see `settledRefusal` in approve()).
+  const settledRefusalRef = useRef(false);
   // Issue the direct debt recheck: returns true when a recheck was
   // actually issued. Round 8, item 7-C: the round-7 re-trigger only
   // reset the issued mark inside the storage notification handler and
@@ -1605,6 +1608,18 @@ export function useApprovalRecovery(
         // holds, or — after that record vanished before the notification
         // was processed (review item 4-A) — the one it last attempted.
         const knownOp = held?.operation_id ?? lastAttempted.current?.operation_id ?? null;
+        // Round 10, optional item B: the reverse direction of the
+        // round-9 item-10 notification — a result the CONVERSATION
+        // screen confirmed directly (its shared publication failed, so
+        // nothing reached shared storage) is adopted by this already
+        // open detail on the registry's own notification, instead of
+        // the detail keeping its "unconfirmed" notice until its own
+        // re-confirmation happens to run.
+        const directOp = current?.operation_id ?? knownOp;
+        const direct = directOp ? loadDirectlyConfirmedResolution(jobId, directOp) : null;
+        if (direct && directOp && !appliedOps.current.has(directOp)) {
+          applyResolutionRef.current(directOp, direct, current ?? held ?? lastAttempted.current);
+        }
         // Round 5, item 4-A: a *changed* shared resolution is adopted
         // regardless of which operation this screen holds or has already
         // applied. The previous branching required `!knownOp` for this
@@ -1796,7 +1811,13 @@ export function useApprovalRecovery(
     // the FRESH save below is a separate fact from that refusal and is
     // reported in `notice`, never over the refusal's reason in
     // `message`.
-    let settledRefusal = false;
+    // Round 10, optional item A: the same separation must survive the
+    // NEXT tap as well — once the settled record is gone, a repeated
+    // tap no longer passes through the settle branch, so the refusal
+    // flag is also kept in a ref across taps of this mount. A fresh
+    // save failure on any later tap is still a `notice`, and the
+    // confirmed refusal's reason stays on screen.
+    let settledRefusal = settledRefusalRef.current;
     // §5 multi-screen rule: if any screen already holds a record for this
     // job, adopt it — never generate, save or send a second operation_id.
     const existing = loadUnconfirmedApproval(jobId);
@@ -1890,7 +1911,10 @@ export function useApprovalRecovery(
         return;
       }
       if (live.current) setRecord(null);
-      if (kind === "refusal") settledRefusal = true;
+      if (kind === "refusal") {
+        settledRefusal = true;
+        settledRefusalRef.current = true;
+      }
       // The settle itself may have let the subscription adopt a newer
       // operation's outcome (its notifications land while the clear is
       // in flight): that outcome ends this tap — do not fall through.
@@ -2024,6 +2048,9 @@ export function useApprovalRecovery(
     }
     setRecord(stamped);
     attempted.current.add(stamped.operation_id);
+    // A fresh approval is now actually in flight: the settled-refusal
+    // display separation has served its purpose for the next tap.
+    settledRefusalRef.current = false;
     void attempt(stamped);
   };
 

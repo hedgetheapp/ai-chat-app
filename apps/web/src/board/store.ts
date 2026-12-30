@@ -730,7 +730,7 @@ export class BoardStore {
         // re-evaluates it.
         const addressed = loadAllApprovalResolutions().find((r) => r.job_id === debt.job_id);
         const dischargeable =
-          jobs.has(debt.job_id) || !!arrival
+          jobs.has(debt.job_id) || arrival
             ? true
             : addressed?.project_id
               ? addressed.project_id === this.project
@@ -739,8 +739,18 @@ export class BoardStore {
           // Only a covering load discharges the debt. A store that merely
           // observed it leaves it in place for other boards (item 7-C).
           clearPendingBoardRefresh(debt.job_id);
+          this.triggeredDebts.delete(key);
         }
-        this.triggeredDebts.delete(key);
+        // Round 10, item 10-B: a debt that is NOT dischargeable here
+        // (its target project cannot be proven to be this board) keeps
+        // BOTH its persisted record and its trigger mark. Dropping the
+        // mark while keeping the record — as the round-9 code did —
+        // made the next landed load's settle drop the mark and the
+        // accept() that followed re-trigger the same debt forever:
+        // every successful board GET scheduled another one. With the
+        // mark kept, this board never re-issues for the same debt; a
+        // later notification that proves the project (a backfill) or
+        // loads the job's card re-evaluates discharge above.
         continue;
       }
       // Round 7, item 7-C: a debt is NOT skipped just because this board
@@ -793,8 +803,23 @@ export class BoardStore {
         const dischargeable = addressed?.project_id
           ? addressed.project_id === this.project
           : onThisBoard;
-        if (dischargeable) clearPendingBoardRefresh(jobId);
-        this.triggeredDebts.delete(key);
+        if (dischargeable) {
+          clearPendingBoardRefresh(jobId);
+          this.triggeredDebts.delete(key);
+        }
+        // Round 10, item 10-B: when the debt is NOT dischargeable, its
+        // persisted record is kept (round 9, item 7-C) AND its trigger
+        // mark is kept too. Deleting the mark here while the record
+        // survived let the accept() right after this settle treat the
+        // debt as never-triggered and issue another refresh — and that
+        // load's settle deleted the mark again, so a debt whose order
+        // information can never satisfy the coverage comparison (a
+        // legacy at-only debt after a clock rollback, or a debt seq
+        // above the shared counter) made every landed GET schedule
+        // the next one indefinitely. Keeping the mark bounds the
+        // extra GETs to the one refresh triggered on first observation;
+        // the debt is re-evaluated for DISCHARGE (not re-triggering)
+        // on every later notification and landing.
       }
     }
   }

@@ -3,9 +3,9 @@ import { flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup as html } from "react-dom/server";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { installSerialLocks } from "../test/fake-locks";
 import type { ConversationDetail } from "../conversation/types";
 import type { OutboxEntry } from "../lib/outbox/types";
+import { installSerialLocks } from "../test/fake-locks";
 import { blockedQueue, confirmEmptyTail } from "./api";
 import {
   clearUnconfirmedApproval,
@@ -2539,5 +2539,75 @@ it("round7 7-C: a debt for an unloaded card triggers a refresh, retries after fa
   } finally {
     stop();
     window.localStorage.clear();
+  }
+});
+
+it("round10 10-B: an order-inconsistent unknown-project debt is kept without re-issuing board GETs", {
+  timeout: 30000,
+}, async () => {
+  // Board variant: job "j" is NOT among the loaded cards, but the
+  // awaiting_action group has an unloaded page the job may sit on, so
+  // an unknown-project debt addressed to this board does trigger one
+  // paying refresh.
+  const variant = JSON.parse(JSON.stringify(board)) as typeof board;
+  for (const col of variant.columns) {
+    for (const group of Object.values(col.groups)) {
+      group.cards = group.cards.filter((c) => c.card_key !== "j");
+      group.total_count = group.cards.length;
+      group.omitted_count = 0;
+      group.has_more = false;
+      group.next_cursor = null;
+    }
+    col.groups.awaiting_action = {
+      ...col.groups.awaiting_action,
+      cards: [],
+      total_count: 1,
+      omitted_count: 1,
+      has_more: true,
+    };
+    (col.groups.awaiting_action as { next_cursor: string | null }).next_cursor = "page-1";
+  }
+  const DEBT_KEY = "ai-chat-app:u28:pending-board-refresh:j";
+  // Two order-inconsistent debt shapes (review round 10, item 10-B):
+  // a legacy at-only debt whose timestamp a 60s clock rollback made
+  // unreachable for any landed load, and a debt whose seq sits above
+  // the shared counter. For both, the coverage comparison can never
+  // succeed, so the round-9 settle (which dropped the trigger mark
+  // while keeping the record) re-triggered the debt on every landing.
+  const shapes: Array<Record<string, unknown>> = [
+    { job_id: "j", at: Date.now() + 60_000 },
+    { job_id: "j", at: Date.now(), seq: 9999 },
+  ];
+  for (const shape of shapes) {
+    window.localStorage.clear();
+    window.localStorage.setItem(DEBT_KEY, JSON.stringify(shape));
+    const request = vi.fn(async (path: string) =>
+      String(path).endsWith("/board")
+        ? Response.json(variant)
+        : Response.json({ conversations: [], assignments: [], members: [] }),
+    );
+    vi.stubGlobal("fetch", request);
+    const boardGets = () =>
+      request.mock.calls.filter((call) => String(call[0]).endsWith("/board")).length;
+    const store = new BoardStore("p");
+    const stop = store.start();
+    try {
+      await vi.waitFor(() => expect(store.snapshot().data).not.toBeNull());
+      // The first observation triggers one paying refresh (plus at
+      // most the fixture's one-off repair load). After that the GETs
+      // STOP, even though the debt is not (and can never be) covered:
+      // the persisted record is kept for a later discharge, but the
+      // same landed processing must not re-issue. Under the round-9
+      // code the count kept growing on every landed load.
+      await new Promise((resolve) => setTimeout(resolve, 400));
+      const settledCount = boardGets();
+      expect(settledCount).toBeGreaterThan(1);
+      await new Promise((resolve) => setTimeout(resolve, 600));
+      expect(boardGets()).toBe(settledCount);
+      expect(loadPendingBoardRefreshes().map((d) => d.job_id)).toContain("j");
+    } finally {
+      stop();
+      window.localStorage.clear();
+    }
   }
 });
