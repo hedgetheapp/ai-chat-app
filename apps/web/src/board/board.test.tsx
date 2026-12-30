@@ -2201,3 +2201,113 @@ it("round5 7-B: two boards, only one holding the card, both refresh on a shared 
     window.localStorage.clear();
   }
 });
+
+// ---------------------------------------------------------------------------
+// U-28 review round 6, items 7-A/7-C/10: coverage is judged by loads that
+// have LANDED, failed loads release their triggers, and inconsistent
+// order information cannot loop board GETs forever.
+
+it("round6 7-A/7-C: an in-flight load does not pay a debt, and a failed refresh re-triggers on the next notification", {
+  timeout: 30000,
+}, async () => {
+  window.localStorage.clear();
+  const store = new BoardStore("p");
+  let boardCalls = 0;
+  let failSecond: (() => void) | undefined;
+  const request = vi.fn(async (path: string) => {
+    if (!String(path).endsWith("/board")) {
+      return Response.json({ conversations: [], assignments: [], members: [] });
+    }
+    boardCalls += 1;
+    if (boardCalls === 2) {
+      await new Promise<void>((_resolve, reject) => {
+        failSecond = () => reject(new Error("offline"));
+      });
+    }
+    return Response.json(board);
+  });
+  vi.stubGlobal("fetch", request);
+  const stop = store.start();
+  try {
+    await vi.waitFor(() => expect(store.snapshot().data).not.toBeNull());
+    expect(boardCalls).toBe(1);
+    // A confirmed success leaves a debt; the board starts its paying GET.
+    await savePendingBoardRefresh("j");
+    await vi.waitFor(() => expect(boardCalls).toBe(2));
+    await vi.waitFor(() => expect(failSecond).toBeDefined());
+    // Another notification arrives while the paying GET is in flight.
+    // The debt must NOT be treated as paid yet (round 6, item 7-A): the
+    // in-flight load has landed nothing.
+    await savePendingBoardRefresh("other-job");
+    expect(loadPendingBoardRefreshes().map((debt) => debt.job_id)).toContain("j");
+    // The paying GET fails. The debt survives and the trigger is
+    // released, so the next notification starts a fresh paying GET
+    // (round 6, item 7-C) instead of the debt being suppressed forever.
+    failSecond?.();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(loadPendingBoardRefreshes().map((debt) => debt.job_id)).toContain("j");
+    await savePendingBoardRefresh("other-job-2");
+    await vi.waitFor(() => expect(boardCalls).toBe(3), { timeout: 10000 });
+    await vi.waitFor(
+      () =>
+        expect(loadPendingBoardRefreshes().map((debt) => debt.job_id)).not.toContain("j"),
+      { timeout: 10000 },
+    );
+  } finally {
+    stop();
+    window.localStorage.clear();
+  }
+});
+
+it("round6 10: a resolution seq the counter cannot reach does not loop board GETs", {
+  timeout: 30000,
+}, async () => {
+  window.localStorage.clear();
+  const { saveUnconfirmedApproval, clearUnconfirmedApproval } = await import(
+    "./approval-unconfirmed"
+  );
+  await saveUnconfirmedApproval({
+    job_id: "j",
+    operation_id: "op-x",
+    approval_source: "job_detail",
+    project_id: "p",
+  });
+  await saveApprovalResolution("j", "op-x", "success");
+  await clearUnconfirmedApproval("j", "op-x");
+  // Simulate the round-6 item-10 aftermath: the published resolution
+  // carries a seq far beyond anything the shared counter will hand out
+  // again, so the seq coverage check can never be satisfied.
+  for (let i = 0; i < window.localStorage.length; i += 1) {
+    const k = window.localStorage.key(i);
+    if (!k || !k.includes("approval-resolution")) continue;
+    const row = JSON.parse(window.localStorage.getItem(k) as string) as Record<string, unknown>;
+    row.seq = 9999;
+    window.localStorage.setItem(k, JSON.stringify(row));
+  }
+  const store = new BoardStore("p");
+  const request = vi.fn(async (path: string) =>
+    String(path).endsWith("/board")
+      ? Response.json(board)
+      : Response.json({ conversations: [], assignments: [], members: [] }),
+  );
+  vi.stubGlobal("fetch", request);
+  const boardGets = () =>
+    request.mock.calls.filter((call) => String(call[0]).endsWith("/board")).length;
+  const stop = store.start();
+  try {
+    await vi.waitFor(() => expect(store.snapshot().data).not.toBeNull());
+    // The board owes one refresh for the uncovered success; after that
+    // refresh lands, the backstop settles it and GETs stop — they do
+    // not repeat on every landed load or notification.
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    const settled = boardGets();
+    expect(settled).toBeGreaterThanOrEqual(2);
+    expect(settled).toBeLessThanOrEqual(4);
+    await savePendingBoardRefresh("other-job");
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    expect(boardGets()).toBe(settled);
+  } finally {
+    stop();
+    window.localStorage.clear();
+  }
+});

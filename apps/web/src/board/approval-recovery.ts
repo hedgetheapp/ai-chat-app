@@ -10,6 +10,7 @@ import {
   type ApprovalResolutionKind,
   clearUnconfirmedApproval,
   loadConfirmedResolutionFor,
+  loadUnconfirmedApproval,
   saveApprovalResolution,
   type UnconfirmedApproval,
 } from "./approval-unconfirmed";
@@ -83,11 +84,24 @@ async function finishResolution(
   rec: UnconfirmedApproval,
   resolution: ApprovalResolutionKind,
 ): Promise<void> {
+  // Round 6, item 7-B: the record as currently stored may carry stamps
+  // this caller's copy lacks — an old-format record enriched with the
+  // project (or a seq) by a detail that learned them while this attempt
+  // was in flight. Publish with the stored values so the shared
+  // resolution is addressed and ordered as richly as possible.
+  const stored = loadUnconfirmedApproval(rec.job_id);
+  const effective =
+    stored && stored.operation_id === rec.operation_id
+      ? {
+          seq: rec.seq ?? stored.seq,
+          project_id: rec.project_id ?? stored.project_id,
+        }
+      : { seq: rec.seq, project_id: rec.project_id };
   let published: Awaited<ReturnType<typeof saveApprovalResolution>>;
   try {
     published = await saveApprovalResolution(rec.job_id, rec.operation_id, resolution, {
-      recordSeq: rec.seq,
-      projectId: rec.project_id,
+      recordSeq: effective.seq,
+      projectId: effective.project_id,
     });
   } catch {
     published = "failed";

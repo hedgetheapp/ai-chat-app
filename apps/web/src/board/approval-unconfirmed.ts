@@ -59,24 +59,50 @@ const ORDER_SEQ_KEY = "ai-chat-app:u28:order-seq";
 // clock that jumps backwards makes a *newer* resolution look older than
 // the record it supersedes, and a board load started *before* a success
 // look newer than the success. This counter lives in the shared storage
-// itself and is only ever incremented — synchronously, inside the
-// caller's current task — so the order it assigns is the causal order in
-// which records, resolutions and debts were actually created, in every
-// tab. Returns 0 when storage is unavailable (callers fall back to the
-// timestamp comparisons for values that predate the counter).
+// itself and is only ever incremented, so the order it assigns is the
+// causal order in which records, resolutions and debts were actually
+// created, in every tab.
+//
+// Review round 6, item 10: the read → increment → write of this counter
+// must itself be atomic across tabs. A per-job lock cannot serialize it
+// (different jobs allocate concurrently), so EVERY allocation goes
+// through one global lock (the Web Locks API where available, a
+// module-level FIFO chain otherwise) and the read-modify-write inside
+// the lock is a single synchronous step that never yields. The counter
+// therefore never moves backwards, whatever order tabs interleave in.
+// Allocation failure (storage full/unavailable) resolves to 0, and
+// callers treat a 0 as "no causal order could be established": a brand
+// new record is not saved, and a resolution is reported unpublished
+// rather than falling back to wall-clock ordering (item 10-B).
 
-export function nextOrderSeq(): number {
-  const store = storage();
-  if (!store) return 0;
-  try {
-    const raw = store.getItem(ORDER_SEQ_KEY);
-    const current = raw ? Number.parseInt(raw, 10) : 0;
-    const next = (Number.isFinite(current) && current > 0 ? current : 0) + 1;
-    store.setItem(ORDER_SEQ_KEY, String(next));
-    return next;
-  } catch {
-    return 0;
+const SEQ_LOCK_NAME = "ai-chat-app:u28:order-seq-lock";
+const SEQ_LOCAL_KEY = "__order-seq__";
+
+export async function allocateOrderSeq(): Promise<number> {
+  const attempt = (): number => {
+    const store = storage();
+    if (!store) return 0;
+    try {
+      const raw = store.getItem(ORDER_SEQ_KEY);
+      const current = raw ? Number.parseInt(raw, 10) : 0;
+      const next = (Number.isFinite(current) && current > 0 ? current : 0) + 1;
+      store.setItem(ORDER_SEQ_KEY, String(next));
+      return next;
+    } catch {
+      return 0;
+    }
+  };
+  const locks = webLocks();
+  if (locks) {
+    try {
+      return (await locks.request(SEQ_LOCK_NAME, attempt)) as number;
+    } catch {
+      // The lock manager itself is unavailable: fall through to the
+      // module-level chain. The read-modify-write stays one synchronous
+      // step, so it cannot interleave with another tab's either.
+    }
   }
+  return withLocalLock(SEQ_LOCAL_KEY, attempt);
 }
 
 export function currentOrderSeq(): number {
@@ -264,45 +290,71 @@ export async function withUnconfirmedApprovalLockOrLocal<T>(
  * that checked "empty" first cannot overwrite this record afterwards, and
  * this save cannot overwrite a record a competing tab saved first.
  */
-export async function saveUnconfirmedApproval(record: UnconfirmedApproval): Promise<boolean> {
+/**
+ * Saves the record and returns the record AS STORED — with the saved_at
+ * and seq stamps that were actually persisted (review round 6, item 9-B:
+ * the normal tap path previously kept using its unstamped in-memory copy,
+ * so the late-outcome ordering silently fell back to wall-clock
+ * comparisons even though the stored record carried a seq). Returns null
+ * when the save failed or was refused. A brand-new record whose causal
+ * seq cannot be allocated (item 10-B) is NOT saved: an unordered record
+ * would reintroduce exactly the wall-clock dependence the counter exists
+ * to remove, and §4-2 already forbids sending when the save fails.
+ */
+export async function saveUnconfirmedApprovalStamped(
+  record: UnconfirmedApproval,
+): Promise<UnconfirmedApproval | null> {
   const store = storage();
-  if (!store) return false;
+  if (!store) return null;
   let changed = false;
-  let saved: boolean;
+  let stamped: UnconfirmedApproval | null;
   try {
-    saved = await withUnconfirmedApprovalLock(record.job_id, () => {
+    stamped = await withUnconfirmedApprovalLock(record.job_id, async () => {
       const existing = loadUnconfirmedApproval(record.job_id);
-      if (existing && existing.operation_id !== record.operation_id) return false;
+      if (existing && existing.operation_id !== record.operation_id) return null;
       // Stamp the first-save time (review round 4, item 9): re-saving the
       // same operation keeps the original stamp, so a shared resolution
       // can always be ordered against the operation it claims to settle.
       // The causal seq (round 5, item 9) is stamped the same way: a new
       // operation takes the next counter value, a re-save keeps its own.
-      const stamped: UnconfirmedApproval =
-        existing && existing.operation_id === record.operation_id
-          ? {
-              ...record,
-              saved_at: existing.saved_at ?? record.saved_at ?? Date.now(),
-              seq: existing.seq ?? record.seq ?? nextOrderSeq(),
-            }
-          : { ...record, saved_at: record.saved_at ?? Date.now(), seq: record.seq ?? nextOrderSeq() };
+      let seq = existing?.seq ?? record.seq;
+      if (seq === undefined) {
+        seq = await allocateOrderSeq();
+        if (seq === 0) {
+          // No causal order could be persisted. A re-save of an existing
+          // (legacy, seq-less) record keeps its seq-less form; a brand
+          // new record is refused outright (item 10-B).
+          if (!existing) return null;
+          seq = undefined;
+        }
+      }
+      const out: UnconfirmedApproval = {
+        ...(existing && existing.operation_id === record.operation_id ? existing : {}),
+        ...record,
+        saved_at: existing?.saved_at ?? record.saved_at ?? Date.now(),
+        ...(seq !== undefined ? { seq } : {}),
+      };
       try {
-        store.setItem(keyFor(record.job_id), JSON.stringify(stamped));
+        store.setItem(keyFor(record.job_id), JSON.stringify(out));
       } catch {
-        return false;
+        return null;
       }
       changed = !existing || existing.operation_id !== record.operation_id;
-      return true;
+      return out;
     });
   } catch {
     // Review item 8: the Web Locks request itself can be rejected (e.g.
     // SecurityError when the lock manager is unavailable). That is a plain
     // persistence failure — the caller must not send (§4-2) and shows the
     // existing save-failure message — never an unhandled rejection.
-    return false;
+    return null;
   }
-  if (saved && changed) notifyUnconfirmedChanged();
-  return saved;
+  if (stamped && changed) notifyUnconfirmedChanged();
+  return stamped;
+}
+
+export async function saveUnconfirmedApproval(record: UnconfirmedApproval): Promise<boolean> {
+  return (await saveUnconfirmedApprovalStamped(record)) !== null;
 }
 
 /**
@@ -517,22 +569,35 @@ export async function saveApprovalResolution(
   const store = storage();
   if (!store) return "failed";
   let changed = false;
-  const result = await withUnconfirmedApprovalLockOrLocal(jobId, () => {
+  const result = await withUnconfirmedApprovalLockOrLocal(jobId, async () => {
     const existing = loadApprovalResolution(jobId);
     if (existing) {
       if (existing.operation_id === operationId) {
-        return existing.resolution === resolution ? "published" : "superseded";
+        if (existing.resolution !== resolution) return "superseded";
+        // Already published. Make sure the per-operation entry exists
+        // too (best effort — the shared slot already carries it).
+        const existingMeta = loadApprovalResolutionMeta(jobId);
+        if (
+          existingMeta &&
+          existingMeta.operation_id === operationId &&
+          !readResolutionRow(entryKeyFor(jobId, operationId), jobId)
+        ) {
+          try {
+            store.setItem(entryKeyFor(jobId, operationId), JSON.stringify(existingMeta));
+          } catch {
+            // The shared slot remains authoritative for this operation.
+          }
+        }
+        return "published";
       }
       const held = loadUnconfirmedApproval(jobId);
       if (!held || held.operation_id !== operationId) return "superseded";
     }
     const held = loadUnconfirmedApproval(jobId);
-    const row = {
+    const base = {
       job_id: jobId,
       operation_id: operationId,
       resolution,
-      at: Date.now(),
-      seq: nextOrderSeq(),
       record_seq: meta?.recordSeq ?? (held?.operation_id === operationId ? (held.seq ?? 0) : 0),
       ...(meta?.projectId ?? (held?.operation_id === operationId ? held.project_id : undefined)
         ? {
@@ -541,45 +606,51 @@ export async function saveApprovalResolution(
           }
         : {}),
     };
+    // Review round 6, items 4-B/10-B: both order stamps are allocated
+    // BEFORE anything is written, and a failed allocation makes the
+    // whole publication "failed" — the result is never stored in a form
+    // that later readers could only order by wall clock.
+    const entrySeq = await allocateOrderSeq();
+    const slotSeq = await allocateOrderSeq();
+    if (entrySeq === 0 || slotSeq === 0) return "failed";
+    // The per-operation entry is written FIRST (round 6, item 4-B): it
+    // is the newest result's last-resort home, under a key no other
+    // operation's publish can overwrite. If it cannot be stored (quota),
+    // the publication is "failed" as a whole and the shared slot is left
+    // untouched — an older operation's late publish can then never
+    // become the only surviving copy of the newest result by overwriting
+    // the slot after this operation's record was cleared. The caller
+    // keeps the unconfirmed record, so the outcome stays recoverable by
+    // a same-ID resend.
     try {
-      store.setItem(`${RESOLUTION_KEY_PREFIX}${jobId}`, JSON.stringify(row));
+      store.setItem(
+        entryKeyFor(jobId, operationId),
+        JSON.stringify({ ...base, at: Date.now(), seq: entrySeq }),
+      );
     } catch {
+      return "failed";
+    }
+    try {
+      store.setItem(
+        `${RESOLUTION_KEY_PREFIX}${jobId}`,
+        JSON.stringify({ ...base, at: Date.now(), seq: slotSeq }),
+      );
+    } catch {
+      // The publication is all-or-nothing: roll the entry back so a
+      // failed publication leaves no readable trace of the result
+      // anywhere (the caller keeps the record, and the previous shared
+      // state stays exactly as it was).
+      try {
+        store.removeItem(entryKeyFor(jobId, operationId));
+      } catch {
+        // Best effort: a stranded entry is still ordered causally by
+        // its record seq, so readers stay consistent.
+      }
       return "failed";
     }
     changed = true;
     return "published";
   });
-  if (result === "published") {
-    // Keep a per-operation entry as well (item 4-B): even if a later,
-    // lock-degraded publish overwrites the shared slot above, this
-    // operation's confirmed outcome stays readable under its own key and
-    // readers order it causally by its record seq. Best-effort only —
-    // the shared slot remains the primary channel.
-    try {
-      const held = loadUnconfirmedApproval(jobId);
-      store.setItem(
-        entryKeyFor(jobId, operationId),
-        JSON.stringify({
-          job_id: jobId,
-          operation_id: operationId,
-          resolution,
-          at: Date.now(),
-          seq: nextOrderSeq(),
-          record_seq:
-            meta?.recordSeq ?? (held?.operation_id === operationId ? (held.seq ?? 0) : 0),
-          ...(meta?.projectId ?? (held?.operation_id === operationId ? held.project_id : undefined)
-            ? {
-                project_id:
-                  meta?.projectId ??
-                  (held?.operation_id === operationId ? held.project_id : undefined),
-              }
-            : {}),
-        }),
-      );
-    } catch {
-      // The shared slot already carries the outcome.
-    }
-  }
   if (result === "published" && changed) notifyUnconfirmedChanged();
   return result;
 }
@@ -688,9 +759,19 @@ export function supersedingResolution(
   const meta = loadApprovalResolutionMeta(jobId);
   if (!meta || meta.operation_id !== shared.operation_id) return null;
   if (myRecordSeq && meta.record_seq) return meta.record_seq > myRecordSeq ? shared : null;
-  if (mySavedAt && meta.at) return meta.at > mySavedAt ? shared : null;
+  // Causal proofs are tried BEFORE any wall-clock comparison (round 6,
+  // item 9-B): this operation's own published entry proves it finished,
+  // and a shared resolution published after it — for an operation whose
+  // record was saved no earlier — supersedes it, however the device
+  // clock moved in between. A seq-less legacy record (saved_at only)
+  // reaches this proof through its entry, not through its timestamp.
   const mine = loadResolutionEntries(jobId).find((entry) => entry.operation_id === operationId);
   if (mine && meta.seq > mine.seq && meta.record_seq >= mine.record_seq) return shared;
+  // Pure legacy fallback: only when the shared side carries no causal
+  // order at all may the publication timestamp decide. A seq-carrying
+  // resolution is never *rejected* by the clock alone.
+  if (mySavedAt && meta.at && meta.seq === 0 && meta.record_seq === 0)
+    return meta.at > mySavedAt ? shared : null;
   return null;
 }
 
@@ -749,13 +830,18 @@ export function hasUnresolvedApproval(jobId: string): boolean {
 
 export type PendingBoardRefresh = { job_id: string; at: number; seq?: number };
 
-export function savePendingBoardRefresh(jobId: string): boolean {
+export async function savePendingBoardRefresh(jobId: string): Promise<boolean> {
   const store = storage();
   if (!store) return false;
+  // Item 10-B: a debt whose causal seq could not be allocated is not
+  // persisted in a wall-clock-only form; the caller's in-memory debt
+  // (the detail's pending flag) still covers the mounted case.
+  const seq = await allocateOrderSeq();
+  if (seq === 0) return false;
   try {
     store.setItem(
       `${BOARD_DEBT_KEY_PREFIX}${jobId}`,
-      JSON.stringify({ job_id: jobId, at: Date.now(), seq: nextOrderSeq() }),
+      JSON.stringify({ job_id: jobId, at: Date.now(), seq }),
     );
   } catch {
     return false;

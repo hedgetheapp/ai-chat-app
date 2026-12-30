@@ -550,6 +550,18 @@ export class BoardStore {
   // seq and can never be discharged by this load, even if the device
   // clock moved backwards in between (timestamps alone misjudge that).
   private loadStartOrder = 0;
+  // Start order/time of the most recent load whose data was actually
+  // ACCEPTED by this board (round 6, item 7-A). Coverage of debts and
+  // shared resolutions is judged against this — never against a load
+  // that merely *started*: a load still in flight (or one that goes on
+  // to fail) proves nothing about the data this board displays, and
+  // discharging a debt/resolution at issuance loses the refresh when
+  // that load then fails.
+  private coveredOrder = 0;
+  private coveredAt = 0;
+  // Number of head loads this store has started; used to tell whether a
+  // landed load started after a debt/resolution was first observed.
+  private loadsStarted = 0;
   // Shared approval successes already *covered* by a load of this board
   // (item 7-B), the ones still waiting for a covering load, and the
   // coalesced refresh they may have scheduled. A resolution is marked
@@ -557,14 +569,20 @@ export class BoardStore {
   // it at first sight would lose the refresh when the ordering check
   // itself was fooled (round 5, item 7-A).
   private readonly handledResolutions = new Set<string>();
-  private readonly pendingResolutions = new Map<string, { seq: number; at: number }>();
+  private readonly pendingResolutions = new Map<
+    string,
+    { seq: number; at: number; observedLoads: number }
+  >();
   private resolutionTimer: ReturnType<typeof setTimeout> | undefined;
   // Debts this store has already triggered a refresh for, keyed by the
   // debt's causal identity: a debt is removed from storage only by a
   // load that covers it, never by the store that merely observed it, so
   // one board paying/clearing cannot silently discharge another board's
-  // still-unpaid debt (round 5, item 7-C).
-  private readonly triggeredDebts = new Set<string>();
+  // still-unpaid debt (round 5, item 7-C). The map value is the load
+  // counter at first trigger, for the landed-load backstop below. A
+  // failed load releases the trigger (round 6, item 7-C), so a later
+  // notification can trigger the paying refresh again.
+  private readonly triggeredDebts = new Map<string, number>();
 
   readonly operations: Operations;
   constructor(projectId: string, operations = standalone) {
@@ -659,25 +677,55 @@ export class BoardStore {
       );
       // Coverage is judged causally when the debt carries a seq (round 5,
       // item 7-A): a load/page that started before the debt was created
-      // does not cover it, whatever the wall clock says. Debts written
-      // before seq existed fall back to the start-time comparison.
+      // does not cover it, whatever the wall clock says. For head data
+      // the comparison is against the latest load that has actually
+      // LANDED (coveredOrder/coveredAt), not the latest one started —
+      // an in-flight or failed load discharges nothing (round 6, 7-A).
+      // Debts written before seq existed fall back to the start-time
+      // comparison against that same landed load.
       const covered =
         debt.seq !== undefined
-          ? (arrival ? (arrival.startedOrder ?? 0) : this.loadStartOrder) >= debt.seq
-          : (arrival ? arrival.startedAt : this.loadStartedAt) >= debt.at;
+          ? (arrival ? (arrival.startedOrder ?? 0) : this.coveredOrder) >= debt.seq
+          : (arrival ? arrival.startedAt : this.coveredAt) >= debt.at;
+      const key = `${debt.job_id}:${debt.seq ?? debt.at}`;
       if (covered) {
         // Only a covering load discharges the debt. A store that merely
         // observed it leaves it in place for other boards (item 7-C).
         clearPendingBoardRefresh(debt.job_id);
+        this.triggeredDebts.delete(key);
         continue;
       }
-      const key = `${debt.job_id}:${debt.seq ?? debt.at}`;
       if (!this.triggeredDebts.has(key)) {
-        this.triggeredDebts.add(key);
+        this.triggeredDebts.set(key, this.loadsStarted);
         needed = true;
       }
     }
     if (needed && !document.hidden) void this.refresh();
+  }
+
+  // Stop condition for inconsistent order information (round 6, item
+  // 10): a load that started after a pending resolution / triggered debt
+  // was first observed necessarily started after it was published /
+  // created, so once that load LANDS successfully its data reflects it —
+  // even when the shared counter is inconsistent (e.g. a resolution seq
+  // the counter can no longer reach) and the seq comparison can never
+  // be satisfied. Settling on landing bounds the extra GETs to the one
+  // refresh that was triggered after observation; without it, every
+  // landed load would schedule another forever.
+  private settleAfterLandedLoad() {
+    for (const [key, pending] of this.pendingResolutions) {
+      if (pending.observedLoads < this.loadsStarted) {
+        this.handledResolutions.add(key);
+        this.pendingResolutions.delete(key);
+      }
+    }
+    for (const [key, observedLoads] of this.triggeredDebts) {
+      if (observedLoads < this.loadsStarted) {
+        const jobId = key.slice(0, key.lastIndexOf(":"));
+        clearPendingBoardRefresh(jobId);
+        this.triggeredDebts.delete(key);
+      }
+    }
   }
 
   // Review round 4, item 7-B: a confirmed success shared by another tab
@@ -713,16 +761,24 @@ export class BoardStore {
       const key = `${shared.job_id}:${shared.operation_id}`;
       if (this.handledResolutions.has(key)) continue;
       // Covered only by a load that *started after* the success was
-      // published — judged by the causal seq when present (item 7-A),
-      // never discharged merely for having been seen.
-      const covered =
-        shared.seq > 0 ? this.loadStartOrder >= shared.seq : this.loadStartedAt >= shared.at;
+      // published AND has landed — judged by the causal seq against the
+      // latest landed load (round 6, item 7-A), never discharged merely
+      // for having been seen, and never by an in-flight load. A
+      // resolution without a seq (round 6, item 10-B) is never treated
+      // as covered by wall-clock comparison; the landed-load backstop in
+      // settleAfterLandedLoad handles it after one refresh.
+      const covered = shared.seq > 0 ? this.coveredOrder >= shared.seq : false;
       if (covered) {
         this.handledResolutions.add(key);
         this.pendingResolutions.delete(key);
         continue;
       }
-      this.pendingResolutions.set(key, { seq: shared.seq, at: shared.at });
+      if (!this.pendingResolutions.has(key))
+        this.pendingResolutions.set(key, {
+          seq: shared.seq,
+          at: shared.at,
+          observedLoads: this.loadsStarted,
+        });
     }
     if (!this.pendingResolutions.size) return;
     clearTimeout(this.resolutionTimer);
@@ -732,10 +788,7 @@ export class BoardStore {
       // own direct recheck, optional item A) may already cover them:
       // re-evaluate coverage instead of doubling the GET.
       for (const [key, pending] of this.pendingResolutions) {
-        const covered =
-          pending.seq > 0
-            ? this.loadStartOrder >= pending.seq
-            : this.loadStartedAt >= pending.at;
+        const covered = pending.seq > 0 ? this.coveredOrder >= pending.seq : false;
         if (covered) {
           this.handledResolutions.add(key);
           this.pendingResolutions.delete(key);
@@ -894,6 +947,12 @@ export class BoardStore {
   // 先頭は即時反映。再読する群だけ直近表示を保ち、移動先が判明したカードは残さない。
   private async accept(head: Board, version: number, signal: AbortSignal, repair: boolean) {
     const received = Date.now();
+    // This load has landed: its start order/time now define what this
+    // board's data can cover (round 6, item 7-A), and anything observed
+    // before this load started is settled by its arrival (item 10).
+    this.coveredOrder = this.loadStartOrder;
+    this.coveredAt = this.loadStartedAt;
+    this.settleAfterLandedLoad();
     const cards = cardsOf(head);
     const known = new Map(cards.map((card) => [card.card_key, card]));
     this.head = head;
@@ -996,6 +1055,7 @@ export class BoardStore {
     this.generation = new AbortController();
     const { signal } = this.generation;
     const version = beginRead();
+    this.loadsStarted += 1;
     this.loadStartedAt = Date.now();
     this.loadStartOrder = currentOrderSeq();
     this.update({ loading: true });
@@ -1004,6 +1064,11 @@ export class BoardStore {
       if (!signal.aborted) await this.accept(head, version, signal, repair);
     } catch {
       if (signal.aborted) return;
+      // Round 6, item 7-C: a failed load pays nothing. Release the debt
+      // triggers it may have carried so a later notification can trigger
+      // the paying refresh again, instead of the surviving persisted
+      // debt being suppressed forever by a stale trigger mark.
+      this.triggeredDebts.clear();
       this.blocked.clear();
       const pages = new Map(this.state.pages);
       for (const [key, phase] of pages) {

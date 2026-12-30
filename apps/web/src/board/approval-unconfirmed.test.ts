@@ -1,10 +1,13 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  allocateOrderSeq,
   clearPendingBoardRefresh,
   clearUnconfirmedApproval,
+  currentOrderSeq,
   hasUnresolvedApproval,
   loadApprovalResolution,
+  loadApprovalResolutionMeta,
   loadConfirmedResolutionFor,
   loadPendingBoardRefreshes,
   loadUnconfirmedApproval,
@@ -12,6 +15,7 @@ import {
   saveApprovalResolution,
   savePendingBoardRefresh,
   saveUnconfirmedApproval,
+  saveUnconfirmedApprovalStamped,
   type UnconfirmedApproval,
 } from "./approval-unconfirmed";
 
@@ -178,17 +182,39 @@ describe("review round 4: publish serialization, confirmed-vs-unconfirmed, order
   it("4-B: resolution publication is serialized with saves under the shared per-job lock", async () => {
     await saveUnconfirmedApproval(record("op-1"));
     const names: string[] = [];
-    const grants: Array<() => void> = [];
+    // A faithful Web Locks model: requests for one name run strictly in
+    // order, each only after the previous callback's promise settles
+    // (round 6: callbacks are async now — they allocate their order
+    // stamps under the separate global seq lock while holding the job
+    // lock — so a manager that grants the next same-name request early
+    // would not model the real API). The very first request is gated so
+    // the test can prove nothing is written before any grant.
+    const tails = new Map<string, Promise<unknown>>();
+    let releaseFirst: (() => void) | undefined;
+    let firstPending = true;
     Object.defineProperty(window.navigator, "locks", {
       configurable: true,
       value: {
         request: (name: string, callback: () => unknown) => {
           names.push(name);
-          return new Promise((resolve) => {
-            grants.push(() => {
-              Promise.resolve().then(callback).then(resolve, resolve);
-            });
+          const previous = tails.get(name) ?? Promise.resolve();
+          const current = previous.then(async () => {
+            if (firstPending) {
+              firstPending = false;
+              await new Promise<void>((resolve) => {
+                releaseFirst = resolve;
+              });
+            }
+            return callback();
           });
+          tails.set(
+            name,
+            current.then(
+              () => undefined,
+              () => undefined,
+            ),
+          );
+          return current;
         },
       },
     });
@@ -201,18 +227,17 @@ describe("review round 4: publish serialization, confirmed-vs-unconfirmed, order
     const saveB = saveUnconfirmedApproval(record("op-2"));
     const publishB2 = saveApprovalResolution("job-1", "op-2", "success");
     // No grant yet: despite all five calls having started, nothing was
-    // checked-and-written outside the lock.
+    // checked-and-written outside the lock. (Round 6: publications also
+    // allocate their order stamps under the separate global seq lock,
+    // so only the per-job lock requests are counted here — all five of
+    // them, under one identical name.)
+    await new Promise((resolve) => setTimeout(resolve, 10));
     expect(loadApprovalResolution("job-1")).toBeNull();
-    expect(names).toHaveLength(5);
-    expect(new Set(names).size).toBe(1);
-    expect(names[0]).toContain("job-1");
-    while (grants.length) {
-      const grant = grants.shift();
-      if (!grant) break;
-      grant();
-      // Let the granted callback finish and the next caller queue up.
-      await new Promise((resolve) => setTimeout(resolve, 0));
-    }
+    const jobLockNames = names.filter((name) => name.includes("unconfirmed-approval-lock"));
+    expect(jobLockNames).toHaveLength(5);
+    expect(new Set(jobLockNames).size).toBe(1);
+    expect(jobLockNames[0]).toContain("job-1");
+    releaseFirst?.();
     await expect(publishA).resolves.toBe("published");
     await expect(publishB1).resolves.toBe("published");
     await expect(clearB).resolves.toBe(true);
@@ -258,8 +283,8 @@ describe("review round 4: publish serialization, confirmed-vs-unconfirmed, order
 });
 
 describe("pending board refresh debts (review item 7)", () => {
-  it("persists, lists and clears a board refresh debt", () => {
-    savePendingBoardRefresh("job-1");
+  it("persists, lists and clears a board refresh debt", async () => {
+    await savePendingBoardRefresh("job-1");
     const debts = loadPendingBoardRefreshes();
     expect(debts).toHaveLength(1);
     expect(debts[0]?.job_id).toBe("job-1");
@@ -324,5 +349,158 @@ describe("review round 5: causal ordering under lock degradation and clock rollb
     const second = loadUnconfirmedApproval("job-1");
     expect(first?.seq).toBeGreaterThan(0);
     expect(second?.seq).toBeGreaterThan(first?.seq ?? 0);
+  });
+});
+
+describe("review round 6: shared counter atomicity, publication durability, legacy ordering", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+  const SEQ_KEY = "ai-chat-app:u28:order-seq";
+  const ENTRY_PREFIX = "ai-chat-app:u28:approval-resolution-entry:";
+
+  function failWritesFor(predicate: (key: string) => boolean) {
+    const original = Storage.prototype.setItem;
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (
+      this: Storage,
+      k: string,
+      value: string,
+    ) {
+      if (predicate(k)) throw new Error("quota");
+      return original.call(this, k, value);
+    });
+  }
+
+  // Item 10-A: allocations from independent module instances (separate
+  // tabs) sharing one storage and one lock manager are strictly
+  // increasing and never duplicate or regress, even when started
+  // concurrently across different jobs.
+  it("10-A: concurrent allocations across independent module instances never regress or duplicate", async () => {
+    let tail: Promise<unknown> = Promise.resolve();
+    Object.defineProperty(window.navigator, "locks", {
+      configurable: true,
+      value: {
+        request: (_name: string, callback: () => unknown) => {
+          const run = tail.then(callback);
+          tail = run.then(
+            () => undefined,
+            () => undefined,
+          );
+          return run;
+        },
+      },
+    });
+    const first = await import("./approval-unconfirmed");
+    vi.resetModules();
+    const second = await import("./approval-unconfirmed");
+    const seqs = await Promise.all([
+      first.allocateOrderSeq(),
+      second.allocateOrderSeq(),
+      first.allocateOrderSeq(),
+      second.allocateOrderSeq(),
+      second.allocateOrderSeq(),
+    ]);
+    expect(new Set(seqs).size).toBe(5);
+    expect([...seqs].sort((a, b) => a - b)).toEqual([1, 2, 3, 4, 5]);
+    expect(second.currentOrderSeq()).toBe(5);
+    expect(window.localStorage.getItem(SEQ_KEY)).toBe("5");
+  });
+
+  // Item 10-B: when the counter cannot be persisted, allocation reports
+  // failure (0) and callers do not fall back to wall-clock ordering: a
+  // new record is not saved, and a resolution is reported unpublished
+  // with nothing written.
+  it("10-B: allocation failure blocks new records and publications instead of degrading to wall clock", async () => {
+    failWritesFor((k) => k === SEQ_KEY);
+    await expect(allocateOrderSeq()).resolves.toBe(0);
+    await expect(saveUnconfirmedApprovalStamped(record("op-1"))).resolves.toBeNull();
+    await expect(saveUnconfirmedApproval(record("op-1"))).resolves.toBe(false);
+    expect(loadUnconfirmedApproval("job-1")).toBeNull();
+    vi.restoreAllMocks();
+    await saveUnconfirmedApproval(record("op-1"));
+    failWritesFor((k) => k === SEQ_KEY);
+    await expect(saveApprovalResolution("job-1", "op-1", "success")).resolves.toBe("failed");
+    expect(loadApprovalResolution("job-1")).toBeNull();
+    expect(loadConfirmedResolutionFor("job-1", "op-1")).toBeNull();
+    // The record survives for a same-ID resend once storage recovers.
+    expect(loadUnconfirmedApproval("job-1")?.operation_id).toBe("op-1");
+  });
+
+  // Item 4-B: when the per-operation entry cannot be stored (quota),
+  // the publication as a whole fails and the shared slot is NOT
+  // overwritten — so a late older publish can never become the only
+  // surviving copy of the newest result, and the newest operation's
+  // record stays for recovery.
+  it("4-B: an entry write failure makes the publication fail without touching the shared slot", async () => {
+    await saveUnconfirmedApproval(record("op-1"));
+    await expect(saveApprovalResolution("job-1", "op-1", "refusal")).resolves.toBe("published");
+    await clearUnconfirmedApproval("job-1", "op-1");
+    await saveUnconfirmedApproval(record("op-2"));
+    failWritesFor((k) => k.startsWith(ENTRY_PREFIX));
+    await expect(saveApprovalResolution("job-1", "op-2", "success")).resolves.toBe("failed");
+    expect(loadApprovalResolution("job-1")).toMatchObject({
+      operation_id: "op-1",
+      resolution: "refusal",
+    });
+    expect(loadConfirmedResolutionFor("job-1", "op-2")).toBeNull();
+    expect(loadUnconfirmedApproval("job-1")?.operation_id).toBe("op-2");
+    // Once capacity recovers, the same publication succeeds and the
+    // newest result is the one readers adopt.
+    vi.restoreAllMocks();
+    await expect(saveApprovalResolution("job-1", "op-2", "success")).resolves.toBe("published");
+    expect(loadApprovalResolution("job-1")).toMatchObject({
+      operation_id: "op-2",
+      resolution: "success",
+    });
+    expect(loadConfirmedResolutionFor("job-1", "op-2")?.resolution).toBe("success");
+  });
+
+  // Item 9-B (legacy side): a seq-less record that carries only saved_at
+  // is ordered against a newer operation's resolution by the causal
+  // entry proof, not by the wall clock — a 60s rollback must not let
+  // the older operation's late outcome win.
+  it("9-B: a seq-less legacy record is superseded by causal entry order, not the rolled-back clock", async () => {
+    const { supersedingResolution } = await import("./approval-unconfirmed");
+    let nowMs = 1_700_000_000_000;
+    const dateSpy = vi.spyOn(Date, "now").mockImplementation(() => nowMs);
+    try {
+      // op-1 in the old format: saved_at only, no seq (written raw).
+      window.localStorage.setItem(
+        "ai-chat-app:u28:unconfirmed-approval:job-1",
+        JSON.stringify({
+          job_id: "job-1",
+          operation_id: "op-1",
+          approval_source: "job_detail",
+          saved_at: nowMs,
+        }),
+      );
+      await expect(saveApprovalResolution("job-1", "op-1", "refusal")).resolves.toBe("published");
+      await clearUnconfirmedApproval("job-1", "op-1");
+      // The clock rolls back before op-2 is saved and resolved, so every
+      // wall-clock stamp of op-2 predates op-1's saved_at.
+      nowMs -= 60_000;
+      await saveUnconfirmedApproval(record("op-2"));
+      await expect(saveApprovalResolution("job-1", "op-2", "success")).resolves.toBe("published");
+      await clearUnconfirmedApproval("job-1", "op-2");
+      const meta = loadApprovalResolutionMeta("job-1");
+      expect(meta?.operation_id).toBe("op-2");
+      expect(meta?.at).toBeLessThan(nowMs + 60_000);
+      expect(
+        supersedingResolution("job-1", "op-1", undefined, nowMs + 60_000),
+      ).toMatchObject({ operation_id: "op-2", resolution: "success" });
+    } finally {
+      dateSpy.mockRestore();
+    }
+  });
+
+  // Item 9-B (tap path): the stamped record returned by the save is the
+  // one carrying the persisted seq, so the normal tap path orders late
+  // outcomes causally from the start.
+  it("9-B: saveUnconfirmedApprovalStamped returns the persisted seq", async () => {
+    const stamped = await saveUnconfirmedApprovalStamped(record("op-1"));
+    expect(stamped?.operation_id).toBe("op-1");
+    expect(stamped?.seq).toBeGreaterThan(0);
+    expect(loadUnconfirmedApproval("job-1")?.seq).toBe(stamped?.seq);
+    expect(currentOrderSeq()).toBe(stamped?.seq);
   });
 });
