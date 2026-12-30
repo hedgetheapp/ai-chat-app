@@ -1,10 +1,10 @@
 import type { WorkerEnv } from "../env";
 import { resolveMcpPrincipal } from "../mcp/auth";
-import { runReadJobContext } from "../mcp/job-context-tool";
+import { runReadJobSignalState } from "../mcp/job-signal-tool";
 import { runListCandidates } from "../mcp/read-tools";
-import { dict, type Observed, type Pair, type Scan } from "./core";
+import { dict, type Observed, type Pair, type Scan, validFingerprint } from "./core";
 
-// Install no extra read endpoint. Reuse the viewer authentication and tool implementation.
+// Use the same scoped viewer tool as MCP; shadow observations never return message bodies.
 // Pin BOTH connection identity and member; successful auth alone is not binding proof.
 async function principal(db: D1Database, p: Pair, member: string | undefined, viewer: boolean) {
   const observedAt = new Date().toISOString();
@@ -98,15 +98,32 @@ export async function scan(env: WorkerEnv, v: Pair): Promise<Scan> {
 export async function observe(env: WorkerEnv, v: Pair, id: string): Promise<Observed> {
   try {
     const ctx = await principal(env.APP_DB, v, env.GADGET_MEMBER_ID, true);
-    // main's read_job_context(…, fingerprint_only:true) admits only claimed jobs.
-    // Its not_found conflates missing, out of grant and not-yet-claimed. Do not label
-    // as certainly missing, do not compare history_fingerprint to a request hash,
-    // and do not upgrade to actor, use unscoped SQL or perform a wake-time full scan.
-    const r = await runReadJobContext(ctx, {
-      job_id: id,
-      fingerprint_only: true,
-    });
-    if (r.ok && dict(r.envelope.data) && r.envelope.data.job_id === id) return { kind: "claimed" };
+    const r = await runReadJobSignalState(ctx, { job_id: id });
+    if (!r.ok) return { kind: r.error.code === "not_found" ? "not_found" : "unavailable" };
+    const d = r.envelope.data;
+    if (!dict(d) || d.job_id !== id) return { kind: "unavailable" };
+    switch (d.state) {
+      case "claimed":
+      case "terminal":
+      case "other":
+        return { kind: d.state };
+      case "queued":
+        if (
+          typeof d.attempt_generation !== "number" ||
+          !Number.isSafeInteger(d.attempt_generation) ||
+          d.attempt_generation < 0 ||
+          !validFingerprint(d.origin_fingerprint) ||
+          typeof d.cancel_requested !== "boolean"
+        )
+          return { kind: "unavailable" };
+        return {
+          kind: "queued",
+          id,
+          generation: d.attempt_generation,
+          originFingerprint: d.origin_fingerprint,
+          cancelRequested: d.cancel_requested,
+        };
+    }
   } catch {
     /* fixed outcome; never serialize backend errors */
   }

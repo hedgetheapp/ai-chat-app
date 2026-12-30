@@ -898,7 +898,7 @@ describe("MCP 書き口 D1：書き込み道具の統合試験", () => {
   );
 
   it(
-    "5-2: 資格に合わない道具は not_found、tools/list は資格ごとに4点と6点",
+    "5-2: 資格に合わない道具は not_found、tools/list は資格ごとに5点と6点",
     async () => {
       const job = await addJob(h.appDb);
       expectRefusal(
@@ -916,6 +916,7 @@ describe("MCP 書き口 D1：書き込み道具の統合試験", () => {
         "list_candidates",
         "read_context",
         "read_job_context",
+        "read_job_signal_state",
       ]);
       expect(await toolNames(h, ACTOR_SECRET)).toStrictEqual([
         "claim_job",
@@ -1029,6 +1030,7 @@ describe("MCP 書き口 D1：書き込み道具の統合試験", () => {
           "list_candidates",
           "read_context",
           "read_job_context",
+          "read_job_signal_state",
         ]);
       } finally {
         await h.appDb

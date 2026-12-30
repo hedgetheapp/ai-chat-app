@@ -70,21 +70,47 @@ export function signal(raw: unknown): Signal | null {
   };
 }
 export type Observed =
-  | { kind: "unavailable" | "not_found" | "claimed" }
-  | { kind: "queued"; id: string; generation: number; originBody: string };
+  | { kind: "unavailable" | "not_found" | "claimed" | "terminal" | "other" }
+  | {
+      kind: "queued";
+      id: string;
+      generation: number;
+      originFingerprint: string;
+      cancelRequested: boolean;
+    };
 export async function digest(s: string) {
   return Array.from(
     new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s))),
     (b) => b.toString(16).padStart(2, "0"),
   ).join("");
 }
-export async function classify(s: Extract<Signal, { type: "seat_job_wakeup" }>, r: Observed) {
-  if (r.kind !== "queued") return "pull_" + r.kind;
-  if (r.id !== s.job_id || !Number.isSafeInteger(r.generation) || typeof r.originBody !== "string")
+export const validFingerprint = (v: unknown): v is string =>
+  typeof v === "string" && v.length === 64 && /^[0-9a-f]{64}$/.test(v);
+
+export function classify(s: Extract<Signal, { type: "seat_job_wakeup" }>, r: Observed) {
+  switch (r.kind) {
+    case "claimed":
+    case "terminal":
+    case "other":
+    case "not_found":
+      return `pull_${r.kind}`;
+    case "queued":
+      break;
+    default:
+      return "pull_unavailable";
+  }
+  if (
+    r.id !== s.job_id ||
+    !Number.isSafeInteger(r.generation) ||
+    r.generation < 0 ||
+    !validFingerprint(r.originFingerprint) ||
+    typeof r.cancelRequested !== "boolean" ||
+    r.cancelRequested
+  )
     return "pull_unavailable";
   if (r.generation !== s.generation) return "pull_generation";
   if (s.request_sha256 === null) return "pull_no_fingerprint";
-  return (await digest(r.originBody)) === s.request_sha256 ? "shadow_match" : "pull_fingerprint";
+  return s.request_sha256 === r.originFingerprint ? "shadow_match" : "pull_fingerprint";
 }
 export interface AlarmPort {
   getAlarm(): Promise<number | null>;
