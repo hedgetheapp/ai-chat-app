@@ -2320,7 +2320,15 @@ class ApprovalPendingStoreTest {
         val loaded = store(dir).load("job1")
         assertTrue("failed save must never leave a sendable body, was $loaded",
             loaded !is PendingApprovalLoad.Present)
-        assertEquals(PendingApprovalLoad.Unreadable, loaded)
+        // Round 16 expectation correction: this round-10 test expected
+        // Unreadable, but round 15's armed failed-save tombstone (still
+        // standing here — the save reported failure and its disarm was
+        // never reached) proves this exact operation was never sent,
+        // so the precise classification is FailedUnsent, exactly as in
+        // failedSaveTombstoneOutranksSurvivingCommitPair. The round-10
+        // invariant (never a sendable body) is unchanged; the test had
+        // been failing since round 15 on this stale expectation.
+        assertEquals(PendingApprovalLoad.FailedUnsent(record), loaded)
     }
 
     @Test fun mismatchedMarkerStateMidWriteIsNeverSendable() {

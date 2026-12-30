@@ -3532,17 +3532,33 @@ internal class FileApprovalPendingStore(
                 eraseUnsent(jobId, operationId)
             }
             PendingApprovalLoad.Unreadable -> {
-                // The record cannot be read right now (the mandatory-9
-                // scenario: the read fault that began at save time is still
-                // active at settle time). We cannot verify the operation
-                // from the file, so leave a tombstone keyed by operation_id:
-                // load() only honors it when the recovered record carries
-                // exactly this operation_id, so a different operation's
-                // record is never erased by it. Mandatory 9-1: the settled
-                // marker is the fallback channel when the tombstone write
-                // itself fails.
-                writeClearedMarkerGuarded(jobId, operationId) ||
-                    writeSettledMarker(jobId, operationId)
+                // Round 16 (mandatory 19): an Unreadable classification
+                // can also be a KNOWN-UNSENT record whose only fault is
+                // a read-failed temp (the round-16 load guard). When a
+                // readable F: marker still names THIS operation as an
+                // UNRESTRICTED uncommitted record, the operation is the
+                // unsent kind, not a settled one: route it through the
+                // unsent erasure (whose own re-verifications refuse
+                // while the temp cannot be read, keeping the marker)
+                // instead of writing settled evidence over it.
+                val unreadableMarker = readFailedMarker(jobId)
+                val unsentRecord = unreadableMarker.uncommittedRecord()
+                if (unsentRecord != null && unsentRecord.operationId == operationId &&
+                    !unsentRecord.stateCheckOnly) {
+                    eraseUnsent(jobId, operationId)
+                } else {
+                    // The record cannot be read right now (the mandatory-9
+                    // scenario: the read fault that began at save time is still
+                    // active at settle time). We cannot verify the operation
+                    // from the file, so leave a tombstone keyed by operation_id:
+                    // load() only honors it when the recovered record carries
+                    // exactly this operation_id, so a different operation's
+                    // record is never erased by it. Mandatory 9-1: the settled
+                    // marker is the fallback channel when the tombstone write
+                    // itself fails.
+                    writeClearedMarkerGuarded(jobId, operationId) ||
+                        writeSettledMarker(jobId, operationId)
+                }
             }
             PendingApprovalLoad.None -> {
                 // Mandatory 9 (round 11): load()==None does NOT prove
