@@ -2187,7 +2187,7 @@ describe("S21 OutboxScreen", () => {
       });
     });
 
-    it("I-2c: allows selecting a loaded active member and submitting as soon as members arrive even while conversations lookup is still pending", async () => {
+    it("I-2c: blocks replace while the conversation lookup is still pending (affiliation unconfirmed), then allows selecting a loaded active member and submitting once the main conversation is confirmed", async () => {
       // U-23 R4 必須15 で契約を更新: 会話一覧が未取得の間は、その会話が
       // メイン会話かプロジェクト会話かを区別できないため、所属未確認の
       // 会話は全体名鑑による検証へ進めない (旧 I-2c の「会話未完了でも
@@ -2262,6 +2262,103 @@ describe("S21 OutboxScreen", () => {
         expect(stub.replaceFailed).toHaveBeenCalledTimes(1);
         expect(stub.replaceFailed).toHaveBeenCalledWith("m-i2-fast-members", {
           content_md: "所属確認後に送信可能",
+          recipients: [{ member_id: "mem-2" }],
+        });
+      });
+    });
+
+    it("I-2e (U-23 R5 必須19): recovers replace after the conversations lookup fails (503) — the retry action refetches the conversations list, roster verification proceeds, and the edited body/recipients are preserved", async () => {
+      // 会話一覧は初回だけ 503 で失敗し、再取得では成功する。
+      let conversationsCalls = 0;
+      const fetchSpy = mockOutboxApis({
+        conversationsHandler: () => {
+          conversationsCalls += 1;
+          if (conversationsCalls === 1) {
+            return jsonResponse({ error: "temporarily_unavailable" }, 503);
+          }
+          return jsonResponse({
+            conversations: [
+              {
+                id: "conv-main",
+                scope_type: "main",
+                project_id: null,
+                parent_conversation_id: null,
+                title: null,
+              },
+              {
+                id: "conv-proj-1",
+                scope_type: "project_stream",
+                project_id: "proj-1",
+                parent_conversation_id: null,
+                title: "仕様議論",
+              },
+            ],
+          });
+        },
+      });
+
+      const entry = makeEntry({
+        message_id: "m-i2-conv-retry",
+        conversation_id: "conv-proj-1",
+        state: "failed_permanent",
+        last_error_class: "http_400",
+        attempt_count: 1,
+        acceptance_unknown: false,
+        request: {
+          message_id: "m-i2-conv-retry",
+          content_md: "修正前",
+          recipients: [{ member_id: "mem-1" }],
+        },
+      });
+      const stub = new StubOutboxEngine(makeSnapshot({ entries: [entry] }));
+      renderOutboxScreen(stub);
+
+      const row = await screen.findByTestId("outbox-row-m-i2-conv-retry");
+      fireEvent.click(within(row).getByRole("button", { name: "修正して再送" }));
+      const form = screen.getByTestId("outbox-edit-form-m-i2-conv-retry");
+      fireEvent.change(within(form).getByLabelText("本文"), {
+        target: { value: "会話一覧復旧後に送る本文" },
+      });
+
+      // 会話一覧の取得失敗がメンバー側のエラーに潰れず、会話一覧の
+      // 再取得操作が表示されること (修正前は「メンバー一覧を再取得」
+      // しか出ず、会話一覧APIは二度と呼ばれなかった)。
+      const refetchConversationsButton = await within(form).findByTestId(
+        "outbox-recipient-refetch-conversations-m-i2-conv-retry",
+      );
+      expect(within(form).queryByTestId("outbox-recipient-refetch-m-i2-conv-retry")).toBeNull();
+      expect(within(form).getByRole("button", { name: "修正して再送を確定" })).toBeDisabled();
+      expect(conversationsCalls).toBe(1);
+
+      fireEvent.click(refetchConversationsButton);
+
+      // 再取得で会話一覧APIが再び呼ばれ、対象プロジェクト (proj-1) の
+      // 配属検証まで進んで宛先チェックボックスが現れること。
+      await waitFor(() => {
+        expect(conversationsCalls).toBe(2);
+        expect(within(form).getByRole("checkbox", { name: "設計 AI" })).toBeTruthy();
+      });
+      expect(
+        fetchSpy.mock.calls.some(([url]) =>
+          String(url).includes("/api/v1/projects/proj-1/members"),
+        ),
+      ).toBe(true);
+
+      // 編集中の本文と元の宛先 (mem-1) が保持されていること。
+      expect((within(form).getByLabelText("本文") as HTMLTextAreaElement).value).toBe(
+        "会話一覧復旧後に送る本文",
+      );
+      expect(within(form).getByRole("checkbox", { name: "司会 AI" })).toBeChecked();
+
+      // 宛先を変更して修正再送を確定できること。
+      fireEvent.click(within(form).getByRole("checkbox", { name: "司会 AI" }));
+      fireEvent.click(within(form).getByRole("checkbox", { name: "設計 AI" }));
+      fireEvent.click(within(form).getByRole("button", { name: "修正して再送を確定" }));
+
+      await waitFor(() => {
+        expect(stub.replaceFailed).toHaveBeenCalledTimes(1);
+        expect(stub.replaceFailed).toHaveBeenCalledWith("m-i2-conv-retry", {
+          content_md: "会話一覧復旧後に送る本文",
           recipients: [{ member_id: "mem-2" }],
         });
       });

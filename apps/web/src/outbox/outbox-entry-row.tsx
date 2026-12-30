@@ -169,6 +169,13 @@ export interface OutboxEntryRowProps {
   readonly memberInfos: readonly ResolvedMemberInfo[];
   readonly activeMembers: readonly OutboxMemberSummary[];
   readonly membersStatus: OutboxLookupStatus;
+  /**
+   * U-23 R5 必須19: membersStatus が表す取得の実体。所属未確認 (unknown) の
+   * 会話では membersStatus は会話一覧の取得状態を映すため、再取得操作も
+   * 会話一覧に向けなければならない。それ以外はメンバー名鑑／配属が実体。
+   * 未指定時は従来どおり "members" として扱う。
+   */
+  readonly recipientLookupSource?: "conversations" | "members";
   readonly conversationsStatus: OutboxLookupStatus;
   readonly globalPause: OutboxGlobalPauseState;
   readonly precedingHint: string | null;
@@ -235,6 +242,7 @@ export function OutboxEntryRow({
   memberInfos,
   activeMembers,
   membersStatus,
+  recipientLookupSource = "members",
   conversationsStatus,
   globalPause,
   precedingHint,
@@ -932,7 +940,9 @@ export function OutboxEntryRow({
                 data-testid={`outbox-recipient-loading-${entry.message_id}`}
                 className="text-xs text-muted-foreground"
               >
-                メンバー一覧を取得中です。取得完了まで送信先を確定できません。
+                {recipientLookupSource === "conversations"
+                  ? "会話一覧を取得中です。取得完了まで送信先の所属を確定できません。"
+                  : "メンバー一覧を取得中です。取得完了まで送信先を確定できません。"}
               </p>
             ) : null}
 
@@ -942,17 +952,35 @@ export function OutboxEntryRow({
                 className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--radius-sm)] border border-border-strong bg-surface px-2.5 py-2 text-xs text-state-failed-foreground"
                 role="alert"
               >
-                <span>メンバー一覧を取得できないため、送信先を確認できません。</span>
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  data-testid={`outbox-recipient-refetch-${entry.message_id}`}
-                  className="min-h-[var(--size-touch-target-min)]"
-                  onClick={() => void onRefetchMembers()}
-                >
-                  メンバー一覧を再取得
-                </Button>
+                {recipientLookupSource === "conversations" ? (
+                  <>
+                    <span>会話一覧を取得できないため、送信先の所属を確認できません。</span>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      data-testid={`outbox-recipient-refetch-conversations-${entry.message_id}`}
+                      className="min-h-[var(--size-touch-target-min)]"
+                      onClick={() => void onRefetchConversations()}
+                    >
+                      会話一覧を再取得
+                    </Button>
+                  </>
+                ) : (
+                  <>
+                    <span>メンバー一覧を取得できないため、送信先を確認できません。</span>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      data-testid={`outbox-recipient-refetch-${entry.message_id}`}
+                      className="min-h-[var(--size-touch-target-min)]"
+                      onClick={() => void onRefetchMembers()}
+                    >
+                      メンバー一覧を再取得
+                    </Button>
+                  </>
+                )}
               </div>
             ) : null}
 

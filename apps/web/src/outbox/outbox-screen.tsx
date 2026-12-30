@@ -873,6 +873,13 @@ export function OutboxScreen() {
                           : lookups.conversationsStatus === "success"
                             ? "error"
                             : lookups.conversationsStatus;
+                    // U-23 R5 必須19: 所属未確認の場合、entryMembersStatus は
+                    // 会話一覧の取得状態を映している。再取得操作を会話一覧へ
+                    // 向けるため、取得の実体を行コンポーネントへ明示する。
+                    // 会話一覧の再取得が成功すれば loadProjectRosters が連動し、
+                    // 対象プロジェクトの配属検証まで進む。
+                    const entryRecipientLookupSource =
+                      resolution.kind === "unknown" ? "conversations" : "members";
 
                     return (
                       <OutboxEntryRow
@@ -882,6 +889,7 @@ export function OutboxScreen() {
                         memberInfos={memberInfos}
                         activeMembers={entryActiveMembers}
                         membersStatus={entryMembersStatus}
+                        recipientLookupSource={entryRecipientLookupSource}
                         conversationsStatus={lookups.conversationsStatus}
                         globalPause={globalPause}
                         precedingHint={precedingHint}
