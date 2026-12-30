@@ -538,6 +538,63 @@ class BoardHolderTest {
         }
     }
 
+    @Test fun disarmSecondChannelPublishWithFailingConfirmReadStaysConsistent() {
+        // Mandatories 13/21 (round 17), holder level: the disarm
+        // rename fails (non-empty ".disarmed" directory), the armed
+        // form is confirmed, and the second channel's verified "C:"
+        // rewrite publishes — while the FIRST read of the now-"C:"
+        // tombstone content fails (round 16's post-publish confirming
+        // re-read). Round 16 judged that Unknown, so save() reported
+        // failure ("not sent") while the disk was already disarmed:
+        // reopening restored Present and the supposedly-unsent
+        // approval was auto-sent. Round 17 trusts the write channel's
+        // verified publication, so the save's result and the disk
+        // state agree: the approval is sent exactly once, as the
+        // legitimate send of a successful save, and reopening with a
+        // healthy store sends nothing more.
+        val dir = java.io.File(System.getProperty("java.io.tmpdir"),
+            "u28-r17-" + System.nanoTime()).apply { mkdirs() }
+        try {
+            val probe = FileApprovalPendingStore(dir, "scope")
+            val mainPath = probe.fileFor("j")
+            val fsPath = mainPath.path + ".failedsave"
+            val aside = java.io.File(mainPath.path + ".failedsave.disarmed")
+            aside.mkdirs()
+            java.io.File(aside, "blocker").writeBytes(byteArrayOf(1))
+            var cReadFailed = false
+            val faultyStore = FileApprovalPendingStore(dir, "scope",
+                readOp = { f ->
+                    if (f.path == fsPath && !cReadFailed) {
+                        val bytes = f.readBytes()
+                        if (bytes.size >= 2 && bytes[0] == 'C'.code.toByte() &&
+                            bytes[1] == ':'.code.toByte()) {
+                            cReadFailed = true
+                            throw java.io.IOException("post-publish confirm fault")
+                        }
+                        bytes
+                    } else f.readBytes()
+                })
+            val f = ApproveFixture(faultyStore)
+            val h = f.holder()
+            h.approve()
+            assertTrue("the fault must actually have fired on the published C: form",
+                cReadFailed)
+            assertEquals("a save whose disarm publication was verified sends " +
+                "exactly the one legitimate POST", 1, f.approveCalls.size)
+            assertFalse("the user must not be told the save failed",
+                h.flow.value.approvalNotice?.contains("保存できなかった") == true)
+            // Reopening with a healthy store must not send again: the
+            // operation was settled by its one legitimate send.
+            val reopened = ApproveFixture(FileApprovalPendingStore(dir, "scope"))
+            val h2 = reopened.holder()
+            assertTrue("reopen must not auto-send after the settled send",
+                reopened.approveCalls.isEmpty())
+            assertFalse(h2.flow.value.approvalPending && h2.flow.value.approved)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
     @Test fun failedSaveCleanupAfterRecoveryAllowsNewExplicitApproval() {
         // Mandatory 11-1 (round 15): the round-14 stuck state at holder
         // level — the first save fails (nothing is sent), and after
