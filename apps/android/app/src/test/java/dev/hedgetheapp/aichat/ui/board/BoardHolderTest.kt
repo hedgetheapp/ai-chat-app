@@ -918,6 +918,138 @@ class BoardHolderTest {
         }
     }
 
+    @Test fun failedSaveChainGuardReadFaultContinuingDoesNotAutoSend() {
+        // Mandatories 13/21 (round 21), holder level: the round-20
+        // holder staging, except the old .cleared=X slot's read fault
+        // CONTINUES through the whole failure-side chain — both
+        // guarded-write attempts are refused on initial AND retry
+        // reads, and the tombstone re-arm fails too. Rounds 19/20
+        // ended the chain with body + F:A + .committed + .recovery
+        // standing, so a healthy reopen restored the failed approval
+        // as Present and auto-sent it. Round 21 judges the chain's
+        // end state and exhausts the remaining remedies before
+        // ending, so neither reopen path — the detail sheet NOR the
+        // conversation resume (round-20 review, optional 2) — sends
+        // anything.
+        val dir = java.io.File(System.getProperty("java.io.tmpdir"),
+            "u28-r21-13-" + System.nanoTime()).apply { mkdirs() }
+        try {
+            val probe = FileApprovalPendingStore(dir, "scope")
+            val mainPath = probe.fileFor("j")
+            val fsPath = mainPath.path + ".failedsave"
+            val clearedPath = mainPath.path + ".cleared"
+            java.io.File(clearedPath).writeBytes("opX".toByteArray())
+            val aside = java.io.File(mainPath.path + ".failedsave.disarmed")
+            aside.mkdirs()
+            java.io.File(aside, "blocker").writeBytes(byteArrayOf(1))
+            var mismatchPublished = false
+            var guardFaultFired = false
+            val faultyStore = FileApprovalPendingStore(dir, "scope",
+                readOp = { f ->
+                    if (f.path == fsPath && mismatchPublished &&
+                        try { f.readBytes().decodeToString() == "opMismatch" }
+                        catch (_: Exception) { false }) {
+                        throw java.io.IOException("post-mismatch verify fault")
+                    }
+                    if (f.path == clearedPath && mismatchPublished) {
+                        guardFaultFired = true
+                        throw java.io.IOException("continuing guard slot read fault")
+                    }
+                    f.readBytes()
+                },
+                markerWriteOp = { f, bytes ->
+                    val text = String(bytes, Charsets.UTF_8)
+                    when {
+                        f.path == fsPath && text.startsWith("C:") -> {
+                            mismatchPublished = true
+                            f.writeBytes("opMismatch".toByteArray()); true
+                        }
+                        f.path == fsPath && mismatchPublished -> false
+                        text.startsWith("S:") -> false
+                        else -> {
+                            val t = java.io.File(f.path + ".tmp")
+                            t.writeBytes(bytes); t.renameTo(f)
+                        }
+                    }
+                },
+                writeOp = { f, bytes ->
+                    if (mismatchPublished &&
+                        (f.path == fsPath || f.path == fsPath + ".tmp")) false
+                    else try { f.writeBytes(bytes); true } catch (_: Exception) { false }
+                },
+                deleteOp = { f ->
+                    if (f.path.endsWith(".committed") ||
+                        f.path.endsWith(".recovery")) false
+                    else f.delete()
+                })
+            val f = ApproveFixture(faultyStore)
+            val h = f.holder()
+            h.approve()
+            assertTrue("the mismatch stage must actually have been reached",
+                mismatchPublished)
+            assertTrue("the continuing guard fault must actually have fired",
+                guardFaultFired)
+            assertTrue("save failed, so nothing may be sent", f.approveCalls.isEmpty())
+            assertTrue(h.flow.value.approvalNotice!!.contains("保存できなかった"))
+            assertTrue("the failed save must not load as sendable, was " +
+                "${FileApprovalPendingStore(dir, "scope").load("j")}",
+                FileApprovalPendingStore(dir, "scope").load("j")
+                    !is PendingApprovalLoad.Present)
+            // Detail reopen over a healthy store must not auto-send.
+            val healthy = ApproveFixture(FileApprovalPendingStore(dir, "scope"))
+            val reopened = healthy.holder()
+            assertTrue("detail reopen must not auto-send a failed save",
+                healthy.approveCalls.isEmpty())
+            assertFalse(reopened.flow.value.approvalPending &&
+                reopened.flow.value.approved)
+            // Conversation resume over a healthy store must not send
+            // it either (the second restoration path, verified
+            // independently of the detail path).
+            val healthy2 = ApproveFixture(FileApprovalPendingStore(dir, "scope"))
+            healthy2.bareHolder().resumePendingForJobs(listOf("j"))
+            assertTrue("conversation resume must not auto-send a failed save",
+                healthy2.approveCalls.isEmpty())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test fun settledMarkerWithRestrictedTempKeepsSuppressionAndBlocksReject() {
+        // Mandatory 19 (round 21), holder level: S:X settled evidence
+        // stands beside another operation B's restricted temp, with
+        // no read fault anywhere. Rounds 12–20 returned None from
+        // the S: cleanup exit, so the sheet freed and a competing
+        // rejection POST became possible while B's outcome was
+        // undetermined. Round 21 blocks the None release (in
+        // loadInternal and at the load() wrapper) while B's
+        // restricted temp stands.
+        val dir = java.io.File(System.getProperty("java.io.tmpdir"),
+            "u28-r21-19-" + System.nanoTime()).apply { mkdirs() }
+        try {
+            val probe = FileApprovalPendingStore(dir, "scope")
+            val mainPath = probe.fileFor("j")
+            val tempPath = mainPath.path + ".new"
+            val restrictedB = PendingApproval("j", "opB", "doc1", 3, stateCheckOnly = true)
+            java.io.File(mainPath.path + ".failed").writeBytes("S:opX".toByteArray())
+            java.io.File(tempPath).writeBytes(PendingApprovalRecord.encode(restrictedB))
+            val store = FileApprovalPendingStore(dir, "scope")
+            assertEquals("the classification itself must stay fail-closed",
+                PendingApprovalLoad.Unreadable, store.load("j"))
+            val f = ApproveFixture(store)
+            val h = f.holder()
+            assertTrue("suppression must be kept while B's temp stands",
+                h.flow.value.approvalPending)
+            assertTrue(h.flow.value.approvalUnreadable)
+            h.perform(h.agreed(), Write.Reject)
+            assertTrue("no competing rejection may be sent", f.rejectCalls.isEmpty())
+            assertTrue("no approval may be sent either", f.approveCalls.isEmpty())
+            assertTrue("B's restricted temp must survive",
+                java.io.File(tempPath).exists())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
     @Test fun settledPairCleanupWithRestrictedTempKeepsSuppressionAndBlocksReject() {
         // Mandatory 19 (round 20), holder level: a settled remnant
         // pair for X (.cleared=X + .committed=X) stands beside
