@@ -11,6 +11,7 @@ import {
   clearUnconfirmedApproval,
   loadConfirmedResolutionFor,
   loadUnconfirmedApproval,
+  noteDirectlyConfirmedResolution,
   saveApprovalResolution,
   type UnconfirmedApproval,
 } from "./approval-unconfirmed";
@@ -168,6 +169,14 @@ async function attemptApprovalResolution(rec: UnconfirmedApproval): Promise<Appr
     resolution === "target_changed" ||
     resolution === "invalid_state"
   ) {
+    // Round 8, item 10-A: this tab received the server's terminal
+    // result directly. Record that fact BEFORE the publication attempt:
+    // when publication itself fails (allocation failure under a
+    // rejecting lock manager, quota, …), the record stays for a same-ID
+    // recovery, but screens in this tab must keep treating this exact
+    // operation as confirmed — never reclassify it as unconfirmed
+    // (item 8) and never keep its suppressions alive.
+    noteDirectlyConfirmedResolution(rec.job_id, rec.operation_id, resolution);
     await finishResolution(rec, resolution);
   }
   return resolution;

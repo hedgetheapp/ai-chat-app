@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 // Review round 7 regression tests: items 4-B, 7-B, 9-B, 10-A.
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { installSerialLocks } from "../test/fake-locks";
 import {
   allocateOrderSeq,
   clearUnconfirmedApproval,
@@ -28,6 +29,12 @@ const record = (operationId: string): UnconfirmedApproval => ({
 const ENTRY_PREFIX = "ai-chat-app:u28:approval-resolution-entry:";
 const SLOT_KEY = "ai-chat-app:u28:approval-resolution:job-1";
 const SEQ_KEY = "ai-chat-app:u28:order-seq";
+
+// Round 8, item 10-A: normal allocation premises a working shared lock
+// manager; the environment provides one explicitly.
+beforeEach(() => {
+  installSerialLocks();
+});
 
 afterEach(() => {
   window.localStorage.clear();

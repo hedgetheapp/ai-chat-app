@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ConfirmedMessage } from "../lib/outbox";
+import { installSerialLocks } from "../test/fake-locks";
 import { JobStatusBar } from "./job-status-bar";
 import type { SyncJobSnapshot } from "./types";
 
@@ -147,16 +148,22 @@ function mountBar(status: SyncJobSnapshot["status"] = "waiting_approval") {
   );
 }
 
+// Round 8, item 10-A: normal allocation/publication premises a working
+// shared lock manager; the environment provides one explicitly.
+beforeEach(() => {
+  installSerialLocks();
+});
+
 afterEach(() => {
   cleanup();
   window.localStorage.clear();
+  Reflect.deleteProperty(window.navigator, "locks");
   vi.clearAllMocks();
 });
 
-describe(
-  "U-28 conversation side: unconfirmed approval recovery and reject suppression",
-  { timeout: 30000 },
-  () => {
+describe("U-28 conversation side: unconfirmed approval recovery and reject suppression", {
+  timeout: 30000,
+}, () => {
   it("suppresses reject while unconfirmed, recovers on revisit with the same ID, then lifts suppression", async () => {
     seedRecord();
     mocks.approve.mockResolvedValue(success);

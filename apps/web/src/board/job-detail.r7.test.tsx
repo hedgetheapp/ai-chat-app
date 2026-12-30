@@ -9,7 +9,8 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { installSerialLocks } from "../test/fake-locks";
 import type { WindowContentProps } from "../windows/types";
 import { loadApprovalResolutionMeta, loadPendingBoardRefreshes } from "./approval-unconfirmed";
 import { JobDetail, useApprovalRecovery } from "./job-detail";
@@ -147,6 +148,12 @@ function failResolutionSlotWrites() {
   });
 }
 
+// Round 8, item 10-A: normal allocation premises a working shared lock
+// manager; the environment provides one explicitly.
+beforeEach(() => {
+  installSerialLocks();
+});
+
 afterEach(() => {
   cleanup();
   mocks.title.mockReset();
@@ -212,8 +219,12 @@ describe("round 7, items 9-C/11: re-settle after a directly confirmed refusal", 
     mocks.approve.mockRejectedValue(new Error("offline"));
     const approve = within(bar).getByRole("button", { name: "✓ 承認する" });
     fireEvent.click(approve);
-    // The settle failure is shown as its own notice...
-    expect(await within(bar).findByText(/確定済みの承認記録を削除できなかったため/)).toBeTruthy();
+    // Round 8, item 9-C: the settle failure is shown as its own notice
+    // naming the stage that actually failed — the recheck never
+    // reached any deletion, so the notice is the recheck-failure one,
+    // NOT the deletion-failure one...
+    expect(await within(bar).findByText(/承認結果を再確認できなかったため/)).toBeTruthy();
+    expect(within(bar).queryByText(/確定済みの承認記録を削除できなかったため/)).toBeNull();
     // ...and the directly confirmed refusal reason is still displayed.
     expect(within(bar).getByText(/条件が変わったため承認できませんでした/)).toBeTruthy();
     expect(mocks.approve).toHaveBeenCalledTimes(2);
@@ -301,8 +312,10 @@ describe("round 7, items 7-B/7-C: hook-level project backfill and debt re-trigge
     view.rerender();
     await waitFor(() => expect(recheck).toHaveBeenCalledTimes(1), { timeout: 5000 });
     // The paying GET is assumed to have failed (the debt survives in
-    // storage). A later storage notification releases the one-shot mark
-    // and the debt is re-triggered.
+    // storage). Round 8, item 7-C: a later storage notification must
+    // re-issue the direct recheck BY ITSELF — no explicit rerender is
+    // performed here (round 7's version of this test masked the defect
+    // by rerendering manually).
     const event = new Event("storage");
     Object.assign(event, {
       key: "ai-chat-app:u28:pending-board-refresh:job-test",
@@ -310,7 +323,6 @@ describe("round 7, items 7-B/7-C: hook-level project backfill and debt re-trigge
       oldValue: null,
     });
     window.dispatchEvent(event);
-    view.rerender();
     await waitFor(() => expect(recheck).toHaveBeenCalledTimes(2), { timeout: 5000 });
     expect(recheck).toHaveBeenCalledWith("p", "job-test", true);
   });

@@ -8,7 +8,8 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { installSerialLocks } from "../test/fake-locks";
 import type { WindowContentProps } from "../windows/types";
 import {
   clearUnconfirmedApproval,
@@ -128,6 +129,13 @@ function mount(
   };
   return render(<JobDetail content={content} title="試験ジョブ" />);
 }
+
+// Round 8, item 10-A: normal allocation/publication premises a working
+// shared lock manager; the environment provides one explicitly
+// (individual tests may replace it with rejecting/custom managers).
+beforeEach(() => {
+  installSerialLocks();
+});
 
 afterEach(() => {
   cleanup();
@@ -1703,20 +1711,24 @@ describe("U-28 review round 3 (items 4-A/4-B/5/7-A/7-B/8, optional A)", { timeou
     expect(stored()).toBeNull();
   });
 
-  // Item 8 (clear path): the approve API confirms success but clearing the
-  // record cannot take the lock — the success stays a success and is never
-  // shown as unconfirmed.
-  it("8: a rejected lock request on clear after success does not reclassify the success", async () => {
+  // Item 8 (clear path) + round 8, item 10-A: stubRejectingLocks rejects
+  // EVERY lock request, so this is the total-rejection condition, not
+  // the deletion-only one. The approve API confirms success directly to
+  // this screen: the success stays a success and is never shown as
+  // unconfirmed (item 8). But no causal seq can be allocated, so the
+  // outcome is NOT published to shared storage, and the record remains
+  // for a same-ID recovery once locks recover (item 10-A takes priority
+  // for publication). Changed in round 8: previously this test expected
+  // the shared publication to succeed even under total rejection.
+  it("8/10-A: total lock rejection keeps the direct success, unpublished, with the record kept", async () => {
     seedRecord(false);
     stubRejectingLocks();
     mocks.approve.mockResolvedValue(success);
     mountWaiting();
-    // The record remains (its clear could not take the lock), so the
-    // confirmed success is announced in more than one place — the point is
-    // that it is a success everywhere and never shown as unconfirmed.
     expect((await screen.findAllByText("承認しました")).length).toBeGreaterThan(0);
     expect(screen.queryByText(/承認結果を確認できませんでした/)).toBeNull();
-    expect(loadApprovalResolution("job-test")?.resolution).toBe("success");
+    expect(loadApprovalResolution("job-test")).toBeNull();
+    expect(stored()?.operation_id).toBe("op-seeded");
   });
 
   // Optional A: this screen's own confirmed success is applied once — the
@@ -2171,10 +2183,18 @@ describe("U-28 review round 5 (items 4-A/4-B/5/7-C/8/9)", { timeout: 30000 }, ()
     expect(screen.queryByText(/最新の状態を表示しています/)).toBeNull();
   });
 
-  // 8: the refusal is confirmed but its record clear fails on the lock.
-  // After the lock recovers, re-tapping the (enabled) approve button
-  // retries the clear and actually starts a fresh approval: a second
-  // POST goes out carrying a NEW operation_id.
+  // 8 + round 8, item 10-A: under TOTAL lock rejection the refusal is
+  // confirmed directly, but it cannot be published and the record clear
+  // cannot run either — the record survives unpublished. After the lock
+  // manager recovers (a working manager is installed again — deleting
+  // the property would model "no Web Locks", which round 8 treats as
+  // allocation failure, not recovery), re-tapping first re-confirms the
+  // SAME operation_id (publishing + clearing it, per the round-8
+  // recovery expectation) and only then starts a fresh approval with a
+  // NEW operation_id. Changed in round 8: previously the refusal was
+  // published even under total rejection (local fallback), so the
+  // re-tap needed no same-ID re-confirmation and the fresh POST was
+  // call #2; it is now call #3.
   it("8: re-tapping after a failed clear retries the clear and sends a fresh operation_id", async () => {
     seedRecordRaw({
       operation_id: "op-1",
@@ -2191,17 +2211,20 @@ describe("U-28 review round 5 (items 4-A/4-B/5/7-C/8/9)", { timeout: 30000 }, ()
     expect(await within(bar).findByText(/条件が変わったため承認できませんでした/)).toBeTruthy();
     expect(stored()?.operation_id).toBe("op-1");
     expect(mocks.approve).toHaveBeenCalledTimes(1);
-    // The lock recovers and the user re-taps the enabled button.
-    Reflect.deleteProperty(window.navigator, "locks");
+    // The lock manager recovers and the user re-taps the enabled button.
+    installSerialLocks();
     mocks.approve.mockResolvedValue(success);
     const button = within(bar).getByRole("button", {
       name: "✓ 承認する",
     }) as HTMLButtonElement;
     expect(button.disabled).toBe(false);
     fireEvent.click(button);
-    await waitFor(() => expect(mocks.approve).toHaveBeenCalledTimes(2), { timeout: 5000 });
-    const secondId = (mocks.approve.mock.calls[1]?.[1] as { operationId: string }).operationId;
-    expect(secondId).not.toBe("op-1");
+    await waitFor(() => expect(mocks.approve).toHaveBeenCalledTimes(3), { timeout: 5000 });
+    // Call #2 is the same-ID re-confirmation of the settled refusal…
+    expect((mocks.approve.mock.calls[1]?.[1] as { operationId: string }).operationId).toBe("op-1");
+    // …and call #3 is the fresh approval carrying a NEW operation_id.
+    const freshId = (mocks.approve.mock.calls[2]?.[1] as { operationId: string }).operationId;
+    expect(freshId).not.toBe("op-1");
     expect(await screen.findByText("承認しました")).toBeTruthy();
     expect(stored()).toBeNull();
   });
@@ -2495,10 +2518,7 @@ describe("U-28 review round 6 (items 4-A/4-B/5/7-B/9-B/9-C)", { timeout: 30000 }
           project_id: "p",
         });
         window.localStorage.setItem("ai-chat-app:u28:approval-resolution:job-test", row);
-        window.localStorage.setItem(
-          "ai-chat-app:u28:approval-resolution-entry:job-test:op-2",
-          row,
-        );
+        window.localStorage.setItem("ai-chat-app:u28:approval-resolution-entry:job-test:op-2", row);
       }
       return result;
     });
@@ -2540,7 +2560,9 @@ describe("U-28 review round 6 (items 4-A/4-B/5/7-B/9-B/9-C)", { timeout: 30000 }
     });
     mocks.read.mockResolvedValue(fixture("cancelled", true, { job: { result_message_id: "r" } }));
     mountRaw();
-    expect(await screen.findByText(/承認対象が変わっていたため、承認は成立していません/)).toBeTruthy();
+    expect(
+      await screen.findByText(/承認対象が変わっていたため、承認は成立していません/),
+    ).toBeTruthy();
   });
 
   // 7-B: an old-format record (no project_id) is resolved by this

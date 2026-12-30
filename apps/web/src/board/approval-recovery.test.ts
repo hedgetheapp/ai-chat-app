@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { installSerialLocks } from "../test/fake-locks";
 import { resolveUnconfirmedApproval } from "./approval-recovery";
 import {
   clearUnconfirmedApproval,
@@ -36,42 +37,51 @@ function rejectLocks() {
   });
 }
 
+// Round 8, item 10-A: normal allocation/publication premises a working
+// shared lock manager; the environment provides one explicitly.
+beforeEach(() => {
+  installSerialLocks();
+});
+
 afterEach(() => {
   window.localStorage.clear();
   Reflect.deleteProperty(window.navigator, "locks");
   vi.clearAllMocks();
 });
 
-// Review item 8: a Web Locks failure while clearing the record (after the
-// approve API has already confirmed an outcome) must not reclassify that
-// outcome as unconfirmed. The approve call and the terminal bookkeeping
-// are separate failure domains.
-describe("resolveUnconfirmedApproval with Web Locks rejection on cleanup", () => {
-  it("keeps a confirmed success a success when the record clear cannot take the lock", async () => {
+// Review item 8 + round 8, item 10-A: the failure domains are split.
+// - When only the record CLEAR (deletion) cannot take its lock, an
+//   already-published confirmed outcome stays shared (covered elsewhere).
+// - When the lock manager rejects EVERYTHING (this describe), no causal
+//   seq can be allocated, so publication itself fails: nothing is
+//   shared and the counter does not move. The directly confirmed server
+//   result is STILL the return value (never reclassified as
+//   unconfirmed), and the record stays for a same-ID recovery once the
+//   lock manager recovers (see the round-8 recovery test file).
+describe("resolveUnconfirmedApproval with total Web Locks rejection", () => {
+  it("keeps a confirmed success a success, unpublished, with the record kept", async () => {
     await saveUnconfirmedApproval(rec);
     rejectLocks();
     mocks.approve.mockResolvedValue({ status: "completed", successor_job_id: "job-next" });
     await expect(resolveUnconfirmedApproval(rec)).resolves.toBe("success");
-    // The confirmed outcome is still shared; only the record cleanup was
-    // left undone (the record stays for a later resend).
-    expect(loadApprovalResolution("job-1")).toEqual({
-      job_id: "job-1",
-      operation_id: "op-1",
-      resolution: "success",
-      at: expect.any(Number),
-    });
+    // Changed in round 8 (item 10-A): under total rejection the outcome
+    // can no longer be PUBLISHED (no monotonic seq is available), so
+    // shared storage stays empty; the direct result and the record are
+    // what survive.
+    expect(loadApprovalResolution("job-1")).toBeNull();
     expect(loadUnconfirmedApproval("job-1")?.operation_id).toBe("op-1");
   });
 
-  it("keeps a definitive refusal a refusal when the record clear cannot take the lock", async () => {
+  it("keeps a definitive refusal a refusal, unpublished, with the record kept", async () => {
     await saveUnconfirmedApproval(rec);
     rejectLocks();
     mocks.approve.mockRejectedValue(refusal("acceptance_conditions_changed"));
     await expect(resolveUnconfirmedApproval(rec)).resolves.toBe("refusal");
-    expect(loadApprovalResolution("job-1")?.resolution).toBe("refusal");
+    expect(loadApprovalResolution("job-1")).toBeNull();
+    expect(loadUnconfirmedApproval("job-1")?.operation_id).toBe("op-1");
   });
 
-  it("keeps a confirmed invalid_state ending when the record clear cannot take the lock", async () => {
+  it("keeps a confirmed invalid_state ending, unpublished, with the record kept", async () => {
     await saveUnconfirmedApproval(rec);
     rejectLocks();
     mocks.approve.mockRejectedValue(refusal("invalid_state"));
@@ -80,10 +90,11 @@ describe("resolveUnconfirmedApproval with Web Locks rejection on cleanup", () =>
       target: { state: "explicit_null" },
     });
     await expect(resolveUnconfirmedApproval(rec)).resolves.toBe("invalid_state");
-    expect(loadApprovalResolution("job-1")?.resolution).toBe("invalid_state");
+    expect(loadApprovalResolution("job-1")).toBeNull();
+    expect(loadUnconfirmedApproval("job-1")?.operation_id).toBe("op-1");
   });
 
-  it("keeps a confirmed target_changed ending when the record clear cannot take the lock", async () => {
+  it("keeps a confirmed target_changed ending, unpublished, with the record kept", async () => {
     await saveUnconfirmedApproval(rec);
     rejectLocks();
     mocks.approve.mockRejectedValue(refusal("approval_target_changed"));
@@ -92,7 +103,8 @@ describe("resolveUnconfirmedApproval with Web Locks rejection on cleanup", () =>
       target: { state: "explicit_null" },
     });
     await expect(resolveUnconfirmedApproval(rec)).resolves.toBe("target_changed");
-    expect(loadApprovalResolution("job-1")?.resolution).toBe("target_changed");
+    expect(loadApprovalResolution("job-1")).toBeNull();
+    expect(loadUnconfirmedApproval("job-1")?.operation_id).toBe("op-1");
   });
 });
 

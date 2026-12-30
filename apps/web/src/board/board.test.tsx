@@ -2,7 +2,8 @@ import * as shared from "@ai-chat-app/shared";
 import { flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup as html } from "react-dom/server";
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { installSerialLocks } from "../test/fake-locks";
 import type { ConversationDetail } from "../conversation/types";
 import type { OutboxEntry } from "../lib/outbox/types";
 import { blockedQueue, confirmEmptyTail } from "./api";
@@ -10,6 +11,7 @@ import {
   loadPendingBoardRefreshes,
   saveApprovalResolution,
   savePendingBoardRefresh,
+  saveUnconfirmedApproval,
 } from "./approval-unconfirmed";
 import { BoardView, Commander, localStatusLabel } from "./board-view";
 import { Consumption, representative } from "./job-detail";
@@ -209,11 +211,19 @@ const detail = {
   successor_jobs: [],
 };
 
+// Round 8, item 10-A: normal allocation (board debts, resolutions)
+// premises a working shared lock manager; the environment provides one
+// explicitly.
+beforeEach(() => {
+  installSerialLocks();
+});
+
 afterEach(() => {
   localEntries = [];
   vi.useRealTimers();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
+  Reflect.deleteProperty(window.navigator, "locks");
 });
 
 function first() {
@@ -1940,6 +1950,72 @@ it("pays a persisted U-28 board refresh debt for a displayed job (review item 7)
   }
 });
 
+it("round8 7-C: a different project's board load never discharges this project's debt", {
+  timeout: 30000,
+}, async () => {
+  window.localStorage.clear();
+  // Project Q's board: same shape as P's, but job "j" is not on it and
+  // nothing is left unloaded in its awaiting_action group.
+  const qBoard = JSON.parse(JSON.stringify(board)) as typeof board;
+  qBoard.project = { ...project, id: "q" };
+  for (const col of qBoard.columns) {
+    for (const group of Object.values(col.groups)) {
+      group.cards = group.cards.filter((c) => c.card_key !== "j");
+      group.total_count = group.cards.length;
+      group.omitted_count = 0;
+      group.has_more = false;
+      group.next_cursor = null;
+    }
+  }
+  let failP = false;
+  const request = vi.fn(async (path: string) => {
+    const url = String(path);
+    if (url.includes("/projects/q/")) return Response.json(qBoard);
+    if (url.endsWith("/board")) {
+      if (failP) throw new Error("offline");
+      return Response.json(board);
+    }
+    return Response.json({ conversations: [], assignments: [], members: [] });
+  });
+  vi.stubGlobal("fetch", request);
+  const pStore = new BoardStore("p");
+  const stopP = pStore.start();
+  try {
+    await vi.waitFor(() => expect(pStore.snapshot().data).not.toBeNull());
+    // Job j's success is confirmed with the project known (p), but the
+    // paying board refresh FAILS, so the persisted debt survives.
+    failP = true;
+    await savePendingBoardRefresh("j");
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expect(loadPendingBoardRefreshes().map((d) => d.job_id)).toContain("j");
+    // The user opens project Q's board; its first GET succeeds. That
+    // load does not reflect P's approval result, so it must not
+    // discharge P's debt (round 7 discharged it here, because the
+    // covered check ran before the project check).
+    const qStore = new BoardStore("q");
+    const stopQ = qStore.start();
+    try {
+      await vi.waitFor(() => expect(qStore.snapshot().data).not.toBeNull());
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(loadPendingBoardRefreshes().map((d) => d.job_id)).toContain("j");
+      // A later notification for an unrelated job must not let Q's
+      // already-landed load discharge the debt either.
+      await saveUnconfirmedApproval({
+        job_id: "unrelated-job",
+        operation_id: "op-unrelated",
+        approval_source: "job_detail",
+      });
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(loadPendingBoardRefreshes().map((d) => d.job_id)).toContain("j");
+    } finally {
+      stopQ();
+    }
+  } finally {
+    stopP();
+    window.localStorage.clear();
+  }
+});
+
 it("round4 7-A: a board load started before a success does not discharge its debt on arrival", {
   timeout: 30000,
 }, async () => {
@@ -2249,8 +2325,7 @@ it("round6 7-A/7-C: an in-flight load does not pay a debt, and a failed refresh 
     await savePendingBoardRefresh("other-job-2");
     await vi.waitFor(() => expect(boardCalls).toBe(3), { timeout: 10000 });
     await vi.waitFor(
-      () =>
-        expect(loadPendingBoardRefreshes().map((debt) => debt.job_id)).not.toContain("j"),
+      () => expect(loadPendingBoardRefreshes().map((debt) => debt.job_id)).not.toContain("j"),
       { timeout: 10000 },
     );
   } finally {
@@ -2371,9 +2446,7 @@ it("round7 7-C: a debt for an unloaded card triggers a refresh, retries after fa
     // The covering load landed: the debt is discharged on landing.
     await vi.waitFor(
       () =>
-        expect(loadPendingBoardRefreshes().map((debt) => debt.job_id)).not.toContain(
-          "j-unloaded",
-        ),
+        expect(loadPendingBoardRefreshes().map((debt) => debt.job_id)).not.toContain("j-unloaded"),
       { timeout: 10000 },
     );
   } finally {

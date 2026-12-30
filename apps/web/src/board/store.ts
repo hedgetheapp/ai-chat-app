@@ -692,6 +692,21 @@ export class BoardStore {
       // an in-flight or failed load discharges nothing (round 6, 7-A).
       // Debts written before seq existed fall back to the start-time
       // comparison against that same landed load.
+      // Round 8, item 7-C: the connection/project check comes FIRST,
+      // before any discharge. A load of a DIFFERENT project (Q) never
+      // covers project P's debt — it does not reflect P's approval
+      // result — so it must neither discharge the debt nor be treated
+      // as its payment, however its start order compares. (Round 7 put
+      // the covered check first, and a Q load landing after P's debt
+      // was created silently erased it.)
+      if (!jobs.has(debt.job_id) && !arrival) {
+        const addressed = loadAllApprovalResolutions().find((r) => r.job_id === debt.job_id);
+        if (addressed?.project_id) {
+          if (addressed.project_id !== this.project) continue;
+        } else if (!hasUnloaded) {
+          continue;
+        }
+      }
       const covered =
         debt.seq !== undefined
           ? (arrival ? (arrival.startedOrder ?? 0) : this.coveredOrder) >= debt.seq
@@ -712,15 +727,7 @@ export class BoardStore {
       // board's loads: the connection is either a shared resolution
       // addressed to this board's project, or unloaded board content
       // the job may sit on. A debt provably addressed to a DIFFERENT
-      // project is always skipped.
-      if (!jobs.has(debt.job_id)) {
-        const addressed = loadAllApprovalResolutions().find((r) => r.job_id === debt.job_id);
-        if (addressed?.project_id) {
-          if (addressed.project_id !== this.project) continue;
-        } else if (!hasUnloaded) {
-          continue;
-        }
-      }
+      // project is always skipped (checked above, before discharge).
       if (!this.triggeredDebts.has(key)) {
         this.triggeredDebts.set(key, this.loadsStarted);
         needed = true;

@@ -66,17 +66,18 @@ const ORDER_SEQ_KEY = "ai-chat-app:u28:order-seq";
 // Review round 6, item 10: the read → increment → write of this counter
 // must itself be atomic across tabs. A per-job lock cannot serialize it
 // (different jobs allocate concurrently), so EVERY allocation goes
-// through one global lock (the Web Locks API where available, a
-// module-level FIFO chain otherwise) and the read-modify-write inside
-// the lock is a single synchronous step that never yields. The counter
-// therefore never moves backwards, whatever order tabs interleave in.
-// Allocation failure (storage full/unavailable) resolves to 0, and
+// through one global Web Lock and the read-modify-write inside the lock
+// is a single synchronous step that never yields. Round 8, item 10-A:
+// when that lock cannot be taken — selective rejection, total lock
+// manager rejection, or no Web Locks at all — there is NO local-chain
+// fallback, because a per-tab chain cannot stop another tab's counter
+// write from interleaving and reversing the counter. Allocation failure
+// (lock unavailable, storage full/unavailable) resolves to 0, and
 // callers treat a 0 as "no causal order could be established": a brand
 // new record is not saved, and a resolution is reported unpublished
 // rather than falling back to wall-clock ordering (item 10-B).
 
 const SEQ_LOCK_NAME = "ai-chat-app:u28:order-seq-lock";
-const SEQ_LOCAL_KEY = "__order-seq__";
 
 export async function allocateOrderSeq(): Promise<number> {
   const attempt = (): number => {
@@ -92,43 +93,40 @@ export async function allocateOrderSeq(): Promise<number> {
       return 0;
     }
   };
+  // Review round 8, item 10-A (reviewer decision): monotonicity is
+  // guaranteed ONLY under the cross-tab Web Lock. The module-level FIFO
+  // chain serializes just this tab, and a synchronous read-modify-write
+  // can still interleave with another tab's, letting the counter move
+  // backwards. That holds when the counter's lock request alone is
+  // rejected, when EVERY request is rejected, and when Web Locks is not
+  // provided at all — none of these proves that no other tab is racing.
+  // All of them are therefore allocation FAILURE (0): callers refuse the
+  // save/publication (keeping any unconfirmed record for a same-ID
+  // recovery once locks recover) instead of degrading to an unguaranteed
+  // order. A directly confirmed server result is never reclassified by
+  // this failure — the recovery layer keeps returning it and keeps the
+  // record (round 8, item 10-A / item 8 separation).
   const locks = webLocks();
-  if (locks) {
+  if (!locks) return 0;
+  try {
+    return (await locks.request(SEQ_LOCK_NAME, attempt)) as number;
+  } catch {
+    let managerAlive = false;
+    try {
+      await locks.request(`${SEQ_LOCK_NAME}:probe`, () => true);
+      managerAlive = true;
+    } catch {
+      managerAlive = false;
+    }
+    if (!managerAlive) return 0;
+    // One retry: a transient rejection must not fail a save that a
+    // working manager can still serialize.
     try {
       return (await locks.request(SEQ_LOCK_NAME, attempt)) as number;
     } catch {
-      // Review round 7, item 10-A: when the lock manager itself works
-      // but THIS counter's lock request is rejected, cross-tab mutual
-      // exclusion for the counter could not be obtained. The module-level
-      // FIFO chain serializes only this tab, and a synchronous
-      // read-modify-write can still interleave with another tab's,
-      // letting the counter move backwards (reproduced). Monotonicity
-      // cannot be guaranteed, so this is an allocation FAILURE (0):
-      // callers refuse the save/publication instead of degrading to an
-      // unguaranteed order. The probe distinguishes that case from the
-      // lock manager being unavailable as a whole (every request
-      // rejected — the degraded mode closed item 8 is built on, where
-      // the local chain remains the only serialization that exists):
-      // only the selective rejection fails the allocation.
-      let managerAlive = false;
-      try {
-        await locks.request(`${SEQ_LOCK_NAME}:probe`, () => true);
-        managerAlive = true;
-      } catch {
-        managerAlive = false;
-      }
-      if (managerAlive) {
-        // One retry: a transient rejection must not fail a save that a
-        // working manager can still serialize.
-        try {
-          return (await locks.request(SEQ_LOCK_NAME, attempt)) as number;
-        } catch {
-          return 0;
-        }
-      }
+      return 0;
     }
   }
-  return withLocalLock(SEQ_LOCAL_KEY, attempt);
 }
 
 export function currentOrderSeq(): number {
@@ -329,6 +327,16 @@ export async function withUnconfirmedApprovalLockOrLocal<T>(
  */
 export async function saveUnconfirmedApprovalStamped(
   record: UnconfirmedApproval,
+  options?: {
+    // Review round 8, item 11: invoked INSIDE the per-job lock, after
+    // every asynchronous wait (lock acquisition and seq allocation) has
+    // completed and immediately before the record is written. Returning
+    // false aborts the write: the caller's precondition (e.g. the
+    // approval eligibility verified at tap time) no longer holds, so
+    // the record must not be persisted — and therefore never sent.
+    preWriteGuard?: () => boolean;
+    onGuardFailed?: () => void;
+  },
 ): Promise<UnconfirmedApproval | null> {
   const store = storage();
   if (!store) return null;
@@ -360,6 +368,13 @@ export async function saveUnconfirmedApprovalStamped(
         saved_at: existing?.saved_at ?? record.saved_at ?? Date.now(),
         ...(seq !== undefined ? { seq } : {}),
       };
+      // Item 11 (round 8): the last-moment guard runs here — after the
+      // lock and the allocation have both completed, at the exact point
+      // where the record is about to be persisted.
+      if (options?.preWriteGuard && !options.preWriteGuard()) {
+        options.onGuardFailed?.();
+        return null;
+      }
       try {
         store.setItem(keyFor(record.job_id), JSON.stringify(out));
       } catch {
@@ -468,6 +483,12 @@ export type ApprovalResolutionMeta = {
   // outcome) on a pending entry; only the completed publication — the
   // entry rewritten without this flag once the slot is stored — counts.
   pending?: boolean;
+  // Review round 8, item 4-B: ownership token of the ONE publication
+  // attempt that wrote this entry. Entry seqs are reused across
+  // re-publications of the same operation, so seq alone cannot tell a
+  // rollback "this pending entry is still mine" from "another tab's
+  // publication has since taken over this entry". The token can.
+  pub_token?: string;
 };
 
 function parseResolutionRow(
@@ -502,6 +523,7 @@ function parseResolutionRow(
   if (typeof row.project_id === "string" && row.project_id.length > 0)
     meta.project_id = row.project_id;
   if (row.pending === true) meta.pending = true;
+  if (typeof row.pub_token === "string" && row.pub_token.length > 0) meta.pub_token = row.pub_token;
   return { resolution, meta };
 }
 
@@ -641,7 +663,7 @@ export async function saveApprovalResolution(
       operation_id: operationId,
       resolution,
       record_seq: meta?.recordSeq ?? (held?.operation_id === operationId ? (held.seq ?? 0) : 0),
-      ...(meta?.projectId ?? (held?.operation_id === operationId ? held.project_id : undefined)
+      ...((meta?.projectId ?? (held?.operation_id === operationId ? held.project_id : undefined))
         ? {
             project_id:
               meta?.projectId ?? (held?.operation_id === operationId ? held.project_id : undefined),
@@ -658,10 +680,37 @@ export async function saveApprovalResolution(
     // than a later operation that resolved in between, inverting the
     // superseding judgement.
     const priorEntry = readResolutionRow(entryKeyFor(jobId, operationId), jobId);
-    const entrySeq =
+    const allocatedEntrySeq =
       priorEntry && priorEntry.meta.seq > 0 ? priorEntry.meta.seq : await allocateOrderSeq();
     const slotSeq = await allocateOrderSeq();
-    if (entrySeq === 0 || slotSeq === 0) return "failed";
+    if (slotSeq === 0 || allocatedEntrySeq === 0) return "failed";
+    // Review round 8, item 9-B: the entry landscape may have changed
+    // while this publication waited for its seq allocations — another
+    // tab can publish THIS operation in between. Re-read the entry NOW,
+    // after allocation: a confirmed entry for this operation is already
+    // the durable result, so this delayed publication must neither
+    // re-stamp it with a newer seq (inverting the new/old judgement
+    // against operations resolved in between) nor overwrite the slot.
+    const freshEntry = readResolutionRow(entryKeyFor(jobId, operationId), jobId);
+    if (freshEntry && !freshEntry.meta.pending) {
+      return freshEntry.resolution.resolution === resolution ? "published" : "superseded";
+    }
+    const entrySeq =
+      freshEntry && freshEntry.meta.seq > 0
+        ? freshEntry.meta.seq
+        : priorEntry && priorEntry.meta.seq > 0
+          ? priorEntry.meta.seq
+          : allocatedEntrySeq;
+    if (entrySeq === 0) return "failed";
+    // Ownership token for THIS publication attempt (round 8, item 4-B):
+    // the rollback below may remove the pending entry only while it
+    // still carries this token — a seq match alone cannot distinguish
+    // this attempt's entry from another tab's later publication of the
+    // same operation, whose confirmed entry must never be deleted.
+    const pubToken =
+      typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+        ? crypto.randomUUID()
+        : `pub-${Date.now()}-${Math.random().toString(36).slice(2)}`;
     // The per-operation entry is written FIRST (round 6, item 4-B), but
     // as PENDING (round 7, item 4-B): until the shared slot below is
     // stored and the entry is rewritten in confirmed form, no reader
@@ -674,7 +723,13 @@ export async function saveApprovalResolution(
     try {
       store.setItem(
         entryKeyFor(jobId, operationId),
-        JSON.stringify({ ...base, at: Date.now(), seq: entrySeq, pending: true }),
+        JSON.stringify({
+          ...base,
+          at: Date.now(),
+          seq: entrySeq,
+          pending: true,
+          pub_token: pubToken,
+        }),
       );
     } catch {
       return "failed";
@@ -688,31 +743,39 @@ export async function saveApprovalResolution(
       // The publication is all-or-nothing: roll the entry back so a
       // failed publication leaves no readable trace of the result
       // anywhere (the caller keeps the record, and the previous shared
-      // state stays exactly as it was). Round 7, item 4-B: the rollback
-      // removes the entry ONLY while it is still this publication's
-      // pending entry — if another tab completed the same operation's
-      // publication in the meantime, its confirmed entry must survive.
+      // state stays exactly as it was). Round 8, item 4-B: the rollback
+      // removes the entry ONLY while it is still THIS attempt's pending
+      // entry (same ownership token) — if another tab completed the
+      // same operation's publication in the meantime, its confirmed
+      // entry must survive, even in the check→delete window.
       try {
         const nowEntry = readResolutionRow(entryKeyFor(jobId, operationId), jobId);
-        if (nowEntry?.meta.pending && nowEntry.meta.seq === entrySeq)
+        if (
+          nowEntry?.meta.pending &&
+          nowEntry.meta.seq === entrySeq &&
+          nowEntry.meta.pub_token === pubToken
+        )
           store.removeItem(entryKeyFor(jobId, operationId));
       } catch {
         // Best effort: a stranded pending entry is invisible to readers.
       }
       return "failed";
     }
-    // The slot is stored: the publication is complete. Rewrite the entry
-    // in confirmed form (same seq). A failure here is not fatal — the
-    // slot itself is a confirmed copy for this operation and readers
-    // consult it — but the pending entry stays invisible until a later
-    // re-publication confirms it.
+    // The slot is stored. Rewrite the entry in confirmed form (same
+    // seq, same token). Round 8, item 4-B: the FIRST publication is no
+    // exception — if this confirmed entry cannot be stored, the result
+    // is not durably recoverable per operation, so the publication is
+    // "failed" as a whole and the caller keeps the unconfirmed record
+    // for a same-ID re-confirmation instead of dropping it on the
+    // strength of the slot alone.
     try {
       store.setItem(
         entryKeyFor(jobId, operationId),
-        JSON.stringify({ ...base, at: Date.now(), seq: entrySeq }),
+        JSON.stringify({ ...base, at: Date.now(), seq: entrySeq, pub_token: pubToken }),
       );
     } catch {
-      // Slot remains authoritative for this operation (see above).
+      changed = true;
+      return "failed";
     }
     changed = true;
     return "published";
@@ -751,14 +814,21 @@ export function loadApprovalResolution(jobId: string): SavedApprovalResolution |
 export function loadApprovalResolutionMeta(jobId: string): ApprovalResolutionMeta | null {
   const parsed = readResolutionRow(`${RESOLUTION_KEY_PREFIX}${jobId}`, jobId);
   const newest = newestResolutionEntry(jobId);
-  if (newest && newest.record_seq > 0) {
+  if (newest) {
     if (!parsed) return newest;
-    if (
-      parsed.resolution.operation_id !== newest.operation_id &&
-      parsed.meta.record_seq < newest.record_seq
-    )
-      return newest;
-    if (parsed.resolution.operation_id === newest.operation_id) return newest;
+    if (parsed.resolution.operation_id === newest.operation_id) {
+      // Same operation, two copies. The per-operation entry is the
+      // copy a project backfill may have reached when the slot copy
+      // could not be written (round 8, item 7-B: old-format records
+      // with record_seq 0 included — the record_seq gate used to hide
+      // an entry-only backfill entirely). Adopt the entry, filling any
+      // field it lacks from the slot copy of the SAME operation.
+      return {
+        ...newest,
+        project_id: newest.project_id ?? parsed.meta.project_id,
+      };
+    }
+    if (newest.record_seq > 0 && parsed.meta.record_seq < newest.record_seq) return newest;
   }
   return parsed?.meta ?? null;
 }
@@ -811,18 +881,33 @@ export async function updateApprovalResolutionProject(
     await withUnconfirmedApprovalLockOrLocal(jobId, () => {
       const meta = loadApprovalResolutionMeta(jobId);
       if (!meta || meta.project_id) return;
-      const row = { ...meta, project_id: projectId };
-      delete row.pending;
-      try {
-        store.setItem(entryKeyFor(jobId, meta.operation_id), JSON.stringify(row));
-        changed = true;
-      } catch {
-        // Keep the slot update attempt below; either copy carries it.
+      // Round 8, item 7-B: backfill EACH copy from its own stored row,
+      // preserving that copy's original order stamps (seq/record_seq).
+      // Writing one merged row into both copies used to rewrite the
+      // entry's seq with the slot's (1→2 on old-format records),
+      // corrupting the causal order the copies are ordered by. A copy
+      // that cannot be written (quota) does not stop the other copy:
+      // readers adopt a backfill found on either copy of the same
+      // operation (loadApprovalResolutionMeta).
+      const entry = readResolutionRow(entryKeyFor(jobId, meta.operation_id), jobId);
+      if (entry && !entry.meta.project_id) {
+        try {
+          store.setItem(
+            entryKeyFor(jobId, meta.operation_id),
+            JSON.stringify({ ...entry.meta, project_id: projectId }),
+          );
+          changed = true;
+        } catch {
+          // Keep the slot update attempt below; either copy carries it.
+        }
       }
       const slot = readResolutionRow(`${RESOLUTION_KEY_PREFIX}${jobId}`, jobId);
-      if (slot && slot.resolution.operation_id === meta.operation_id) {
+      if (slot && slot.resolution.operation_id === meta.operation_id && !slot.meta.project_id) {
         try {
-          store.setItem(`${RESOLUTION_KEY_PREFIX}${jobId}`, JSON.stringify(row));
+          store.setItem(
+            `${RESOLUTION_KEY_PREFIX}${jobId}`,
+            JSON.stringify({ ...slot.meta, project_id: projectId }),
+          );
           changed = true;
         } catch {
           // The entry copy above may still have been updated.
@@ -925,10 +1010,40 @@ export function loadConfirmedResolutionFor(
   return shared && shared.operation_id === operationId ? shared : null;
 }
 
+// ---------------------------------------------------------------------------
+// Direct confirmations held by THIS tab (review round 8, item 10-A
+// regression): when publication of a confirmed result fails — e.g. the
+// shared counter's lock is rejected, so no seq can be allocated — the
+// record stays in storage for a same-ID recovery, and shared storage
+// cannot prove the outcome. But a screen in this tab that received the
+// server's terminal result DIRECTLY (the recovery layer below) has
+// confirmed it: suppressions for that exact operation (e.g. the
+// conversation reject) must lift, exactly as they do for a shared
+// confirmation. The registry is keyed by job+operation, so an operation
+// that is still unconfirmed anywhere — including another operation of
+// the same job — keeps its suppression untouched.
+const directlyConfirmed = new Map<string, ApprovalResolutionKind>();
+
+export function noteDirectlyConfirmedResolution(
+  jobId: string,
+  operationId: string,
+  resolution: ApprovalResolutionKind,
+): void {
+  directlyConfirmed.set(`${jobId}:${operationId}`, resolution);
+}
+
+export function loadDirectlyConfirmedResolution(
+  jobId: string,
+  operationId: string,
+): ApprovalResolutionKind | null {
+  return directlyConfirmed.get(`${jobId}:${operationId}`) ?? null;
+}
+
 /** True while a record exists whose outcome is not yet confirmed anywhere. */
 export function hasUnresolvedApproval(jobId: string): boolean {
   const record = loadUnconfirmedApproval(jobId);
   if (!record) return false;
+  if (loadDirectlyConfirmedResolution(jobId, record.operation_id) !== null) return false;
   return loadConfirmedResolutionFor(jobId, record.operation_id) === null;
 }
 

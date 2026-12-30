@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { installSerialLocks } from "../test/fake-locks";
 import {
   allocateOrderSeq,
   clearPendingBoardRefresh,
@@ -23,6 +24,13 @@ const record = (operationId: string): UnconfirmedApproval => ({
   job_id: "job-1",
   operation_id: operationId,
   approval_source: "job_detail",
+});
+
+// Round 8, item 10-A: normal allocation/publication premises a working
+// shared lock manager, so the test environment provides one explicitly
+// (individual tests may replace it with rejecting/custom managers).
+beforeEach(() => {
+  installSerialLocks();
 });
 
 afterEach(() => {
@@ -309,10 +317,13 @@ describe("review round 5: causal ordering under lock degradation and clock rollb
       configurable: true,
       value: { request: vi.fn().mockRejectedValue(error) },
     });
-    // The degraded publish of the older operation's refusal proceeds
-    // under the local lock (availability for the confirmed outcome
-    // itself), yet the newer success remains what readers adopt.
-    await saveApprovalResolution("job-1", "op-1", "refusal");
+    // Round 8, item 10-A: with every lock request rejected, the older
+    // operation's publish no longer proceeds under a local-only lock —
+    // it is refused ("superseded" by the newer operation's shared
+    // result, before any allocation is even attempted) — and the newer
+    // success remains what readers adopt.
+    await expect(saveApprovalResolution("job-1", "op-1", "refusal")).resolves.toBe("superseded");
+    expect(loadConfirmedResolutionFor("job-1", "op-1")).toBeNull();
     expect(loadConfirmedResolutionFor("job-1", "op-2")?.resolution).toBe("success");
     expect(loadApprovalResolution("job-1")).toMatchObject({
       operation_id: "op-2",
@@ -336,9 +347,10 @@ describe("review round 5: causal ordering under lock degradation and clock rollb
     // resolution supersedes a late op-1 outcome by record order alone.
     await saveApprovalResolution("job-1", "op-2", "success");
     await clearUnconfirmedApproval("job-1", "op-2");
-    expect(
-      supersedingResolution("job-1", "op-1", first?.seq, first?.saved_at),
-    ).toMatchObject({ operation_id: "op-2", resolution: "success" });
+    expect(supersedingResolution("job-1", "op-1", first?.seq, first?.saved_at)).toMatchObject({
+      operation_id: "op-2",
+      resolution: "success",
+    });
   });
 
   it("9: records carry a monotonic seq that never goes backwards", async () => {
@@ -485,9 +497,10 @@ describe("review round 6: shared counter atomicity, publication durability, lega
       const meta = loadApprovalResolutionMeta("job-1");
       expect(meta?.operation_id).toBe("op-2");
       expect(meta?.at).toBeLessThan(nowMs + 60_000);
-      expect(
-        supersedingResolution("job-1", "op-1", undefined, nowMs + 60_000),
-      ).toMatchObject({ operation_id: "op-2", resolution: "success" });
+      expect(supersedingResolution("job-1", "op-1", undefined, nowMs + 60_000)).toMatchObject({
+        operation_id: "op-2",
+        resolution: "success",
+      });
     } finally {
       dateSpy.mockRestore();
     }
