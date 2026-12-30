@@ -1,3 +1,4 @@
+import { CircleAlert } from "lucide-react";
 import type { HTMLAttributes } from "react";
 import { cn } from "../../lib/utils";
 
@@ -65,22 +66,13 @@ export function StateBadge({ state, label, className, style, ...props }: StateBa
       {...props}
     >
       {state === "failed" ? (
-        <svg
+        <CircleAlert
           aria-hidden="true"
-          viewBox="0 0 16 16"
-          width="12"
-          height="12"
-          fill="none"
-          stroke="currentColor"
-          strokeWidth="1.5"
-          strokeLinecap="round"
-          strokeLinejoin="round"
+          size={12}
+          strokeWidth={1.75}
+          color="currentColor"
           className="size-3 shrink-0"
-        >
-          <circle cx="8" cy="8" r="6.5" />
-          <path d="M8 4.75v3.75" />
-          <circle cx="8" cy="11.25" r="0.5" fill="currentColor" stroke="none" />
-        </svg>
+        />
       ) : null}
       {label}
     </span>

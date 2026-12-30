@@ -88,7 +88,6 @@ function Host({ scope, choices }: { scope: NoteScope; choices: Map<string, strin
           <CompanionNotes
             scope={scope}
             choices={choices}
-            onOpenCreateArea={() => {}}
             incoming={incoming}
             ready={(t) => move((p) => (p && p.t === t && !p.adopted ? { ...p, adopted: true } : p))}
             consume={() => move(null)}

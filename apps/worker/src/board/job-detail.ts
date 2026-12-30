@@ -233,34 +233,35 @@ export function registerJobDetailRoutes(
     const nowMs = now();
     const nowIso = new Date(nowMs).toISOString();
 
-    const [
-      memberRow,
-      conversationRow,
-      relatedTasksRes,
-      arrivalRes,
-      predecessorRow,
-      successorsRes,
-      resultMsgRow,
-      approvalAuditRow,
-    ] = await Promise.all([
-      db
-        .prepare("SELECT name FROM ai_members WHERE id = ?")
-        .bind(job.target_member_id)
-        .first<{ name: string }>(),
+    // 8本の読み取りクエリを db.batch() の1往復に統合する（意味論不変のリファクタ）。
+    // 条件付きクエリ（predecessor / resultMsg）は存在する時だけ batch に含め、
+    // 位置はインデックス変数で対応付ける（board/routes.ts の extraQueries と同じ方式）。
+    // .first() 相当は results[0] ?? null、.all() 相当は results そのもので取り出す。
+    const detailQueries: D1PreparedStatement[] = [];
+    const memberIdx = detailQueries.length;
+    detailQueries.push(
+      db.prepare("SELECT name FROM ai_members WHERE id = ?").bind(job.target_member_id),
+    );
+    const conversationIdx = detailQueries.length;
+    detailQueries.push(
       db
         .prepare(
           `SELECT id, scope_type, project_id, title, parent_conversation_id, root_message_id
            FROM conversations WHERE id = ?`,
         )
-        .bind(job.conversation_id)
-        .first<ConversationRow>(),
+        .bind(job.conversation_id),
+    );
+    const relatedTasksIdx = detailQueries.length;
+    detailQueries.push(
       db
         .prepare(
           `SELECT id, title, status, owner_type, owner_member_id, linked_job_id
            FROM tasks WHERE linked_job_id = ? ORDER BY created_at ASC, id ASC`,
         )
-        .bind(job.id)
-        .all<RelatedTaskRow>(),
+        .bind(job.id),
+    );
+    const arrivalIdx = detailQueries.length;
+    detailQueries.push(
       db
         .prepare(
           `SELECT id, server_seq, turn_seq, structured_actions_json, created_at
@@ -268,18 +269,23 @@ export function registerJobDetailRoutes(
            WHERE job_id = ? AND sender_type = 'system'
            ORDER BY server_seq ASC, created_at ASC, id ASC`,
         )
-        .bind(job.id)
-        .all<ArrivalMessageRow>(),
-      job.baton_source_job_id
-        ? db
-            .prepare(
-              `SELECT id, status, target_member_id, baton_source_type,
-                      baton_hop_count, baton_max_hops, created_at, updated_at
-               FROM ai_jobs WHERE id = ?`,
-            )
-            .bind(job.baton_source_job_id)
-            .first<BatonJobSummaryRow>()
-        : Promise.resolve(null),
+        .bind(job.id),
+    );
+    let predecessorIdx = -1;
+    if (job.baton_source_job_id) {
+      predecessorIdx = detailQueries.length;
+      detailQueries.push(
+        db
+          .prepare(
+            `SELECT id, status, target_member_id, baton_source_type,
+                    baton_hop_count, baton_max_hops, created_at, updated_at
+             FROM ai_jobs WHERE id = ?`,
+          )
+          .bind(job.baton_source_job_id),
+      );
+    }
+    const successorsIdx = detailQueries.length;
+    detailQueries.push(
       db
         .prepare(
           `SELECT id, status, target_member_id, baton_source_type,
@@ -287,14 +293,19 @@ export function registerJobDetailRoutes(
            FROM ai_jobs WHERE baton_source_job_id = ?
            ORDER BY created_at ASC, id ASC`,
         )
-        .bind(job.id)
-        .all<BatonJobSummaryRow>(),
-      job.result_message_id
-        ? db
-            .prepare("SELECT structured_actions_json, delivery_status FROM messages WHERE id = ?")
-            .bind(job.result_message_id)
-            .first<{ structured_actions_json: string | null; delivery_status: string }>()
-        : Promise.resolve(null),
+        .bind(job.id),
+    );
+    let resultMsgIdx = -1;
+    if (job.result_message_id) {
+      resultMsgIdx = detailQueries.length;
+      detailQueries.push(
+        db
+          .prepare("SELECT structured_actions_json, delivery_status FROM messages WHERE id = ?")
+          .bind(job.result_message_id),
+      );
+    }
+    const approvalAuditIdx = detailQueries.length;
+    detailQueries.push(
       db
         .prepare(
           `SELECT id, actor_id, trace_id, summary_json, created_at
@@ -302,9 +313,35 @@ export function registerJobDetailRoutes(
            WHERE event_type = ? AND target_type = 'ai_job' AND target_id = ?
            ORDER BY created_at DESC LIMIT 1`,
         )
-        .bind(AUDIT_EVENT_TYPES.approvalGranted, job.id)
-        .first<ApprovalAuditRow>(),
-    ]);
+        .bind(AUDIT_EVENT_TYPES.approvalGranted, job.id),
+    );
+
+    const detailRes = await db.batch(detailQueries);
+    const memberRow = (detailRes[memberIdx]?.results[0] ?? null) as { name: string } | null;
+    const conversationRow = (detailRes[conversationIdx]?.results[0] ??
+      null) as ConversationRow | null;
+    const relatedTasksRes = {
+      results: (detailRes[relatedTasksIdx]?.results ?? []) as RelatedTaskRow[],
+    };
+    const arrivalRes = {
+      results: (detailRes[arrivalIdx]?.results ?? []) as ArrivalMessageRow[],
+    };
+    const predecessorRow =
+      predecessorIdx >= 0
+        ? ((detailRes[predecessorIdx]?.results[0] ?? null) as BatonJobSummaryRow | null)
+        : null;
+    const successorsRes = {
+      results: (detailRes[successorsIdx]?.results ?? []) as BatonJobSummaryRow[],
+    };
+    const resultMsgRow =
+      resultMsgIdx >= 0
+        ? ((detailRes[resultMsgIdx]?.results[0] ?? null) as {
+            structured_actions_json: string | null;
+            delivery_status: string;
+          } | null)
+        : null;
+    const approvalAuditRow = (detailRes[approvalAuditIdx]?.results[0] ??
+      null) as ApprovalAuditRow | null;
 
     // 実行セッション情報と5段状態判定、同一セッションの actual_sec 合計（「アプリ計測」）
     let executionSessionResponse: Record<string, unknown> | null = null;

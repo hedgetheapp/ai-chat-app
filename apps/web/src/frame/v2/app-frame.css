@@ -437,3 +437,47 @@
     transition: none;
   }
 }
+
+/* M-01: only the mobile menu mounts this layer. Children fade/slide independently. */
+.v2-menu-layer {
+  --menu-duration: var(--duration-fast, 140ms);
+  --menu-easing: var(--ease-standard, cubic-bezier(0.2, 0, 0, 1));
+}
+.v2-menu-layer[data-shown="true"] {
+  --menu-duration: var(--duration-drawer-open, 200ms);
+}
+/* Logical close, not data-shown, controls hit testing (including the first frame of opening).
+   Keep both exit transitions, but let the next tap reach the underlying UI. */
+.v2-menu-layer[data-open="false"],
+.v2-menu-layer[data-open="false"] * {
+  /* biome-ignore lint/complexity/noImportantStyles: 閉じ始めのタップ透過は、背後のあらゆる要素指定に優先させる必要がある */
+  pointer-events: none !important;
+}
+.v2-menu-scrim {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  background-color: rgba(31, 31, 31, 0.32);
+  opacity: 0;
+  transition: opacity var(--menu-duration) var(--menu-easing);
+}
+.v2-menu-layer > .v2-drawer {
+  position: relative;
+  transform: translateX(-100%);
+  transition: transform var(--menu-duration) var(--menu-easing);
+}
+.v2-menu-layer[data-shown="true"] > .v2-menu-scrim {
+  opacity: 1;
+}
+.v2-menu-layer[data-shown="true"] > .v2-drawer {
+  transform: translateX(0);
+}
+@media (prefers-reduced-motion: reduce) {
+  .v2-menu-layer > .v2-menu-scrim,
+  .v2-menu-layer > .v2-drawer {
+    transition: none;
+  }
+}

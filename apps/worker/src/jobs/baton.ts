@@ -6,6 +6,7 @@ import {
 } from "@ai-chat-app/shared";
 import type { Hono } from "hono";
 import { notifyConversationTargets } from "../conversations/notify-targets";
+import { incrementThreadReplyCountStatement } from "../conversations/reply-count";
 import type { AppEnv, WorkerEnv } from "../env";
 import { buildExpCreditStatements } from "../exp";
 import { AUDIT_EVENT_TYPES, auditInsertStatementGuarded } from "../observability/audit";
@@ -14,7 +15,13 @@ import { notifyJobQueued, notifySeatJobQueued } from "../runner-hub";
 import { newId as generateId, invalid, readInput, requiredString } from "../settings/members";
 import { notifyConversationChanged } from "../web-sync-notify";
 import { acceptanceGuard, checkMemberAcceptance, type RouteOptions } from "./acceptance";
-import { currentTarget, requestedTarget, revisionExists } from "./approval-target";
+import {
+  currentTarget,
+  type RevisionTarget,
+  requestedTarget,
+  revisionExists,
+  revisionTarget,
+} from "./approval-target";
 import { replyMessageCommitted, replyStatements } from "./runner-api";
 import {
   actualSecExprSql,
@@ -33,6 +40,7 @@ type Ownership = {
 };
 
 type SavedOperation = {
+  command_type: string;
   request_fingerprint: string;
   response_json: string;
 };
@@ -81,7 +89,7 @@ function getOperation(
 ): Promise<SavedOperation | null> {
   return db
     .prepare(
-      `SELECT request_fingerprint, response_json FROM operations
+      `SELECT command_type, request_fingerprint, response_json FROM operations
        WHERE app_user_id = ? AND operation_id = ?`,
     )
     .bind(appUserId, operationId)
@@ -96,6 +104,71 @@ function replayOperation(operation: SavedOperation, fingerprint: string): Respon
     status: 200,
     headers: { "Content-Type": "application/json" },
   });
+}
+
+// U-28 §2.6: 受入条件による確定拒否は、成功応答と同じ operations の一意性の上に
+// 封筒形（rejection）で記録する。成功記録と拒否記録は同一 operation_id で排他。
+type DefinitiveRejection = {
+  status: number;
+  body: Record<string, unknown>;
+  error_code: string;
+  rejected_at: string;
+};
+
+function parseDefinitiveRejection(operation: SavedOperation): DefinitiveRejection | null {
+  if (operation.command_type !== "approve_job") return null;
+  try {
+    const parsed = JSON.parse(operation.response_json) as Record<string, unknown>;
+    if (!parsed || Object.keys(parsed).length !== 1) return null;
+    const rejection = parsed.rejection as Partial<DefinitiveRejection> | undefined;
+    if (
+      !rejection ||
+      typeof rejection.status !== "number" ||
+      typeof rejection.error_code !== "string" ||
+      typeof rejection.rejected_at !== "string" ||
+      !rejection.body ||
+      typeof rejection.body !== "object"
+    ) {
+      return null;
+    }
+    return rejection as DefinitiveRejection;
+  } catch {
+    return null;
+  }
+}
+
+// approve 専用のリプレイ：確定拒否が記録済みなら記録された 409 を返す（§2.6）。
+function replayApproveOperation(operation: SavedOperation, fingerprint: string): Response {
+  if (operation.request_fingerprint !== fingerprint) {
+    return Response.json({ error: "fingerprint_mismatch" }, { status: 409 });
+  }
+  const rejection = parseDefinitiveRejection(operation);
+  if (rejection) {
+    return Response.json(rejection.body, { status: rejection.status });
+  }
+  return new Response(operation.response_json, {
+    status: 200,
+    headers: { "Content-Type": "application/json" },
+  });
+}
+
+const ACCEPTANCE_REJECTION_CODES = new Set([
+  "acceptance_conditions_changed",
+  "project_archived",
+  "member_not_nominatable",
+  "settings_require_adjustment",
+]);
+
+function parseJsonObject(raw: string | null): Record<string, unknown> | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
 }
 
 function isUniqueConstraintError(error: unknown): boolean {
@@ -726,58 +799,225 @@ export function registerBatonRoutes(
   });
 
   // 4. 利用者：承認確定（waiting_approval -> completed + 後継 queued + EXP + D-5b 監査 + operations）
+  // U-28: approval_source: "job_detail" の場合は承認メッセージをサーバーが同一バッチ内で
+  // 生成する（§2.1）。処理順序は §2.3（確定済み結果の確認が先頭）、対象の再検証は
+  // §2.2、確定拒否の記録は §2.6、生成メッセージの契約は §2.4 に従う。
   app.post("/api/v1/jobs/:id/approve", async (c) => {
     const input = await readInput(c.req.raw);
     const operationId = nonemptyString(input.operation_id, "operation_id");
-    const approvalMessageId = nonemptyString(input.approval_message_id, "approval_message_id");
+    // 入力モードは排他的（§2.1）：approval_message_id の指定と job_detail モードの
+    // 同時指定は入力エラー、未知の approval_source も入力エラーとする。
+    const approvalSource = input.approval_source;
+    if (approvalSource !== undefined && approvalSource !== "job_detail") {
+      return invalid("approval_source", "unknown_approval_source");
+    }
+    const jobDetailMode = approvalSource === "job_detail";
+    const hasApprovalMessageId =
+      input.approval_message_id !== undefined && input.approval_message_id !== null;
+    if (jobDetailMode && hasApprovalMessageId) {
+      return invalid("approval_message_id", "conflicts_with_approval_source");
+    }
+    const givenApprovalMessageId = jobDetailMode
+      ? null
+      : nonemptyString(input.approval_message_id, "approval_message_id");
 
     const db = c.env.APP_DB;
     const appUserId = c.get("appUserId");
     const id = c.req.param("id");
+    // 省略モードではクライアントがメッセージ ID を知らないため、指紋は
+    // { job_id, approval_source } で計算する（§2.1）。既存モードの指紋は不変。
     const fingerprint = await defaultWebCryptoSha256Hex(
-      JSON.stringify({ job_id: id, approval_message_id: approvalMessageId }),
+      jobDetailMode
+        ? JSON.stringify({ job_id: id, approval_source: "job_detail" })
+        : JSON.stringify({ job_id: id, approval_message_id: givenApprovalMessageId }),
     );
 
+    // §2.3 手順1：確定済み結果の確認を最初に行う（成功応答・確定拒否とも）。
     const existing = await getOperation(db, appUserId, operationId);
     if (existing) {
-      return replayOperation(existing, fingerprint);
+      return replayApproveOperation(existing, fingerprint);
     }
 
     const job = await getJob(db, id);
     if (!job) return c.json({ error: "not_found" }, 404);
     if (job.status !== "waiting_approval") {
       const recheckedOp = await getOperation(db, appUserId, operationId);
-      if (recheckedOp) return replayOperation(recheckedOp, fingerprint);
+      if (recheckedOp) return replayApproveOperation(recheckedOp, fingerprint);
       return c.json({ error: "invalid_state", current: { status: job.status } }, 409);
     }
 
-    const approvalMsg = await db
-      .prepare("SELECT conversation_id, sender_type FROM messages WHERE id = ?")
-      .bind(approvalMessageId)
-      .first<{ conversation_id: string; sender_type: string }>();
-    if (
-      !approvalMsg ||
-      approvalMsg.conversation_id !== job.conversation_id ||
-      approvalMsg.sender_type !== "user"
-    ) {
-      return invalid("approval_message_id", "invalid_approval_message");
+    // 保存済みの承認対象（§2.2）：承認依頼メッセージの verified_approval_target_v1。
+    // 詳細 API（board/job-detail.ts）と同じ読み方で取り出す。
+    let savedTarget: RevisionTarget | null = null;
+    if (job.result_message_id) {
+      const resultMsg = await db
+        .prepare(
+          "SELECT conversation_id, delivery_status, structured_actions_json FROM messages WHERE id = ?",
+        )
+        .bind(job.result_message_id)
+        .first<{
+          conversation_id: string;
+          delivery_status: string;
+          structured_actions_json: string | null;
+        }>();
+      if (
+        resultMsg &&
+        resultMsg.conversation_id === job.conversation_id &&
+        resultMsg.delivery_status === "completed"
+      ) {
+        const actions = parseJsonObject(resultMsg.structured_actions_json);
+        if (actions?.kind === "approval_request") {
+          savedTarget = revisionTarget(actions.verified_approval_target_v1);
+        }
+      }
     }
+
+    if (!jobDetailMode) {
+      const approvalMsg = await db
+        .prepare("SELECT conversation_id, sender_type FROM messages WHERE id = ?")
+        .bind(givenApprovalMessageId)
+        .first<{ conversation_id: string; sender_type: string }>();
+      if (
+        !approvalMsg ||
+        approvalMsg.conversation_id !== job.conversation_id ||
+        approvalMsg.sender_type !== "user"
+      ) {
+        return invalid("approval_message_id", "invalid_approval_message");
+      }
+    }
+
+    // §2.2：対象失効時は拒否記録を含め全書き込み0件で approval_target_changed を返す。
+    // 対象の再検証は即承認・既存モード共通（§2.2）。返す直前に確定済み結果を
+    // 再確認し、競合した同一 ID の成立済み結果を取りこぼさない（§2.3 手順3）。
+    if (savedTarget && !(await currentTarget(db, savedTarget, job.project_id))) {
+      const recheckedOp = await getOperation(db, appUserId, operationId);
+      if (recheckedOp) return replayApproveOperation(recheckedOp, fingerprint);
+      return c.json({ error: "approval_target_changed" }, 409);
+    }
+
+    // §2.6：確定拒否の記録（事前検証の不成立と、バッチ内での受入条件変化の
+    // 両経路で共用する）。記録の前提（承認待ち状態・対象の有効性）はガードで
+    // 保証する。記録できたら記録済み 409 を返し、記録できなければ null を返す
+    // （呼び出し側が理由を再判定する）。同一 ID の確定結果が競合で先に記録されて
+    // いた場合は、その結果のリプレイを返す。
+    const tryRecordRejection = async (
+      failureBody: Record<string, unknown>,
+      failureCode: string,
+    ): Promise<Response | null> => {
+      const rejectedAt = new Date(now()).toISOString();
+      const envelope = JSON.stringify({
+        rejection: {
+          status: 409,
+          body: failureBody,
+          error_code: failureCode,
+          rejected_at: rejectedAt,
+        },
+      });
+      const rejectionGuard = savedTarget
+        ? {
+            sql: `EXISTS (SELECT 1 FROM ai_jobs WHERE id = ? AND status = 'waiting_approval') AND ${revisionExists}`,
+            binds: [id, savedTarget.document_id, savedTarget.revision, job.project_id] as unknown[],
+          }
+        : {
+            sql: "EXISTS (SELECT 1 FROM ai_jobs WHERE id = ? AND status = 'waiting_approval')",
+            binds: [id] as unknown[],
+          };
+      try {
+        const recorded = await db
+          .prepare(
+            `INSERT INTO operations (
+               app_user_id, operation_id, command_type, request_fingerprint,
+               response_json, created_at
+             )
+             SELECT ?, ?, 'approve_job', ?, ?, ?
+             WHERE ${rejectionGuard.sql}`,
+          )
+          .bind(appUserId, operationId, fingerprint, envelope, rejectedAt, ...rejectionGuard.binds)
+          .run();
+        if (recorded.meta.changes === 1) {
+          return c.json(failureBody, 409);
+        }
+        return null;
+      } catch (error) {
+        if (isUniqueConstraintError(error)) {
+          const winner = await getOperation(db, appUserId, operationId);
+          if (winner) return replayApproveOperation(winner, fingerprint);
+        }
+        throw error;
+      }
+    };
+
+    // 拒否記録が0件だった場合の再判定（§2.3）：確定結果→最新ジョブ状態→対象の
+    // 有効性の順に照合し、理由に対応する応答を返す。事前検証の拒否経路と
+    // バッチ不成立後の経路で共用する。どれにも当たらなければ null を返す。
+    const resolveUnrecordedFailure = async (): Promise<Response | null> => {
+      const op = await getOperation(db, appUserId, operationId);
+      if (op) return replayApproveOperation(op, fingerprint);
+      const latestJob = await getJob(db, id);
+      if (latestJob?.status !== "waiting_approval") {
+        return c.json(
+          { error: "invalid_state", current: { status: latestJob?.status ?? null } },
+          409,
+        );
+      }
+      if (savedTarget && !(await currentTarget(db, savedTarget, job.project_id))) {
+        const opAfterTarget = await getOperation(db, appUserId, operationId);
+        if (opAfterTarget) return replayApproveOperation(opAfterTarget, fingerprint);
+        return c.json({ error: "approval_target_changed" }, 409);
+      }
+      return null;
+    };
 
     const checked = await checkMemberAcceptance(db, job.project_id, job.target_member_id);
     if (checked instanceof Response) {
+      // §2.6：受入条件系の不成立は確定拒否として operations へ記録してから返す。
+      // 対象失効と同時に起きた場合はガードが成立せず記録されない（対象失効が優先）。
+      let failureBody: Record<string, unknown> | null = null;
+      try {
+        failureBody = (await checked.clone().json()) as Record<string, unknown>;
+      } catch {
+        failureBody = null;
+      }
+      const failureCode = typeof failureBody?.error === "string" ? failureBody.error : null;
+      if (failureBody && failureCode && ACCEPTANCE_REJECTION_CODES.has(failureCode)) {
+        const recordedResponse = await tryRecordRejection(failureBody, failureCode);
+        if (recordedResponse) return recordedResponse;
+        // 記録できなかった場合は、記録のない受入条件系 409 を確定拒否として返さない。
+        const resolved = await resolveUnrecordedFailure();
+        if (resolved) return resolved;
+      }
       const recheckedOp = await getOperation(db, appUserId, operationId);
-      if (recheckedOp) return replayOperation(recheckedOp, fingerprint);
+      if (recheckedOp) return replayApproveOperation(recheckedOp, fingerprint);
       return checked;
     }
 
     const timestampMs = now();
     const nowIso = new Date(timestampMs).toISOString();
     const successorJobId = newId(timestampMs);
+    // job_detail モードでは承認メッセージを同一バッチ内で生成する（§2.4）。
+    // 生成メッセージの ID は trace_id・approval_message_id・保存応答で共通に使う。
+    const generatedMessageId = jobDetailMode ? newId(timestampMs) : null;
+    const approvalMessageId = jobDetailMode
+      ? (generatedMessageId as string)
+      : (givenApprovalMessageId as string);
     const accGuard = acceptanceGuard(checked);
-    const combinedGuard = {
-      sql: `EXISTS (SELECT 1 FROM ai_jobs WHERE id = ? AND status = 'waiting_approval') AND (${accGuard.sql})`,
-      binds: [id, ...accGuard.binds],
-    };
+    // §2.2：承認対象の有効性を、すべての書き込みに同じ条件として適用する共通ガード。
+    // 即承認・既存モード共通で、成功側と拒否記録側の適用条件を一致させる。
+    const combinedGuard = savedTarget
+      ? {
+          sql: `EXISTS (SELECT 1 FROM ai_jobs WHERE id = ? AND status = 'waiting_approval') AND (${accGuard.sql}) AND ${revisionExists}`,
+          binds: [
+            id,
+            ...accGuard.binds,
+            savedTarget.document_id,
+            savedTarget.revision,
+            job.project_id,
+          ],
+        }
+      : {
+          sql: `EXISTS (SELECT 1 FROM ai_jobs WHERE id = ? AND status = 'waiting_approval') AND (${accGuard.sql})`,
+          binds: [id, ...accGuard.binds],
+        };
 
     const responseBody = {
       status: "completed" as const,
@@ -788,9 +1028,56 @@ export function registerBatonRoutes(
     };
     const responseJson = JSON.stringify(responseBody);
 
+    // §2.4：生成メッセージは通常の利用者発言（delivery_status = 'accepted'、
+    // project_id・turn_seq は元ジョブの値、固定文＋ approval_grant マーカー）とし、
+    // 採番・挿入・返信数加算を承認バッチに含める。後継ジョブの message_id は
+    // 従来どおり承認依頼メッセージを指し、生成メッセージへは置き換えない。
+    const generatedMessageStatements: D1PreparedStatement[] = jobDetailMode
+      ? [
+          db
+            .prepare(
+              `UPDATE conversations
+               SET last_server_seq = last_server_seq + 1, updated_at = ${nextUpdatedAtSql}
+               WHERE id = ? AND ${combinedGuard.sql}`,
+            )
+            .bind(nowIso, job.conversation_id, ...combinedGuard.binds),
+          db
+            .prepare(
+              `INSERT INTO messages (
+                 id, conversation_id, project_id, server_seq, turn_seq, sender_type, sender_member_id,
+                 content_md, delivery_status, job_id, structured_actions_json, created_at, updated_at
+               )
+               SELECT ?, c.id, ?, c.last_server_seq, ?, 'user', NULL, ?, 'accepted', ?, ?, ?, ?
+               FROM conversations c WHERE c.id = ? AND ${combinedGuard.sql}`,
+            )
+            .bind(
+              generatedMessageId,
+              job.project_id,
+              job.turn_seq,
+              "この依頼の後続作業を承認しました",
+              job.id,
+              JSON.stringify({
+                kind: "approval_grant",
+                job_id: job.id,
+                source: "job_detail",
+              }),
+              nowIso,
+              nowIso,
+              job.conversation_id,
+              ...combinedGuard.binds,
+            ),
+          incrementThreadReplyCountStatement(db, {
+            conversationId: job.conversation_id,
+            messageId: generatedMessageId as string,
+            guard: combinedGuard,
+          }),
+        ]
+      : [];
+
     let committed = false;
     try {
       const results = await db.batch([
+        ...generatedMessageStatements,
         db
           .prepare(
             `INSERT INTO ai_jobs (
@@ -893,15 +1180,15 @@ export function registerBatonRoutes(
           .prepare(
             `UPDATE ai_jobs
              SET status = 'completed', updated_at = ${nextUpdatedAtSql}
-             WHERE id = ? AND status = 'waiting_approval' AND (${accGuard.sql})`,
+             WHERE id = ? AND (${combinedGuard.sql})`,
           )
-          .bind(nowIso, id, ...accGuard.binds),
+          .bind(nowIso, id, ...combinedGuard.binds),
       ]);
       committed = results.at(-1)?.meta.changes === 1;
     } catch (error) {
       if (isUniqueConstraintError(error)) {
         const winner = await getOperation(db, appUserId, operationId);
-        if (winner) return replayOperation(winner, fingerprint);
+        if (winner) return replayApproveOperation(winner, fingerprint);
       }
       throw error;
     }
@@ -918,21 +1205,57 @@ export function registerBatonRoutes(
         provider_id: checked.member.provider_id,
         queued_at: nowIso,
       });
-      try {
-        await notifyConversationChanged(c.env, [job.conversation_id]);
-      } catch {
-        // 通知経路の失敗は確定済みの業務応答へ波及させない。
+      if (jobDetailMode) {
+        // §2.4：確定後に親会話を含む関係先へ更新を通知する。
+        // notifyConversationTargets は対象会話自身も含むため、こちらへ一本化する
+        // （notifyConversationChanged との併用は同一会話への二重通知になる）。
+        try {
+          await notifyConversationTargets(c.env, db, [job.conversation_id]);
+        } catch {
+          // 通知経路の失敗は確定済みの業務応答へ波及させない。
+        }
+      } else {
+        try {
+          await notifyConversationChanged(c.env, [job.conversation_id]);
+        } catch {
+          // 通知経路の失敗は確定済みの業務応答へ波及させない。
+        }
       }
       return c.json(responseBody);
     }
 
     const saved = await getOperation(db, appUserId, operationId);
-    if (saved) return replayOperation(saved, fingerprint);
+    if (saved) return replayApproveOperation(saved, fingerprint);
 
     const latest = await getJob(db, id);
     if (latest?.status !== "waiting_approval") {
+      // §2.3 手順3：返す直前に確定済み結果を再確認する。
+      const recheckedOp = await getOperation(db, appUserId, operationId);
+      if (recheckedOp) return replayApproveOperation(recheckedOp, fingerprint);
       return c.json({ error: "invalid_state", current: { status: latest?.status ?? null } }, 409);
     }
+    if (savedTarget && !(await currentTarget(db, savedTarget, job.project_id))) {
+      const recheckedOp = await getOperation(db, appUserId, operationId);
+      if (recheckedOp) return replayApproveOperation(recheckedOp, fingerprint);
+      return c.json({ error: "approval_target_changed" }, 409);
+    }
+    // バッチ内で受入条件が変化して不成立になった場合も、確定拒否として記録して
+    // から返す（§2.6）。ここまでで状態・対象は有効と再確認できているため、
+    // バッチ不成立の残る原因は受入条件の変化である。記録しないまま返すと、
+    // 同一 ID の遅着分が新しい設定で成立してしまう。
+    const recordedResponse = await tryRecordRejection(
+      { error: "acceptance_conditions_changed" },
+      "acceptance_conditions_changed",
+    );
+    if (recordedResponse) return recordedResponse;
+    // 記録できなかった場合は、事前検証の拒否経路と同じ再判定を行う
+    // （確定結果→最新ジョブ状態→対象の有効性）。記録の INSERT が0件になる
+    // 条件は「承認待ち状態の不成立」または「保存済み対象の失効」である。
+    // 現行の状態遷移では、失効した条件が再び成立する経路はないため、
+    // resolveUnrecordedFailure が null を返すことは通常想定されない。
+    // 防御的なフォールバックとして受入条件系 409 を返す。
+    const resolved = await resolveUnrecordedFailure();
+    if (resolved) return resolved;
     return c.json({ error: "acceptance_conditions_changed" }, 409);
   });
 

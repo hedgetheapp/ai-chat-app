@@ -54,8 +54,8 @@ const fromDraft = (d: ComposerDraftState): Local["draft"] => ({
 });
 
 /** Binding and cached projection only. No local draft, attempt generation,
- * create/queue operation, or recovery ownership. An isolated workspace may
- * supply its own store; the application workspace supplies the shared store. */
+ * create/queue operation, or recovery ownership. A workspace may use its
+ * own store (AppWithThreads) or supply the shared store. */
 export class PendingThreadSlot {
   private readonly token = Symbol("pending-surface");
   private binding: Binding | null = null;
@@ -82,6 +82,13 @@ export class PendingThreadSlot {
 
   usesStore(store: ConversationSessionStore) {
     return this.ownerStore === store;
+  }
+
+  /** Only unconfirmed entrances belong to this lookup. Confirmed handoffs
+   * are checked against the entry published to the shared store. */
+  readPendingEntry(b: Binding) {
+    const entry = this.ownerStore.getViewState(b.parentId).expandedThreads[b.rootMessageId];
+    return entry?.threadConversationId === null ? entry : undefined;
   }
 
   observeOriginGrant(

@@ -1,5 +1,5 @@
 import { Link, useNavigate, useParams, useSearch } from "@tanstack/react-router";
-import { Sparkles } from "lucide-react";
+import { ChevronRight, List, Sparkles } from "lucide-react";
 import {
   type MouseEvent,
   type ReactNode,
@@ -1176,7 +1176,7 @@ function DetailView({
         <aside aria-label="承認完了">
           <p>
             承認しました。この文書が新しい正本です。タスクへのリンク {notice.tasks}{" "}
-            件は旧版に残ります。{notice.pinOmitted && "この正本の自動参照は OFF です。"}
+            件は旧版に残ります。{notice.pinOmitted && "この正本のAI参照は OFF です。"}
           </p>
           <Link to="/documents/$documentId" params={{ documentId: notice.previous }}>
             アーカイブされた旧版を確認する
@@ -1190,7 +1190,7 @@ function DetailView({
                 target?.focus({ preventScroll: true });
               }}
             >
-              自動参照を再指定する
+              AI参照を再指定する
             </button>
           )}
         </aside>
@@ -1206,7 +1206,7 @@ function DetailView({
                 if (onOpenNoteList) leave.ask(onOpenNoteList);
               }}
             >
-              <span aria-hidden="true">≡</span>
+              <List size={16} strokeWidth={1.75} aria-hidden="true" />
             </button>
           ) : moveTarget ? (
             returnButton
@@ -1287,7 +1287,7 @@ function DetailView({
           <span className={`doc-badge ${doc.doc_status}`}>{statusNames[doc.doc_status]}</span>
           {!!doc.project_id && doc.doc_status === "canonical" && !!doc.is_pinned_context && (
             <span className="doc-pin">
-              <Sparkles size={14} aria-hidden="true" /> 自動参照中
+              <Sparkles size={14} aria-hidden="true" /> AI参照中
             </span>
           )}
         </div>
@@ -1298,7 +1298,7 @@ function DetailView({
             <span>作成者：{authorText(doc.author)}</span>
             {!!doc.project_id && doc.doc_status === "canonical" && !!doc.is_pinned_context && (
               <span className="doc-pin">
-                <Sparkles size={14} aria-hidden="true" /> 自動参照中
+                <Sparkles size={14} aria-hidden="true" /> AI参照中
               </span>
             )}
           </div>
@@ -1310,12 +1310,15 @@ function DetailView({
                 to="/documents/$documentId/revision-review"
                 params={{ documentId: proposals[0].id }}
               >
-                改訂案 1件 ›
+                改訂案 1件 <ChevronRight size={14} aria-hidden="true" />
               </Link>
             )}
             {proposals && proposals.length > 1 && (
               <details>
-                <summary className="doc-proposal-pill">改訂案 {proposals.length}件 ›</summary>
+                <summary className="doc-proposal-pill">
+                  改訂案 {proposals.length}件{" "}
+                  <ChevronRight size={14} aria-hidden="true" className="inline-block" />
+                </summary>
                 <ul>
                   {proposals.map((p) => (
                     <li key={p.id}>

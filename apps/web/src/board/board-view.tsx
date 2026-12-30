@@ -7,6 +7,7 @@ import { ActualDuration, StandardDateTime } from "../components/time";
 import { Button } from "../components/ui/button";
 import { StateBadge } from "../components/ui/state-badge";
 import { useOutboxSnapshot } from "../frame/outbox-context";
+import { formatDateTime } from "../lib/datetime";
 import type { OutboxEntry } from "../lib/outbox/types";
 import { BoardHistory } from "./board-history";
 import {
@@ -261,7 +262,7 @@ function BoardCard({
             </Link>
           )}
           <button type="button" className={bluePill} disabled={!conv} onClick={conversation}>
-            会話で確認 ›
+            会話で確認 <ChevronRight size={14} aria-hidden="true" />
           </button>
         </div>
       ) : (
@@ -451,7 +452,7 @@ function CompletedSection({
           className="flex min-h-8 w-full items-center gap-2 text-left text-sm font-semibold"
         >
           <span className="bt4-chevron" data-open={open} aria-hidden="true">
-            ›
+            <ChevronRight size={14} aria-hidden="true" />
           </span>
           完了
         </button>
@@ -705,7 +706,7 @@ function BoardSurface({ store, visible, taskLandingHash }: BoardProps) {
                   {name}を取得できませんでした。
                   {info.at === null
                     ? "未取得"
-                    : `前回の情報（${new Date(info.at).toLocaleString()}）を表示中`}
+                    : `前回の情報（${formatDateTime(new Date(info.at))}）を表示中`}
                 </p>
               ) : info.at === null ? (
                 <p key={source}>{name}を取得中</p>

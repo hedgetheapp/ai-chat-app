@@ -7,16 +7,16 @@ def run(sql):
     db.executescript("""
     CREATE TABLE conversations(id TEXT PRIMARY KEY, title, project_id, parent_conversation_id, root_message_id, created_at, is_archived, scope_type);
     CREATE TABLE projects(id TEXT PRIMARY KEY, name);
-    CREATE TABLE messages(id TEXT PRIMARY KEY,conversation_id,project_id,sender_type,delivery_status,server_seq,created_at,content_md,sender_member_id,job_id);
-    CREATE TABLE ai_jobs(id TEXT PRIMARY KEY,conversation_id,status,message_id,result_message_id,started_at);
+    CREATE TABLE messages(id TEXT PRIMARY KEY,conversation_id,project_id,sender_type,delivery_status,server_seq,created_at,content_md,sender_member_id,job_id,turn_seq,structured_actions_json);
+    CREATE TABLE ai_jobs(id TEXT PRIMARY KEY,conversation_id,status,message_id,result_message_id,started_at,baton_source_type,baton_source_job_id);
     INSERT INTO projects VALUES ('p','Project'),('q','Other');
     INSERT INTO conversations VALUES ('main','',NULL,NULL,NULL,'2026-01-01',0,'main'),('project','','p',NULL,NULL,'2026-01-01',0,'project_stream');
     INSERT INTO conversations VALUES ('t1','Main thread',NULL,'main','r1','2026-01-01',1,'thread'),('t2','Project thread','p','project','r2','2026-01-01',0,'thread'),
     ('bad','Wrong project','p','main','r1','2026-01-01',0,'thread');
-    INSERT INTO messages VALUES ('r1','main',NULL,'user','accepted',1,'2026-01-01','Root',NULL,NULL),('r2','project','p','user','accepted',1,'2026-01-01','Root',NULL,NULL);
-    INSERT INTO messages VALUES ('u','t2','p','user','accepted',1,'2026-01-01','Request',NULL,NULL),('r','t2','p','ai_member','completed',2,'2026-01-01','Public reply','a','j');
-    INSERT INTO messages VALUES ('hidden','t2','p','system','completed',3,'2026-01-01','DO NOT LEAK',NULL,NULL);
-    INSERT INTO ai_jobs VALUES ('j','t2','completed','u','r',NULL);
+    INSERT INTO messages VALUES ('r1','main',NULL,'user','accepted',1,'2026-01-01','Root',NULL,NULL,NULL,NULL),('r2','project','p','user','accepted',1,'2026-01-01','Root',NULL,NULL,NULL,NULL);
+    INSERT INTO messages VALUES ('u','t2','p','user','accepted',1,'2026-01-01','Request',NULL,NULL,1,NULL),('r','t2','p','ai_member','completed',2,'2026-01-01','Public reply','a','j',1,NULL);
+    INSERT INTO messages VALUES ('hidden','t2','p','system','completed',3,'2026-01-01','DO NOT LEAK',NULL,NULL,1,NULL);
+    INSERT INTO ai_jobs VALUES ('j','t2','completed','u','r',NULL,NULL,NULL);
     """)
     def snapshot():
         return {r['id']:dict(r) for r in db.execute(sql)}
@@ -40,14 +40,14 @@ def run(sql):
     db.execute("UPDATE ai_jobs SET status='running', started_at='2026-01-01T00:00:00Z'")
     assert snapshot()['t2']['state']=='running'
     db.execute("UPDATE ai_jobs SET status='completed',result_message_id='r'")
-    db.execute("INSERT INTO messages VALUES ('new','t2','p','user','accepted',4,'2026-01-02','Another request',NULL,NULL)")
+    db.execute("INSERT INTO messages VALUES ('new','t2','p','user','accepted',4,'2026-01-02','Another request',NULL,NULL,2,NULL)")
     assert snapshot()['t2']['state']=='unknown'
     db.execute("UPDATE ai_jobs SET status='failed'")
     assert snapshot()['t2']['state']=='attention'
     # Old unknown status and a newly, independently proven latest request.
     db.execute("UPDATE ai_jobs SET status='future_state' WHERE id='j'")
-    db.execute("INSERT INTO messages VALUES ('new-r','t2','p','ai_member','completed',5,'2026-01-02','New result','a','new-j')")
-    db.execute("INSERT INTO ai_jobs VALUES ('new-j','t2','completed','new','new-r',NULL)")
+    db.execute("INSERT INTO messages VALUES ('new-r','t2','p','ai_member','completed',5,'2026-01-02','New result','a','new-j',2,NULL)")
+    db.execute("INSERT INTO ai_jobs VALUES ('new-j','t2','completed','new','new-r',NULL,NULL,NULL)")
     assert snapshot()['t2']['state']=='unknown'
     db.execute("UPDATE ai_jobs SET status='completed' WHERE id='j'")
     assert snapshot()['t2']['state']=='complete'
@@ -55,12 +55,12 @@ def run(sql):
         db.execute("UPDATE ai_jobs SET status=? WHERE id='j'", (status,))
         assert snapshot()['t2']['state']=='attention'
     db.execute("UPDATE ai_jobs SET status='completed' WHERE id='j'")
-    db.execute("INSERT INTO ai_jobs VALUES ('unmatched','t2','completed','missing','new-r',NULL)")
+    db.execute("INSERT INTO ai_jobs VALUES ('unmatched','t2','completed','missing','new-r',NULL,NULL,NULL)")
     assert snapshot()['t2']['state']=='unknown'
     db.execute("DELETE FROM ai_jobs WHERE id='unmatched'")
     db.execute("UPDATE conversations SET is_archived=1 WHERE id='t2'")
     assert snapshot()['t2']['state']=='complete' and snapshot()['t2']['is_archived']==1
-    db.execute("INSERT INTO ai_jobs VALUES ('extra','t2','completed','new','r',NULL)")
+    db.execute("INSERT INTO ai_jobs VALUES ('extra','t2','completed','new','r',NULL,NULL,NULL)")
     assert snapshot()['t2']['state']=='unknown'
     # SQL output boundary (server's readThreadIndex turns 1001 into HTTP 422).
     for n in range(998):

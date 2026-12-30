@@ -19,6 +19,13 @@ describe("worker /health", () => {
       service: "ai-chat-app-worker",
     });
   });
+
+  it("sets X-Content-Type-Options: nosniff on API responses", async () => {
+    const health = await app.request("/health");
+    expect(health.headers.get("X-Content-Type-Options")).toBe("nosniff");
+    const missing = await app.request("/api/v1/no-such-route");
+    expect(missing.headers.get("X-Content-Type-Options")).toBe("nosniff");
+  });
 });
 
 describe("worker request guards", () => {

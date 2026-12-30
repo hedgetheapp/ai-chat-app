@@ -36,6 +36,7 @@ import "./stage-one.css";
 import { InlineThread } from "./inline-thread";
 import { originalRecipient } from "./job-status-bar";
 import { isPublicThreadRoot, locate, matchesThread, reach } from "./landing";
+import { loadMemberRoster } from "./member-load";
 import {
   type ApprovalLandingFailure,
   isBoardApprovalRequest,
@@ -266,46 +267,39 @@ export function ConversationView({
     setProjectCandidates([]);
     setMembersLoading(true);
     setMembersError(null);
-    try {
-      const members = await fetchMembers(true, signal);
-      if (signal?.aborted) return;
-      setAllMembers(members);
-      publishMembers?.(members);
-      if (projectId) {
-        const assignments = await fetchProjectMembers(projectId, signal);
-        if (signal?.aborted) return;
-        const seen = new Set<string>();
-        const roster: ConversationMember[] = [];
-        for (const a of assignments) {
-          if (
-            a.project_id === projectId &&
-            a.is_active &&
-            a.member_id === a.member.id &&
-            !a.member.is_archived &&
-            !seen.has(a.member.id)
-          ) {
-            seen.add(a.member.id);
-            roster.push(a.member);
-          }
-        }
-        setProjectCandidates(roster);
-        publishDisplayMembers?.({ projectId, members: roster });
-      } else {
-        const activeMembers = members.filter((m) => !m.is_archived);
-        setProjectCandidates(activeMembers);
-        publishDisplayMembers?.({ projectId: null, members: activeMembers });
-      }
-    } catch (err) {
-      if (signal?.aborted) return;
-      setMembersError(
-        err instanceof ConversationApiError ? err.message : "メンバー一覧を取得できませんでした",
-      );
-      publishDisplayMembers?.({ projectId: projectId ?? null, members: [] });
-    } finally {
-      if (!signal?.aborted) {
-        setMembersLoading(false);
-      }
-    }
+    // 全員名簿の反映と割当に基づく候補・エラー・loading の確定は分ける
+    // （member-load.ts。割当だけの失敗で名前解決まで巻き添えにしない）。
+    await loadMemberRoster(
+      projectId,
+      signal,
+      {
+        fetchMembers: (sig) => fetchMembers(true, sig),
+        fetchProjectMembers: (pid, sig) => fetchProjectMembers(pid, sig),
+      },
+      {
+        onMembers: (members) => {
+          setAllMembers(members);
+          publishMembers?.(members);
+        },
+        onCandidates: (pid, roster) => {
+          setProjectCandidates(roster);
+          publishDisplayMembers?.({ projectId: pid, members: roster });
+        },
+        onError: (err) => {
+          setMembersError(
+            err instanceof ConversationApiError
+              ? err.message
+              : "メンバー一覧を取得できませんでした",
+          );
+          setProjectCandidates([]);
+          publishDisplayMembers?.({ projectId: projectId ?? null, members: [] });
+          setMembersLoading(false);
+        },
+        onComplete: () => {
+          setMembersLoading(false);
+        },
+      },
+    );
   }, [projectId, publishMembers, publishDisplayMembers]);
 
   useLayoutEffect(() => {
@@ -1367,11 +1361,12 @@ export function ConversationView({
     )
       return null;
 
-    const entry =
-      conversationSessionStore.getViewState(conversationId).expandedThreads[b.rootMessageId];
-    if (!entry || entry.rootMessageId !== b.rootMessageId) return null;
-    if (entry.threadConversationId === null) {
+    // remember() can publish a confirmed entrance before the owner's pending
+    // draft is promoted. While the owner is still pending, require its host.
+    const pending = w.slot.readPendingEntry(b);
+    if (pending) {
       if (
+        pending.rootMessageId !== b.rootMessageId ||
         w.slot.get()?.local.binding !== b ||
         w.tab !== "thread" ||
         w.portal?.parentNode !== w.host ||
@@ -1380,7 +1375,16 @@ export function ConversationView({
       )
         return null;
     } else {
-      if (!allowConfirmed || entry.verifiedParent !== true) return null;
+      if (!allowConfirmed) return null;
+      const entry =
+        conversationSessionStore.getViewState(conversationId).expandedThreads[b.rootMessageId];
+      if (
+        !entry ||
+        entry.threadConversationId === null ||
+        entry.rootMessageId !== b.rootMessageId ||
+        entry.verifiedParent !== true
+      )
+        return null;
       if (!matchesConfirmedPendingHandoff(b, entry.threadConversationId, w.target)) return null;
     }
 
