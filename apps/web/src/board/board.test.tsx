@@ -2311,3 +2311,73 @@ it("round6 10: a resolution seq the counter cannot reach does not loop board GET
     window.localStorage.clear();
   }
 });
+
+// ---------------------------------------------------------------------------
+// U-28 review round 7, item 7-C: a board-refresh debt for a job whose card
+// this board has NOT loaded is still paid — the board's totals include the
+// job even when it sits on an unloaded page. A failed paying load releases
+// the trigger, and the covering load that later lands discharges the debt.
+
+it("round7 7-C: a debt for an unloaded card triggers a refresh, retries after failure, and is discharged on landing", {
+  timeout: 30000,
+}, async () => {
+  window.localStorage.clear();
+  const boardWithoutJ = {
+    ...board,
+    action_required_total: 21,
+    columns: [
+      {
+        ...column,
+        groups: {
+          ...column.groups,
+          awaiting_action: {
+            cards: [],
+            total_count: 21,
+            omitted_count: 21,
+            has_more: true,
+            next_cursor: "opaque#next",
+          },
+        },
+      },
+    ],
+  };
+  let boardCalls = 0;
+  let failPaying = true;
+  const request = vi.fn(async (path: string) => {
+    if (!String(path).endsWith("/board")) {
+      return Response.json({ conversations: [], assignments: [], members: [] });
+    }
+    boardCalls += 1;
+    if (boardCalls === 2 && failPaying) throw new Error("offline");
+    return Response.json(boardWithoutJ);
+  });
+  vi.stubGlobal("fetch", request);
+  const store = new BoardStore("p");
+  const stop = store.start();
+  try {
+    await vi.waitFor(() => expect(store.snapshot().data).not.toBeNull());
+    expect(boardCalls).toBe(1);
+    // The job's card is not loaded on this board, yet its success debt
+    // must trigger a paying refresh (round 7, item 7-C).
+    await savePendingBoardRefresh("j-unloaded");
+    await vi.waitFor(() => expect(boardCalls).toBe(2), { timeout: 10000 });
+    // That refresh failed: the debt survives, and the next notification
+    // re-triggers the paying refresh instead of the debt being stranded.
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(loadPendingBoardRefreshes().map((debt) => debt.job_id)).toContain("j-unloaded");
+    failPaying = false;
+    await savePendingBoardRefresh("other-job");
+    await vi.waitFor(() => expect(boardCalls).toBe(3), { timeout: 10000 });
+    // The covering load landed: the debt is discharged on landing.
+    await vi.waitFor(
+      () =>
+        expect(loadPendingBoardRefreshes().map((debt) => debt.job_id)).not.toContain(
+          "j-unloaded",
+        ),
+      { timeout: 10000 },
+    );
+  } finally {
+    stop();
+    window.localStorage.clear();
+  }
+});

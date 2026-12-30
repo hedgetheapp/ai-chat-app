@@ -97,9 +97,35 @@ export async function allocateOrderSeq(): Promise<number> {
     try {
       return (await locks.request(SEQ_LOCK_NAME, attempt)) as number;
     } catch {
-      // The lock manager itself is unavailable: fall through to the
-      // module-level chain. The read-modify-write stays one synchronous
-      // step, so it cannot interleave with another tab's either.
+      // Review round 7, item 10-A: when the lock manager itself works
+      // but THIS counter's lock request is rejected, cross-tab mutual
+      // exclusion for the counter could not be obtained. The module-level
+      // FIFO chain serializes only this tab, and a synchronous
+      // read-modify-write can still interleave with another tab's,
+      // letting the counter move backwards (reproduced). Monotonicity
+      // cannot be guaranteed, so this is an allocation FAILURE (0):
+      // callers refuse the save/publication instead of degrading to an
+      // unguaranteed order. The probe distinguishes that case from the
+      // lock manager being unavailable as a whole (every request
+      // rejected — the degraded mode closed item 8 is built on, where
+      // the local chain remains the only serialization that exists):
+      // only the selective rejection fails the allocation.
+      let managerAlive = false;
+      try {
+        await locks.request(`${SEQ_LOCK_NAME}:probe`, () => true);
+        managerAlive = true;
+      } catch {
+        managerAlive = false;
+      }
+      if (managerAlive) {
+        // One retry: a transient rejection must not fail a save that a
+        // working manager can still serialize.
+        try {
+          return (await locks.request(SEQ_LOCK_NAME, attempt)) as number;
+        } catch {
+          return 0;
+        }
+      }
     }
   }
   return withLocalLock(SEQ_LOCAL_KEY, attempt);
@@ -436,6 +462,12 @@ export type ApprovalResolutionMeta = {
   // Project saved in the record at send time, when known: lets a board
   // refresh for a success whose job card it has not loaded (item 7-B).
   project_id?: string;
+  // Review round 7, item 4-B: an entry written while its publication is
+  // still in flight (shared slot not yet stored) is NOT a confirmed
+  // resolution. Readers must never settle (clear a record, adopt an
+  // outcome) on a pending entry; only the completed publication — the
+  // entry rewritten without this flag once the slot is stored — counts.
+  pending?: boolean;
 };
 
 function parseResolutionRow(
@@ -469,6 +501,7 @@ function parseResolutionRow(
   };
   if (typeof row.project_id === "string" && row.project_id.length > 0)
     meta.project_id = row.project_id;
+  if (row.pending === true) meta.pending = true;
   return { resolution, meta };
 }
 
@@ -508,7 +541,9 @@ function loadResolutionEntries(jobId: string): ApprovalResolutionMeta[] {
       const key = store.key(i);
       if (!key || !key.startsWith(`${RESOLUTION_ENTRY_KEY_PREFIX}${jobId}:`)) continue;
       const parsed = readResolutionRow(key, jobId);
-      if (parsed) entries.push(parsed.meta);
+      // Pending entries (publication still in flight, item 4-B round 7)
+      // are not confirmed results and are invisible to readers.
+      if (parsed && !parsed.meta.pending) entries.push(parsed.meta);
     }
   } catch {
     return entries;
@@ -574,18 +609,25 @@ export async function saveApprovalResolution(
     if (existing) {
       if (existing.operation_id === operationId) {
         if (existing.resolution !== resolution) return "superseded";
-        // Already published. Make sure the per-operation entry exists
-        // too (best effort — the shared slot already carries it).
+        // Already published in the shared slot. Round 7, item 4-B: do
+        // NOT report "published" until the per-operation entry is also
+        // stored in confirmed form — returning success while that save
+        // is unverified let a later rollback erase the only durable
+        // copy of the result.
         const existingMeta = loadApprovalResolutionMeta(jobId);
+        const entryRow = readResolutionRow(entryKeyFor(jobId, operationId), jobId);
         if (
           existingMeta &&
           existingMeta.operation_id === operationId &&
-          !readResolutionRow(entryKeyFor(jobId, operationId), jobId)
+          (!entryRow || entryRow.meta.pending)
         ) {
           try {
-            store.setItem(entryKeyFor(jobId, operationId), JSON.stringify(existingMeta));
+            store.setItem(
+              entryKeyFor(jobId, operationId),
+              JSON.stringify({ ...existingMeta, pending: undefined }),
+            );
           } catch {
-            // The shared slot remains authoritative for this operation.
+            return "failed";
           }
         }
         return "published";
@@ -610,22 +652,29 @@ export async function saveApprovalResolution(
     // BEFORE anything is written, and a failed allocation makes the
     // whole publication "failed" — the result is never stored in a form
     // that later readers could only order by wall clock.
-    const entrySeq = await allocateOrderSeq();
+    // Round 7, item 9-B: an entry already stored for THIS operation
+    // keeps its original publication seq across a delayed re-publication.
+    // Re-stamping it would make the older operation look causally newer
+    // than a later operation that resolved in between, inverting the
+    // superseding judgement.
+    const priorEntry = readResolutionRow(entryKeyFor(jobId, operationId), jobId);
+    const entrySeq =
+      priorEntry && priorEntry.meta.seq > 0 ? priorEntry.meta.seq : await allocateOrderSeq();
     const slotSeq = await allocateOrderSeq();
     if (entrySeq === 0 || slotSeq === 0) return "failed";
-    // The per-operation entry is written FIRST (round 6, item 4-B): it
-    // is the newest result's last-resort home, under a key no other
-    // operation's publish can overwrite. If it cannot be stored (quota),
-    // the publication is "failed" as a whole and the shared slot is left
-    // untouched — an older operation's late publish can then never
-    // become the only surviving copy of the newest result by overwriting
-    // the slot after this operation's record was cleared. The caller
-    // keeps the unconfirmed record, so the outcome stays recoverable by
-    // a same-ID resend.
+    // The per-operation entry is written FIRST (round 6, item 4-B), but
+    // as PENDING (round 7, item 4-B): until the shared slot below is
+    // stored and the entry is rewritten in confirmed form, no reader
+    // may treat it as a confirmed result — another tab's recovery must
+    // not clear the unconfirmed record on the strength of a publication
+    // that may still roll back. If the pending entry cannot be stored
+    // (quota), the publication is "failed" as a whole and the shared
+    // slot is left untouched. The caller keeps the unconfirmed record,
+    // so the outcome stays recoverable by a same-ID resend.
     try {
       store.setItem(
         entryKeyFor(jobId, operationId),
-        JSON.stringify({ ...base, at: Date.now(), seq: entrySeq }),
+        JSON.stringify({ ...base, at: Date.now(), seq: entrySeq, pending: true }),
       );
     } catch {
       return "failed";
@@ -639,14 +688,31 @@ export async function saveApprovalResolution(
       // The publication is all-or-nothing: roll the entry back so a
       // failed publication leaves no readable trace of the result
       // anywhere (the caller keeps the record, and the previous shared
-      // state stays exactly as it was).
+      // state stays exactly as it was). Round 7, item 4-B: the rollback
+      // removes the entry ONLY while it is still this publication's
+      // pending entry — if another tab completed the same operation's
+      // publication in the meantime, its confirmed entry must survive.
       try {
-        store.removeItem(entryKeyFor(jobId, operationId));
+        const nowEntry = readResolutionRow(entryKeyFor(jobId, operationId), jobId);
+        if (nowEntry?.meta.pending && nowEntry.meta.seq === entrySeq)
+          store.removeItem(entryKeyFor(jobId, operationId));
       } catch {
-        // Best effort: a stranded entry is still ordered causally by
-        // its record seq, so readers stay consistent.
+        // Best effort: a stranded pending entry is invisible to readers.
       }
       return "failed";
+    }
+    // The slot is stored: the publication is complete. Rewrite the entry
+    // in confirmed form (same seq). A failure here is not fatal — the
+    // slot itself is a confirmed copy for this operation and readers
+    // consult it — but the pending entry stays invisible until a later
+    // re-publication confirms it.
+    try {
+      store.setItem(
+        entryKeyFor(jobId, operationId),
+        JSON.stringify({ ...base, at: Date.now(), seq: entrySeq }),
+      );
+    } catch {
+      // Slot remains authoritative for this operation (see above).
     }
     changed = true;
     return "published";
@@ -723,6 +789,51 @@ export function loadAllApprovalResolutions(): ApprovalResolutionMeta[] {
     if (meta) result.push(meta);
   }
   return result;
+}
+
+/**
+ * Review round 7, item 7-B: a project learned only AFTER a resolution was
+ * published (an old-format record auto-recovered and cleared before the
+ * detail read revealed the project) is propagated onto the already
+ * published shared resolution, preserving both order stamps. Boards that
+ * never loaded the job's card are addressed by this project, so without
+ * this backfill they would never refresh. Returns true when a stored
+ * resolution was updated.
+ */
+export async function updateApprovalResolutionProject(
+  jobId: string,
+  projectId: string,
+): Promise<boolean> {
+  const store = storage();
+  if (!store || !projectId) return false;
+  let changed = false;
+  try {
+    await withUnconfirmedApprovalLockOrLocal(jobId, () => {
+      const meta = loadApprovalResolutionMeta(jobId);
+      if (!meta || meta.project_id) return;
+      const row = { ...meta, project_id: projectId };
+      delete row.pending;
+      try {
+        store.setItem(entryKeyFor(jobId, meta.operation_id), JSON.stringify(row));
+        changed = true;
+      } catch {
+        // Keep the slot update attempt below; either copy carries it.
+      }
+      const slot = readResolutionRow(`${RESOLUTION_KEY_PREFIX}${jobId}`, jobId);
+      if (slot && slot.resolution.operation_id === meta.operation_id) {
+        try {
+          store.setItem(`${RESOLUTION_KEY_PREFIX}${jobId}`, JSON.stringify(row));
+          changed = true;
+        } catch {
+          // The entry copy above may still have been updated.
+        }
+      }
+    });
+  } catch {
+    return false;
+  }
+  if (changed) notifyUnconfirmedChanged();
+  return changed;
 }
 
 /**
@@ -804,9 +915,12 @@ export function loadConfirmedResolutionFor(
 ): SavedApprovalResolution | null {
   // The per-operation entry is authoritative for its own operation: it
   // survives even when the shared slot was overwritten by another
-  // operation's late publish (round 5, item 4-B).
+  // operation's late publish (round 5, item 4-B). A PENDING entry
+  // (round 7, item 4-B) is a publication still in flight and confirms
+  // nothing on its own.
   const entry = readResolutionRow(entryKeyFor(jobId, operationId), jobId);
-  if (entry && entry.resolution.operation_id === operationId) return entry.resolution;
+  if (entry && !entry.meta.pending && entry.resolution.operation_id === operationId)
+    return entry.resolution;
   const shared = loadApprovalResolution(jobId);
   return shared && shared.operation_id === operationId ? shared : null;
 }

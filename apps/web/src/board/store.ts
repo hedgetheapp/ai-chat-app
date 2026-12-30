@@ -669,9 +669,18 @@ export class BoardStore {
         .filter((card) => card.card_type === "job")
         .map((card) => card.card_key),
     );
+    // Round 7, item 7-C: whether this board has APPROVAL-WAITING
+    // content it has not loaded yet (an unloaded page the debt's job
+    // may sit on — approval debts only ever concern that group, and
+    // scoping the check to it keeps unrelated pagination, e.g. the
+    // completed history, from making every stray debt this board's
+    // business).
+    const hasUnloaded = data.columns.some((col) => {
+      const part = col.groups.awaiting_action;
+      return part.omitted_count > 0 || part.has_more || part.total_count > part.cards.length;
+    });
     let needed = false;
     for (const debt of loadPendingBoardRefreshes()) {
-      if (!jobs.has(debt.job_id)) continue;
       const arrival = pageArrivals?.find((entry) =>
         entry.cards.some((card) => card.card_type === "job" && card.card_key === debt.job_id),
       );
@@ -694,6 +703,23 @@ export class BoardStore {
         clearPendingBoardRefresh(debt.job_id);
         this.triggeredDebts.delete(key);
         continue;
+      }
+      // Round 7, item 7-C: a debt is NOT skipped just because this board
+      // has not loaded the job's card — the success changed this board's
+      // totals whether or not the card sits on a loaded page, and
+      // skipping it stranded the debt forever. But a debt with no
+      // connection to this board must not trigger (or abort) this
+      // board's loads: the connection is either a shared resolution
+      // addressed to this board's project, or unloaded board content
+      // the job may sit on. A debt provably addressed to a DIFFERENT
+      // project is always skipped.
+      if (!jobs.has(debt.job_id)) {
+        const addressed = loadAllApprovalResolutions().find((r) => r.job_id === debt.job_id);
+        if (addressed?.project_id) {
+          if (addressed.project_id !== this.project) continue;
+        } else if (!hasUnloaded) {
+          continue;
+        }
       }
       if (!this.triggeredDebts.has(key)) {
         this.triggeredDebts.set(key, this.loadsStarted);

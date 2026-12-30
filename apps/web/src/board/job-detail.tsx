@@ -39,6 +39,7 @@ import {
   subscribeUnconfirmedApprovals,
   supersedingResolution,
   type UnconfirmedApproval,
+  updateApprovalResolutionProject,
 } from "./approval-unconfirmed";
 import { useGoToConversation } from "./landing";
 import { BatonView, CancelControl, FetchFailure, Records, Section, Status, Times } from "./parts";
@@ -162,10 +163,17 @@ function useDetail(id: string, operations: Operations) {
   });
   const refreshRef = useRef<() => void>(() => undefined);
   // Causal order / wall time at the START of the latest detail read
-  // (round 6, item 4-A): a response is only known to reflect events up
+  // whose response was actually ADOPTED for display (round 6, item 4-A;
+  // round 7, item 4-A): a response is only known to reflect events up
   // to its start, so "the displayed detail already reflects a shared
-  // resolution" must be judged against the moment the read began, not
-  // the moment its response happened to arrive.
+  // resolution" must be judged against the moment the ADOPTED read
+  // began. Round 7: the stamp used to be taken when a read STARTED —
+  // while that read was still in flight the screen kept showing the
+  // previous detail, yet the stamp already claimed the new read's
+  // start, so a resolution published before the in-flight read began
+  // was misjudged as "already reflected" and a tap on the old display
+  // sent a new operation_id. The stamp is therefore committed only
+  // when a response lands and is adopted (see below).
   const readStartRef = useRef<{ order: number; at: number }>({ order: 0, at: 0 });
   useEffect(() => {
     let owner: AbortController | null = null;
@@ -178,11 +186,16 @@ function useDetail(id: string, operations: Operations) {
       owner = controller;
       const { signal } = controller;
       const version = beginRead();
-      readStartRef.current = { order: currentOrderSeq(), at: Date.now() };
+      const startOrder = currentOrderSeq();
+      const startAt = Date.now();
       try {
         const detail = await fetchJobDetail(id, signal);
         if (signal.aborted) return;
         if (detail.job.id !== id) throw new Error("different job");
+        // Adopted: this response's start now describes the displayed
+        // detail (round 7, item 4-A). A read still in flight — or one
+        // that fails — never moves the stamp.
+        readStartRef.current = { order: startOrder, at: startAt };
         const { status } = detail.job;
         recordRead(detail.job, version, Date.now());
         void findTitle(detail.job, signal).catch(() => undefined);
@@ -243,6 +256,14 @@ function JobBody({
   const { subscribeOperation, operationFor } = operations;
   const { detail, received, retry, error, changed, readStartRef } = useDetail(route.id, operations);
   const projectRef = useRef<string | null>(null);
+  // Latest eligibility judgement, refreshed on every render (round 7,
+  // item 11): the recovery's re-settle path re-reads this after its
+  // asynchronous wait, so a fresh approval is only started when the
+  // CURRENTLY displayed detail still qualifies for the tapped target.
+  const eligibilityRef = useRef<{
+    canApprove: boolean;
+    target: VerifiedApprovalTarget | null;
+  } | null>(null);
   const detailRefreshRef = useRef<() => void>(() => undefined);
   useEffect(() => {
     detailRefreshRef.current = retry;
@@ -261,6 +282,7 @@ function JobBody({
     detailRefreshRef,
     received,
     readStartRef,
+    eligibilityRef,
   );
   const operation = useSyncExternalStore(
     subscribeOperation,
@@ -406,6 +428,7 @@ function JobBody({
   // Same conversation value the summary receives, so display and the approve
   // button share one eligibility judgement (§3).
   const eligibility = approvalEligibility(displayJob, error ? null : conversation);
+  eligibilityRef.current = eligibility;
   return (
     <div
       className="flex h-full min-h-0 flex-col"
@@ -625,6 +648,11 @@ function JobBody({
                 {approval.message && (
                   <span role="status" aria-live="polite" className="w-full text-xs">
                     {approval.message}
+                  </span>
+                )}
+                {approval.notice && (
+                  <span role="status" aria-live="polite" className="w-full text-xs">
+                    {approval.notice}
                   </span>
                 )}
               </>
@@ -1119,6 +1147,9 @@ export function useApprovalRecovery(
   detailRefreshRef: { current: () => void },
   detailReceived: number,
   detailReadStartRef?: { current: { order: number; at: number } },
+  eligibilityRef?: {
+    current: { canApprove: boolean; target: VerifiedApprovalTarget | null } | null;
+  },
 ) {
   const [record, setRecord] = useState<UnconfirmedApproval | null>(() =>
     loadUnconfirmedApproval(jobId),
@@ -1126,6 +1157,13 @@ export function useApprovalRecovery(
   const [sending, setSending] = useState(false);
   const [outcome, setOutcome] = useState<ApprovalOutcome>(null);
   const [message, setMessage] = useState("");
+  // Round 7, item 9-C: a re-settle failure (the surviving record could
+  // not be cleared / re-published) is reported SEPARATELY from the
+  // already-confirmed outcome in `message`. Overwriting the confirmed
+  // refusal's reason with the deletion-failure guidance erased it;
+  // the two facts now live in two fields and are rendered as two
+  // distinct status lines.
+  const [notice, setNotice] = useState("");
   // Review round 4, item 8: the operation whose outcome this screen has
   // confirmed. A record for that operation may survive in storage when
   // its clear failed; it is confirmed, not unconfirmed, and the record
@@ -1428,19 +1466,24 @@ export function useApprovalRecovery(
   useEffect(() => {
     const inStorage = loadPendingBoardRefreshes().some((debt) => debt.job_id === jobId);
     if (!inStorage) {
-      // The debt is gone: a covering board load discharged it (or it was
-      // never persisted — the storage-failure case of round 5, item 7-C,
-      // where this screen's own nudge below is the only payment path and
-      // the in-memory flag alone drives it).
-      if (pendingBoardProject.current && !debtRecheckIssued.current) {
+      // The debt is gone: a covering board load discharged it on landing
+      // (round 7, item 7-C) — the payment is complete, so both the
+      // in-memory flag and the issued mark are released.
+      if (debtRecheckIssued.current) {
+        debtRecheckIssued.current = false;
+        pendingBoardProject.current = false;
+        return;
+      }
+      // It was never persisted — the storage-failure case of round 5,
+      // item 7-C, where this screen's own nudge below is the only
+      // payment path and the in-memory flag alone drives it.
+      if (pendingBoardProject.current) {
         // Not persisted but still owed from this screen: pay it directly
         // now that the project is known.
         if (!projectRef.current) return;
         pendingBoardProject.current = false;
         debtRecheckIssued.current = true;
         operations.recheck(projectRef.current, jobId, true);
-      } else if (!pendingBoardProject.current) {
-        debtRecheckIssued.current = false;
       }
       return;
     }
@@ -1454,11 +1497,22 @@ export function useApprovalRecovery(
   // lacks one. A later resolution of that record — from any screen —
   // then publishes the project with the result, so boards that never
   // loaded the job's card are notified too.
+  // Round 7, item 7-B: the stamping above only ran while the record
+  // survived. When auto-recovery already resolved and cleared the
+  // record BEFORE the project became known, the project is backfilled
+  // onto the already-published shared resolution instead, so boards
+  // that never loaded the card are still addressed by it.
   useEffect(() => {
     if (!projectRef.current) return;
     const current = loadUnconfirmedApproval(jobId);
     if (current && !current.project_id) {
       void saveUnconfirmedApproval({ ...current, project_id: projectRef.current });
+      return;
+    }
+    if (!current) {
+      const meta = loadApprovalResolutionMeta(jobId);
+      if (meta && !meta.project_id)
+        void updateApprovalResolutionProject(jobId, projectRef.current);
     }
   });
 
@@ -1467,6 +1521,12 @@ export function useApprovalRecovery(
   useEffect(
     () =>
       subscribeUnconfirmedApprovals(() => {
+        // Round 7, item 7-C: a fresh notification is a new trigger
+        // opportunity for a persisted board-refresh debt. Releasing the
+        // one-shot issued mark here lets the debt effect re-issue the
+        // direct recheck after an earlier paying GET failed, instead of
+        // the debt being stranded by this screen's own earlier attempt.
+        debtRecheckIssued.current = false;
         const current = loadUnconfirmedApproval(jobId);
         const held = recordRef.current;
         const shared = loadApprovalResolution(jobId);
@@ -1644,6 +1704,7 @@ export function useApprovalRecovery(
       outcome === "state_changed"
     )
       return;
+    if (live.current) setNotice("");
     // §5 multi-screen rule: if any screen already holds a record for this
     // job, adopt it — never generate, save or send a second operation_id.
     const existing = loadUnconfirmedApproval(jobId);
@@ -1682,8 +1743,11 @@ export function useApprovalRecovery(
           removed = false;
         }
         if (!removed && loadUnconfirmedApproval(jobId)) {
+          // Round 7, item 9-C: the settle failure is reported in the
+          // separate `notice` field — the confirmed refusal's reason in
+          // `message` (restored by applyResolution above) stays intact.
           if (live.current)
-            setMessage(
+            setNotice(
               "確定済みの承認記録を削除できなかったため、新しい承認を開始できませんでした。通信状態を確認してから、もう一度お試しください。",
             );
           return;
@@ -1691,9 +1755,12 @@ export function useApprovalRecovery(
       }
       if (loadUnconfirmedApproval(jobId)) {
         // The settle attempt left the record in place (its clear still
-        // fails): do not stack a new operation_id on top of it.
+        // fails): do not stack a new operation_id on top of it. The
+        // failure goes to `notice`, never over the confirmed outcome's
+        // message (round 7, item 9-C) — including when the recheck
+        // itself failed on the network before any deletion was tried.
         if (live.current)
-          setMessage(
+          setNotice(
             "確定済みの承認記録を削除できなかったため、新しい承認を開始できませんでした。通信状態を確認してから、もう一度お試しください。",
           );
         return;
@@ -1709,6 +1776,30 @@ export function useApprovalRecovery(
       // the pre-deletion check alone cannot see results that landed
       // while the clear was in flight.
       if (reconcileSharedBeforeSend()) return;
+      // Round 7, item 11: the settle above waited on a same-ID resend.
+      // While it was in flight, the detail this screen displays may
+      // have lost its approval eligibility (the job was cancelled
+      // elsewhere, the verified target vanished, or the re-read
+      // failed). Re-check the CURRENTLY adopted detail's eligibility
+      // against the target verified at tap time before saving any new
+      // record: a screen that already knows approval is impossible
+      // must not start a new operation_id with the stale target.
+      if (eligibilityRef) {
+        const now = eligibilityRef.current;
+        if (
+          !target ||
+          !now?.canApprove ||
+          !now.target ||
+          now.target.document_id !== target.document_id ||
+          now.target.revision !== target.revision
+        ) {
+          if (live.current)
+            setMessage(
+              "承認の状態が変わったため、新しい承認を開始できませんでした。最新の状態を確認してください。",
+            );
+          return;
+        }
+      }
       // Fall through: start the fresh approval below.
     } else {
       // Round 5/6, item 4-A: starting a new approval must reconcile the
@@ -1766,6 +1857,7 @@ export function useApprovalRecovery(
     sending,
     outcome,
     message,
+    notice,
     approve,
     recheckRecord,
     blocked: externalPending,
@@ -1787,7 +1879,7 @@ export function ApprovalActions({
   recovery: ApprovalRecovery;
 }) {
   const hint = useId();
-  const { record, sending, outcome, message, approve, recheckRecord, blocked } = recovery;
+  const { record, sending, outcome, message, notice, approve, recheckRecord, blocked } = recovery;
   const done = outcome === "approved";
   const targetGone = outcome === "target_gone";
   const stateChanged = outcome === "state_changed";
@@ -1850,6 +1942,11 @@ export function ApprovalActions({
       {message && (
         <span role="status" aria-live="polite" className="w-full text-xs">
           {message}
+        </span>
+      )}
+      {notice && (
+        <span role="status" aria-live="polite" className="w-full text-xs">
+          {notice}
         </span>
       )}
     </>
