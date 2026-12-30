@@ -701,6 +701,20 @@ internal class FileApprovalPendingStore(
             }
             if (!proofStillGrounded) chainUnsentProofOp = null
         }
+        // Round 27 (mandatory 11-1): the recorded obtained-marker
+        // proof candidate is revoked by the same rule — a different
+        // content actually obtained here ends its basis.
+        val recordedOp = chainObtainedMarkerProofOp
+        if (recordedOp != null) {
+            val recordingStillGrounded = when (parsed) {
+                is FailedMarker.Uncommitted ->
+                    parsed.record.operationId == recordedOp
+                is FailedMarker.Settled ->
+                    parsed.operationId == recordedOp
+                else -> false
+            }
+            if (!recordingStillGrounded) chainObtainedMarkerProofOp = null
+        }
         return parsed
     }
 
@@ -1382,23 +1396,19 @@ internal class FileApprovalPendingStore(
         // and are left exactly as they are, and only bytes whose own
         // verdict is Failed — content PROVEN incomplete by the very
         // bytes in hand — are sanitized.
-        var raw = readRaw(failedSaveFile(jobId))
-        if (raw !is ReadResult.Ok) {
-            // Round 27 (mandatory 11-1): ONE retry of the
-            // acquisition itself. Rounds 20–26 returned on the first
-            // failed read, so when the unsent proof had been
-            // established only at the end-state evaluation and the
-            // final cleanup's tombstone re-read failed transiently,
-            // the cleanup was abandoned and the established proof
-            // discarded with it — the proven-incomplete remnant
-            // stranded the proven-unsent operation as permanently
-            // Unreadable. A transient fault is retried in place; a
-            // slot that STILL cannot be read is left untouched
-            // exactly as before (its content is unknown, not proven
-            // incomplete).
-            raw = readRaw(failedSaveFile(jobId))
-            if (raw !is ReadResult.Ok) return
-        }
+        val raw = readRaw(failedSaveFile(jobId))
+        if (raw !is ReadResult.Ok) return
+        // Round 27 (mandatory 11-1): a transient failure of THIS
+        // single acquisition does not discard an established proof —
+        // the proof is a chain-scoped fact held by the caller, and
+        // ensureFailedSaveNeverSendable attempts this cleanup a
+        // second time at the very end of the ending sequence, so a
+        // cleanup whose first read failed transiently is completed
+        // there instead of stranding the proven-unsent operation as
+        // permanently Unreadable. (An in-place retry here was tried
+        // first and rejected: it consumed read faults staged for the
+        // end-state evaluation and changed the chain's acquisition
+        // choreography — see the round-27 CI diagnosis.)
         if (failedSaveVerdict(raw.value) !is ReadResult.Failed) return
         // Replace with this operation's armed form, or — when even
         // that write fails — delete outright (the F: marker and the
@@ -1866,18 +1876,16 @@ internal class FileApprovalPendingStore(
                     }
                     // Round 27 (mandatory 11-1): a complete F:/S:
                     // marker obtained by THIS pre-write acquisition
-                    // completes an unsent proof together with a
-                    // commit-files-gone confirmation ESTABLISHED
-                    // earlier in this chain — the acquisition must
-                    // not be used only for the healthy-settled
+                    // must not be used only for the healthy-settled
                     // memory. Round 26 used the F: obtained here
                     // (e.g. at the chain tail's atomic S attempt)
                     // for nothing, so the proof was lost when every
-                    // later marker acquisition failed. The gone
-                    // confirmation is judged from the chain's
-                    // established set alone (no fresh reads here):
-                    // surviving evidence obtained since would have
-                    // revoked that entry already.
+                    // later marker acquisition failed. The obtained
+                    // operation is recorded in
+                    // chainObtainedMarkerProofOp; the exhaust exit
+                    // probe later combines the recording with an
+                    // established commit-files-gone confirmation to
+                    // establish the unsent proof.
                     val obtainedOp = when {
                         text == null -> null
                         text.startsWith("F:") -> try {
@@ -1889,22 +1897,26 @@ internal class FileApprovalPendingStore(
                             .takeIf { isCompleteOperationId(it) }
                         else -> null
                     }
-                    if (obtainedOp != null &&
-                        commitFilesGoneKey(jobId, obtainedOp) in
-                            commitFilesGoneConfirmed) {
-                        chainUnsentProofOp = obtainedOp
+                    // The acquisition is RECORDED, not turned into
+                    // the proof directly: the proof is established
+                    // at the chain's judgement points (the exhaust
+                    // exit probe combines this recording with an
+                    // established commit-files-gone confirmation).
+                    // Establishing it here would short-circuit the
+                    // exit probe and its gone re-check — the round-27
+                    // first CI run showed exactly that regression
+                    // (the staged re-check faults of the round-24/25
+                    // tests never fired). Content actually obtained
+                    // that is NOT a complete F:/S: revokes both the
+                    // recording and a standing proof, exactly as in
+                    // readFailedMarker.
+                    if (obtainedOp != null) {
+                        chainObtainedMarkerProofOp = obtainedOp
+                    } else if (text != null || previous.isNotEmpty()) {
+                        chainObtainedMarkerProofOp = null
                     }
-                    // Round 27 (mandatories 13/18/21): content
-                    // obtained by this acquisition that does NOT
-                    // ground an established unsent proof revokes
-                    // that proof, exactly as in readFailedMarker —
-                    // this pre-write acquisition is a marker
-                    // acquisition like any other, and a "C:<op>"
-                    // standing here must not leave an older proof
-                    // alive for the final cleanup.
                     val hookProofOp = chainUnsentProofOp
-                    if (text != null && hookProofOp != null &&
-                        obtainedOp != hookProofOp) {
+                    if (hookProofOp != null && obtainedOp != hookProofOp) {
                         chainUnsentProofOp = null
                     }
                 }
@@ -4866,6 +4878,19 @@ internal class FileApprovalPendingStore(
      */
     private var chainUnsentProofOp: String? = null
 
+    /** Round 27 (mandatory 11-1): the operation of a complete F:/S:
+     *  marker ACTUALLY OBTAINED by a marker acquisition inside this
+     *  chain (e.g. an atomic settled write's pre-write read), recorded
+     *  for the end-state judgement. The proof itself is established
+     *  only at the chain's judgement points (the exhaust exit probe),
+     *  combined with an established commit-files-gone confirmation —
+     *  recording alone does not change the chain's flow, so the
+     *  acquisition choreography of earlier rounds is preserved. The
+     *  recording is revoked the moment a different marker content is
+     *  actually obtained (see readFailedMarker and the pre-write
+     *  acquisition in writeSettledMarker). */
+    private var chainObtainedMarkerProofOp: String? = null
+
     /**
      * Round 25 (mandatory 11-1): the operation whose complete F:/S:
      * marker the most recent [failedSavePresentRisk] evaluation's
@@ -4893,6 +4918,7 @@ internal class FileApprovalPendingStore(
 
     private fun ensureFailedSaveNeverSendable(record: PendingApproval) {
         chainUnsentProofOp = null
+        chainObtainedMarkerProofOp = null
         // Round 26 (mandatory 11-1): a new chain is a new unit for
         // the established commit-files-gone confirmations.
         commitFilesGoneConfirmed.clear()
@@ -4930,25 +4956,51 @@ internal class FileApprovalPendingStore(
         // therefore never manufacture a sendable state.
         if (chainUnsentProofOp == record.operationId) {
             sanitizeIncompleteFailedSaveTombstone(record.jobId, record.operationId)
+            // Round 27 (mandatory 11-1): a SECOND cleanup attempt at
+            // the very end of the ending sequence. The first
+            // attempt's single tombstone acquisition may have failed
+            // transiently (the cleanup then leaves the slot
+            // untouched by design); the established proof is held
+            // until here, so the retry completes the cleanup instead
+            // of discarding the proof with the failed attempt. When
+            // the first attempt already completed, this is a no-op
+            // (the slot reads Absent or a valid form and is left
+            // exactly as it is).
+            sanitizeIncompleteFailedSaveTombstone(record.jobId, record.operationId)
             // Round 27 (mandatories 13/18/21): sendability is
-            // RE-EVALUATED after this final cleanup. The cleanup
-            // itself changes the state (it may delete the
-            // incomplete tombstone that was the last thing standing
-            // against a sendable combination), so a proof-based
-            // cleanup must never be the chain's last word: if the
-            // state it leaves behind would restore the failed save
-            // as sendable, the remedies run once more against that
-            // new state, and a proof re-established there earns one
-            // last cleanup. (Round 27 also revokes the proof itself
-            // the moment a different marker content is actually
-            // obtained — see readFailedMarker — so this
+            // RE-EVALUATED after this final cleanup — in the precise
+            // shape the cleanup itself can create. The cleanup may
+            // delete the incomplete tombstone that was the last
+            // thing standing against a sendable combination; that
+            // resurrection requires the marker to stand COMMITTED
+            // for this operation over a present body (body +
+            // "C:<op>" is what load() restores as Present once the
+            // tombstone no longer classifies it incomplete). If the
+            // marker actually obtained now is exactly that, the
+            // remedies run once more against the new state. The
+            // worst-case evaluation is deliberately NOT reused
+            // here: it also fires on acquisition artefacts (an
+            // existence-Uncertain commit channel reads as "could
+            // name the operation") that the cleanup did not create
+            // and that must not convert a proven F:-marked unsent
+            // state into a settled one — the round-27 first CI run
+            // showed that regression on the round-26
+            // evaluation-proof tests. (The proof itself is also
+            // revoked the moment a different marker content is
+            // actually obtained — see readFailedMarker — so this
             // re-evaluation is the second, independent line.)
-            // BISECT-DISABLED (round 27 CI diagnosis): the
-            // post-cleanup re-evaluation is temporarily disabled to
-            // isolate the round-27 CI failures.
-            Unit
+            val markerAfterCleanup = readFailedMarker(record.jobId)
+            if (markerAfterCleanup is FailedMarker.Committed &&
+                markerAfterCleanup.operationId == record.operationId) {
+                exhaustChainEndRemedies(record)
+                if (chainUnsentProofOp == record.operationId) {
+                    sanitizeIncompleteFailedSaveTombstone(
+                        record.jobId, record.operationId)
+                }
+            }
         }
         chainUnsentProofOp = null
+        chainObtainedMarkerProofOp = null
     }
 
     /**
@@ -5191,10 +5243,17 @@ internal class FileApprovalPendingStore(
                 // corrupt, the direct settled repair is attempted
                 // before returning — a repairable path is never
                 // left untried on the strength of "no send risk".
-                // BISECT-DISABLED (round 27 CI diagnosis): the
-                // corrupt-marker direct-repair probe is temporarily
-                // disabled to isolate the round-27 CI failures.
-                Unit
+                run {
+                    val corruptMarker = readFailedMarker(record.jobId)
+                    if (corruptMarker is FailedMarker.Corrupt &&
+                        ((readCommittedResult(record.jobId) as? ReadResult.Ok)?.value ==
+                            record.operationId ||
+                            (readRecoveryResult(record.jobId) as? ReadResult.Ok)?.value
+                                ?.operationId == record.operationId)) {
+                        writeSettledMarker(record.jobId, record.operationId) ||
+                            writeSettledMarkerDirect(record.jobId, record.operationId)
+                    }
+                }
                 // Round 24 (mandatory 11-1): the end-state evaluation
                 // itself can be the acquisition that completes the
                 // unsent proof — e.g. the chain tail's deletion
@@ -5210,6 +5269,21 @@ internal class FileApprovalPendingStore(
                 // purpose: a complete F:/S: marker for this
                 // operation with the commit files confirmed gone.
                 if (chainUnsentProofOp != record.operationId) {
+                    // Round 27 (mandatory 11-1): first, a complete
+                    // F:/S: marker obtained EARLIER in this chain by
+                    // any acquisition route (recorded in
+                    // chainObtainedMarkerProofOp — e.g. an atomic
+                    // settled write's pre-write read at the chain
+                    // tail) completes the proof together with an
+                    // established commit-files-gone confirmation,
+                    // even when every marker acquisition since then
+                    // failed. The recording is revoked the moment a
+                    // different content is actually obtained, so a
+                    // standing recording is current evidence.
+                    if (chainObtainedMarkerProofOp == record.operationId &&
+                        commitFilesGoneEstablished(record.jobId, record.operationId)) {
+                        chainUnsentProofOp = record.operationId
+                    }
                     // Round 25 (mandatory 11-1): first, the proof
                     // THIS evaluation's own marker acquisition
                     // completed (lastEvaluationProofOp) — it stands
