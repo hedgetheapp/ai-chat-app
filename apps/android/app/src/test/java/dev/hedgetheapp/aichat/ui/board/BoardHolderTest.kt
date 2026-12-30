@@ -1284,6 +1284,143 @@ class BoardHolderTest {
         }
     }
 
+    @Test fun priorRemnantlessFailedSaveDoesNotShadowLaterRemnantCleanup() {
+        // Mandatory 11-3 (round 25): TWO witnessed failed saves for
+        // the same job in one process. The FIRST (A) fails at the
+        // body temp write, before anything is published — it leaves
+        // no remnant at all (only its F: marker, which the normal
+        // FailedUnsent cleanup removes), but its registry entry
+        // stays. The SECOND (B) fails into the round-24 remnant
+        // shape (opMismatch + lone .committed=B). Round 24's
+        // job-level registry lookup returned only the FIRST entry,
+        // so every cleanup attempt asked the store for A, was
+        // refused on the .committed mismatch, and never reached B —
+        // the job stayed suppressed forever even though B's witness
+        // knowledge was registered and storage had recovered.
+        // Round 25 scans every registration for the job: A's stale
+        // entry does not block B's cleanup, and once the job reads
+        // None the stale entry is dropped.
+        val dir = java.io.File(System.getProperty("java.io.tmpdir"),
+            "u28-r25-" + System.nanoTime()).apply { mkdirs() }
+        try {
+            val probe = FileApprovalPendingStore(dir, "scope")
+            val mainPath = probe.fileFor("j")
+            val fsPath = mainPath.path + ".failedsave"
+            val clearedPath = mainPath.path + ".cleared"
+            val failedPath = mainPath.path + ".failed"
+            // --- Operation A: temp write fails, nothing published.
+            val tempFailingStore = FileApprovalPendingStore(dir, "scope",
+                writeOp = { f, bytes ->
+                    if (f.path == mainPath.path + ".new") false
+                    else try { f.writeBytes(bytes); true }
+                        catch (_: Exception) { false }
+                })
+            val fA = ApproveFixture(tempFailingStore)
+            val hA = fA.holder()
+            hA.approve()
+            assertTrue("A's save failed, so nothing may be sent",
+                fA.approveCalls.isEmpty())
+            val opA = (tempFailingStore.load("j") as? PendingApprovalLoad.FailedUnsent)
+                ?.record?.operationId
+            assertTrue("A must classify FailedUnsent (marker only, " +
+                "no remnant), was ${tempFailingStore.load("j")}", opA != null)
+            assertFalse("A must leave no .committed behind",
+                java.io.File(mainPath.path + ".committed").exists())
+            // --- Operation B: the round-24 remnant shape.
+            java.io.File(clearedPath).writeBytes("opX".toByteArray())
+            val aside = java.io.File(mainPath.path + ".failedsave.disarmed")
+            aside.mkdirs()
+            java.io.File(aside, "blocker").writeBytes(byteArrayOf(1))
+            var mismatchPublished = false
+            var bodyDeleteAttempts = 0
+            var bodyDeleted = false
+            var markerFaultFired = false
+            val faultyStore = FileApprovalPendingStore(dir, "scope",
+                readOp = { f ->
+                    if (f.path == fsPath && mismatchPublished &&
+                        try { f.readBytes().decodeToString() == "opMismatch" }
+                        catch (_: Exception) { false }) {
+                        throw java.io.IOException("post-mismatch verify fault")
+                    }
+                    if (f.path == clearedPath && mismatchPublished) {
+                        throw java.io.IOException("continuing guard slot read fault")
+                    }
+                    if (f.path == failedPath && bodyDeleted && !markerFaultFired) {
+                        markerFaultFired = true
+                        throw java.io.IOException("marker read fault right after body deletion")
+                    }
+                    f.readBytes()
+                },
+                markerWriteOp = { f, bytes ->
+                    val text = String(bytes, Charsets.UTF_8)
+                    when {
+                        f.path == fsPath && text.startsWith("C:") -> {
+                            mismatchPublished = true
+                            f.writeBytes("opMismatch".toByteArray()); true
+                        }
+                        f.path == fsPath && mismatchPublished -> false
+                        text.startsWith("S:") -> false
+                        else -> {
+                            val t = java.io.File(f.path + ".tmp")
+                            t.writeBytes(bytes); t.renameTo(f)
+                        }
+                    }
+                },
+                writeOp = { f, bytes ->
+                    if (mismatchPublished &&
+                        (f.path == fsPath || f.path == fsPath + ".tmp" ||
+                            f.path == failedPath)) false
+                    else try { f.writeBytes(bytes); true } catch (_: Exception) { false }
+                },
+                deleteOp = { f ->
+                    when {
+                        f.path.endsWith(".committed") -> false
+                        f.path == mainPath.path -> {
+                            bodyDeleteAttempts++
+                            if (bodyDeleteAttempts <= 3) false
+                            else {
+                                val deleted = f.delete()
+                                if (deleted) bodyDeleted = true
+                                deleted
+                            }
+                        }
+                        else -> f.delete()
+                    }
+                })
+            val fB = ApproveFixture(faultyStore)
+            val hB = fB.holder()
+            hB.approve()
+            assertTrue("B's save failed, so nothing may be sent",
+                fB.approveCalls.isEmpty())
+            assertTrue("the mismatch stage must actually have been reached",
+                mismatchPublished)
+            val opB = java.io.File(mainPath.path + ".committed").readText()
+            assertTrue("B must be a different operation than A",
+                opB != opA)
+            assertEquals("opMismatch", java.io.File(fsPath).readText())
+            assertEquals(PendingApprovalLoad.Unreadable,
+                FileApprovalPendingStore(dir, "scope").load("j"))
+            // --- Storage recovered: a fresh holder must clean B's
+            // remnant despite A's earlier registration, and free
+            // the job for a new explicit approval.
+            val f2 = ApproveFixture(FileApprovalPendingStore(dir, "scope"))
+            val h2 = f2.holder()
+            assertFalse("B's remnant must be cleaned even though A's " +
+                "remnant-less registration came first",
+                h2.flow.value.approvalPending)
+            assertEquals(PendingApprovalLoad.None,
+                FileApprovalPendingStore(dir, "scope").load("j"))
+            h2.approve()
+            assertEquals("the new explicit approval must be sent exactly once",
+                1, f2.approveCalls.size)
+            assertTrue("the new operation must use a fresh operation_id " +
+                "(A was $opA, B was $opB)",
+                f2.approveCalls[0] != opA && f2.approveCalls[0] != opB)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
     @Test fun holderDoesNotCallMarkRestrictedWhenReloadShowsDifferentOperation() {
         // Optional 1 (round 13): the store-level refusal of the
         // alternative restriction save is also verified through the

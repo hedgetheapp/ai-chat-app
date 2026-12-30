@@ -195,6 +195,21 @@ internal object FailedSaveRemnantRegistry {
         byKey.entries.firstOrNull { (k, v) ->
             k.substringBefore('\n') == scope && v.jobId == jobId
         }?.value
+    /**
+     * Round 25 (mandatory 11-3): EVERY registration for the job, in
+     * registration order. Round 24's job-level lookup returned only
+     * the FIRST entry, so a prior failed save that left NO remnant
+     * (its registration could never be cleaned — the store refuses
+     * without a lone .committed — and could never be dropped)
+     * permanently shadowed a later failed save whose remnant WAS
+     * cleanable: every cleanup attempt asked for the first entry,
+     * was refused on the operation mismatch, and never reached the
+     * later one.
+     */
+    @Synchronized fun forJobAll(scope: String, jobId: String): List<PendingApproval> =
+        byKey.entries.filter { (k, v) ->
+            k.substringBefore('\n') == scope && v.jobId == jobId
+        }.map { it.value }
     @Synchronized fun remove(scope: String, operationId: String) {
         byKey.remove(key(scope, operationId))
     }
@@ -662,10 +677,35 @@ internal class BoardHolder(
     private fun tryCleanFailedSaveRemnant(jobId: String): Boolean {
         val store = pendingStore ?: return false
         val scope = restrictionScope(jobId) ?: return false
-        val remnant = FailedSaveRemnantRegistry.forJob(scope, jobId) ?: return false
-        if (!store.clearFailedSaveRemnant(jobId, remnant.operationId)) return false
-        FailedSaveRemnantRegistry.remove(scope, remnant.operationId)
-        return true
+        // Round 25 (mandatory 11-3): scan EVERY registration for
+        // this job, not only the first. A registration whose failed
+        // save left no remnant is dropped once the store confirms
+        // the job holds nothing at all (load() == None); a
+        // registration whose remnant the store refuses for now
+        // (another operation's remnant still standing, channels
+        // unreadable) stays registered, but it no longer blocks the
+        // scan from reaching a later registration whose remnant IS
+        // cleanable.
+        val remnants = FailedSaveRemnantRegistry.forJobAll(scope, jobId)
+        if (remnants.isEmpty()) return false
+        var cleaned = false
+        for (remnant in remnants) {
+            if (store.clearFailedSaveRemnant(jobId, remnant.operationId)) {
+                FailedSaveRemnantRegistry.remove(scope, remnant.operationId)
+                cleaned = true
+            }
+        }
+        // Once the job holds nothing at all, every remaining
+        // registration for it is stale — a failed save that left no
+        // remnant (or whose remnant a co-registered cleanup just
+        // erased) — and is dropped, so it cannot shadow a future
+        // registration either.
+        if (store.load(jobId) is PendingApprovalLoad.None) {
+            for (remnant in FailedSaveRemnantRegistry.forJobAll(scope, jobId)) {
+                FailedSaveRemnantRegistry.remove(scope, remnant.operationId)
+            }
+        }
+        return cleaned
     }
 
     private fun resumeApproval(record: PendingApproval) {
