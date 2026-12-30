@@ -94,8 +94,9 @@ internal data class ThreadState(
     val paging: Boolean = false, val sending: Boolean = false, val failure: String? = null,
     val sendNotice: String? = null,
     val syncCursor: Long = 0L, val historyEpoch: Long = 0L, val resetFor: String? = null,
-    // U-34: quote selected in this thread (a reply or the root message). In-memory
-    // only; thread drafts persist text/recipients, never the quote snapshot.
+    // U-34: quote selected in this thread (a reply or the root message).
+    // Persisted with the thread draft (U-23②) so re-opening the thread
+    // restores it, exactly like the main conversation draft.
     val quote: Message? = null,
     // Presentation only; never use these records as eligible send recipients.
     val displayMembers: Map<String, Member> = emptyMap(),
@@ -115,20 +116,37 @@ internal data class ThreadState(
         effectiveRecipientIds.isEmpty() -> members.filter { !it.archived }.map { it.id }
         else -> effectiveRecipientIds.filter { id -> members.any { it.id == id && !it.archived } }
     }
-    val canPick: Boolean get() = resetFor == null && ready && !archived && threadId != null && rootRecipient != null
+    // U-34: a thread rooted at the user's own message has no origin recipient,
+    // but the Worker still allows branching from it. Picking recipients (the
+    // default is "all") and sending must stay possible there too.
+    val canPick: Boolean get() = resetFor == null && ready && !archived && threadId != null &&
+        (rootRecipient != null || root?.sender_type == "user")
     val canSend: Boolean get() = canPick && !recipientsInvalid && !sending && draft.isNotBlank() && sendTargets.isNotEmpty()
 }
 
 // Used at the live holder entry points, not as a new navigation/read/transport path.
 // Null means no direct accepted predecessor: do not adopt any other editor's contents.
 internal fun ThreadState.adoptAcceptedDraft(editor: DraftEditor?): ThreadState? =
-    if (editor?.adoptAcceptedClear() == true) copy(draft = "", sendNotice = null) else null
+    if (editor?.adoptAcceptedClear() == true) copy(draft = "", quote = null, sendNotice = null) else null
 
 internal fun ThreadState.localDraftData(editor: DraftEditor?): DraftData {
-    val ids = recipientIds ?: return editor?.version?.data?.copy(text = draft) ?: DraftData(draft)
+    val ids = recipientIds ?: return editor?.version?.data?.copy(text = draft, quote = quote)
+        ?: DraftData(draft, quote = quote)
     // Persist the explicit-all marker alongside the empty list, and the invalid
     // marker alongside an unresolvable selection, so both survive a restore.
-    return DraftData(draft, ids, allSelected = ids.isEmpty(), recipientsInvalid = recipientsInvalid)
+    // The quote snapshot rides along (U-34必須4) so it survives re-opening.
+    return DraftData(draft, ids, quote = quote, allSelected = ids.isEmpty(),
+        recipientsInvalid = recipientsInvalid)
+}
+
+// U-25② (applied to threads by U-34): while the destination is "all", quoting
+// an AI member's message auto-selects that member as the sole recipient.
+// An explicit selection (including the origin-only default) is never touched.
+internal fun ThreadState.withQuoteAutoRecipient(source: Message): ThreadState {
+    val sender = source.sender_member_id?.takeIf { source.sender_type == "ai_member" } ?: return this
+    if (recipientsInvalid || effectiveRecipientIds.isNotEmpty()) return this
+    if (members.none { it.id == sender && !it.archived }) return this
+    return copy(recipientIds = listOf(sender))
 }
 
 internal fun ThreadState.toggleDraftRecipient(id: String): ThreadState? {
@@ -264,7 +282,8 @@ internal class ThreadHolder(
     private val drafts = DeviceDrafts.thread(services, parentId, rootId)
     private val draftEdits = ThreadDraftEdits()
     private var conflict = false
-    private val mutable = MutableStateFlow(ThreadState(draft = drafts?.version?.data?.text.orEmpty()))
+    private val mutable = MutableStateFlow(ThreadState(
+        draft = drafts?.version?.data?.text.orEmpty(), quote = drafts?.version?.data?.quote))
     val state = mutable.asStateFlow()
     private val s get() = mutable.value
     private var run: CoroutineScope? = null
@@ -314,7 +333,21 @@ internal class ThreadHolder(
                 acceptOtherScreenClear()
                 val origin = ThreadRules.recipient(ThreadRules.rootSender(root), members)
                 val savedData = drafts?.version?.data
-                val selection = ThreadRules.draftSelection(origin, savedData?.recipients.orEmpty(),
+                // U-34: a user-authored root has no origin recipient, so the
+                // origin-based restore cannot run. Restore the saved explicit
+                // selection verbatim instead (invalid stays invalid), and fall
+                // back to the "all" default only when nothing was saved.
+                val selection = if (root.sender_type == "user") {
+                    when {
+                        savedData?.allSelected == true -> ThreadRules.DraftSelection(emptyList())
+                        savedData == null || savedData.recipients.isEmpty() ->
+                            ThreadRules.DraftSelection(null)
+                        else -> ThreadRules.DraftSelection(savedData.recipients,
+                            savedData.recipientsInvalid || savedData.recipients.any { id ->
+                                members.none { it.id == id && !it.archived }
+                            })
+                    }
+                } else ThreadRules.draftSelection(origin, savedData?.recipients.orEmpty(),
                     allSelected = savedData?.allSelected == true,
                     savedInvalid = savedData?.recipientsInvalid == true) { id ->
                     members.any { it.id == id && !it.archived }
@@ -436,11 +469,20 @@ internal class ThreadHolder(
         acceptOtherScreenClear()
         if (text != before) editDraft(s.copy(draft = text))
     }
+    // U-34必須5: quote changes go through editDraft like every other draft
+    // edit, so they advance draftEdits.count (the send-acceptance generation)
+    // and are persisted with the draft. A quote picked while an earlier send
+    // is being accepted therefore survives that send's completion handling.
     fun selectQuote(id: String) {
         if (run == null) return
-        s.selectQuoteSource(id)?.let { mutable.value = it }
+        acceptOtherScreenClear()
+        val selected = s.selectQuoteSource(id) ?: return
+        editDraft(selected.withQuoteAutoRecipient(selected.quote!!))
     }
-    fun clearQuote() { if (s.quote != null) mutable.value = s.copy(quote = null) }
+    fun clearQuote() {
+        acceptOtherScreenClear()
+        if (s.quote != null) editDraft(s.copy(quote = null))
+    }
 
     fun choose(id: String) {
         acceptOtherScreenClear()

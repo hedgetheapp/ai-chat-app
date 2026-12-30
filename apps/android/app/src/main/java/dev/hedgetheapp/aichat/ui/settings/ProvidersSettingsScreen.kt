@@ -27,6 +27,8 @@ import dev.hedgetheapp.aichat.core.network.HttpKind
 import dev.hedgetheapp.aichat.ui.components.DestructivePillButton
 import dev.hedgetheapp.aichat.ui.components.PrimaryPillButton
 import dev.hedgetheapp.aichat.ui.components.SecondaryPillButton
+import dev.hedgetheapp.aichat.ui.components.screenHeading
+import dev.hedgetheapp.aichat.ui.frame.RegisterFrameChild
 import dev.hedgetheapp.aichat.ui.icons.LucideIcons
 import dev.hedgetheapp.aichat.ui.session.AppServices
 import dev.hedgetheapp.aichat.ui.theme.ChatColor
@@ -555,6 +557,11 @@ fun ProvidersSettingsScreen(services: AppServices, onAuthExpired: () -> Unit) {
         if (target == null) {
             ProvidersList(state, holder)
         } else {
+            // U-35必須10: the frame's back arrow delegates to the disable
+            // confirmation's own back handling (cancelDisable guards the
+            // submitting / cancelling states) instead of jumping straight
+            // back to the settings top.
+            RegisterFrameChild(backHandler = { holder.cancelDisable(); true })
             DisableConfirmation(state, target, holder)
         }
     }
@@ -904,7 +911,8 @@ private fun DisableConfirmation(
             }
             Text(
                 "${target.displayName}を無効にする",
-                modifier = Modifier.semantics { heading() },
+                // U-36必須11: heading + initial screen-reader focus.
+                modifier = Modifier.screenHeading(target.id),
                 style = MaterialTheme.typography.titleLarge,
                 color = ChatColor.Foreground,
             )

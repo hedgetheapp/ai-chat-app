@@ -107,6 +107,16 @@ class ConversationQuoteTest {
         assertNull(quoteJumpIndex(listOf(foreign), "c", "origin"))
     }
 
+    @Test fun quoteAutoRecipientsOnlyFromAll() {
+        // U-25②/U-34必須2: "all" is the empty selection; quoting an AI member
+        // narrows it to that member. Explicit selections and non-member or
+        // user-authored sources leave the selection untouched.
+        assertEquals(listOf("m"), quoteAutoRecipients(emptyList(), origin, listOf("m", "x")))
+        assertEquals(listOf("x"), quoteAutoRecipients(listOf("x"), origin, listOf("m", "x")))
+        assertEquals(emptyList<String>(), quoteAutoRecipients(emptyList(), mine, listOf("m", "x")))
+        assertEquals(emptyList<String>(), quoteAutoRecipients(emptyList(), origin, listOf("x")))
+    }
+
     @Test fun olderPageDecodesQuoteMissingNullPresentAndStillIgnoresUnknownKeys() {
         val raw = """{"id":"r","conversation_id":"c","project_id":null,"server_seq":1,
             "turn_seq":1,"sender_type":"user","sender_member_id":null,"content_md":"本文",

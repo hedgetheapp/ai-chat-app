@@ -77,8 +77,11 @@ internal data class FrameNavigation(
 
     fun back(): FrameNavigation = when (destination) {
         // U-35: the frame back arrow on thread child screens returns to the parent chat.
+        // U-35必須9: with no main conversation loaded yet there is no parent to
+        // return to; fall back to the top state (destination null), where the
+        // drawer and bottom tabs are available again, instead of dead-ending.
         is AppDestination.Thread, AppDestination.ThreadIndex ->
-            conversationId?.let { visit(AppDestination.Conversation(it)) } ?: this
+            conversationId?.let { visit(AppDestination.Conversation(it)) } ?: visit(null)
         is AppDestination.SettingsDetail, AppDestination.Outbox -> visit(AppDestination.Settings)
         AppDestination.Settings -> visit(returnFromSettings ?: conversationId?.let { AppDestination.Conversation(it) })
         else -> this

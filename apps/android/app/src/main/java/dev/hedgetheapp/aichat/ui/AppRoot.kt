@@ -217,7 +217,7 @@ private fun SignedInFrame(services: AppServices, session: SessionState.SignedIn,
                 expire, onBack = { nav = nav.visit(AppDestination.Conversation(d.parentConversationId)) })
             AppDestination.ThreadIndex -> ThreadIndexScreen(services, nav.conversationId, expire,
                 onOpenThread = { parentId, rootId -> nav = nav.visit(AppDestination.Thread(parentId, rootId)) },
-                onBack = { nav.conversationId?.let { nav = nav.visit(AppDestination.Conversation(it)) } })
+                onBack = { nav = nav.back() })
             AppDestination.Outbox -> OutboxScreen(services, onRelogin = expire)
             null -> Centered { Text("ドロワーから会話を選んでください", style = MaterialTheme.typography.bodyMedium) }
             AppDestination.Tasks, AppDestination.Notes, AppDestination.Settings,

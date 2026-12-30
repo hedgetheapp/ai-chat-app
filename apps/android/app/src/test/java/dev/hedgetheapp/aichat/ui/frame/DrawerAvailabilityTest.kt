@@ -38,4 +38,14 @@ class DrawerAvailabilityTest {
             .visit(AppDestination.ThreadIndex)
         assertEquals(AppDestination.Conversation("main"), index.back().destination)
     }
+
+    @Test fun frameBackFromThreadIndexWithoutMainConversationFallsBackToTop() {
+        // U-35必須9: the main conversation was never loaded (conversationId
+        // stays null), so Back must still escape to the top state where the
+        // drawer and bottom tabs work, instead of returning the same state.
+        val index = FrameNavigation().visit(AppDestination.ThreadIndex)
+        val back = index.back()
+        assertEquals(null, back.destination)
+        assertTrue(drawerAvailable(back.destination))
+    }
 }

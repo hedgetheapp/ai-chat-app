@@ -53,6 +53,8 @@ import dev.hedgetheapp.aichat.core.network.HttpKind
 import dev.hedgetheapp.aichat.ui.components.DestructivePillButton
 import dev.hedgetheapp.aichat.ui.components.PrimaryPillButton
 import dev.hedgetheapp.aichat.ui.components.SecondaryPillButton
+import dev.hedgetheapp.aichat.ui.components.screenHeading
+import dev.hedgetheapp.aichat.ui.frame.RegisterFrameChild
 import dev.hedgetheapp.aichat.ui.icons.LucideIcons
 import dev.hedgetheapp.aichat.ui.session.AppServices
 import dev.hedgetheapp.aichat.ui.theme.ChatColor
@@ -86,7 +88,16 @@ fun RolesSettingsScreen(services: AppServices, onAuthExpired: () -> Unit) {
                 )
             } else {
                 val editor = state.editor
-                if (editor == null) RoleListView(state, holder) else RoleEditorView(state, editor, holder)
+                if (editor == null) {
+                    RoleListView(state, holder)
+                } else {
+                    // U-35必須10: the frame's back arrow delegates to the
+                    // editor's own close handling (busy / write-hold guards
+                    // inside closeEditor included) instead of jumping
+                    // straight back to the settings top.
+                    RegisterFrameChild(backHandler = { holder.closeEditor(); true })
+                    RoleEditorView(state, editor, holder)
+                }
             }
         }
     }
@@ -606,7 +617,8 @@ private fun RoleEditorView(state: RolesState, editor: RoleEdit, holder: RolesSet
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Text(
                 if (editor.isNew) "新しい役割を作成" else "役割を編集",
-                modifier = Modifier.weight(1f),
+                // U-36必須11: heading + initial screen-reader focus.
+                modifier = Modifier.weight(1f).screenHeading(editor.id ?: "new-role"),
                 style = MaterialTheme.typography.titleMedium,
                 color = ChatColor.Foreground,
             )

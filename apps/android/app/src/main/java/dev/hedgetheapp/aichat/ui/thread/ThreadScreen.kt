@@ -311,7 +311,10 @@ fun ThreadScreen(
             }
             state.sendNotice?.let { Text(it, style = MaterialTheme.typography.labelMedium) }
             if (state.archived) Text("アーカイブ済みのため送信できません")
-            if (state.ready && state.rootRecipient == null) {
+            // U-34: a user-authored root legitimately has no origin recipient;
+            // recipients are picked in the composer (default: all). Only a
+            // non-user root whose sender cannot be resolved blocks sending.
+            if (state.ready && state.rootRecipient == null && state.root?.sender_type != "user") {
                 Text("起点メンバーを特定できないか、送信不可のため送信できません",
                     color = MaterialTheme.colorScheme.error)
             }

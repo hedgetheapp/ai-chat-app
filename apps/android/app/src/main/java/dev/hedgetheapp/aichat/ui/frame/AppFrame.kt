@@ -7,6 +7,9 @@ import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
@@ -17,18 +20,21 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.res.dimensionResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.hedgetheapp.aichat.R
+import dev.hedgetheapp.aichat.ui.components.screenHeading
 import dev.hedgetheapp.aichat.core.model.SessionUser
 import dev.hedgetheapp.aichat.ui.AppDestination
 import dev.hedgetheapp.aichat.ui.SettingsCategory
@@ -47,12 +53,11 @@ import dev.hedgetheapp.aichat.ui.threadindex.ThreadIndexScreen
 import dev.hedgetheapp.aichat.ui.theme.ChatMotion
 import dev.hedgetheapp.aichat.ui.theme.rememberReduceMotionEnabled
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.supervisorScope
+import kotlinx.coroutines.launch
 
 // The fixed S-A entry has only one session-exit callback.
 @Composable
@@ -119,7 +124,7 @@ fun AppFrame(
             d is AppDestination.ThreadIndex && destination != d -> ThreadIndexScreen(services, nav.conversationId,
                 onAuthExpired,
                 onOpenThread = { parentId, rootId -> apply(local.visit(AppDestination.Thread(parentId, rootId))) },
-                onBack = { nav.conversationId?.let { apply(local.visit(AppDestination.Conversation(it))) } })
+                onBack = { apply(nav.back()) })
             d == null && destination != null -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 Text("ドロワーから会話を選んでください")
             }
@@ -150,12 +155,21 @@ internal fun NavigationFrame(
         LaunchedEffect(projectRequest) { holder.projects() }
         LaunchedEffect(conversationRequest) { holder.conversations() }
         LaunchedEffect(holder) { holder.observeBadge() }
-        val drawer = rememberDrawerState(DrawerValue.Closed)
-        val motion = remember(drawer) { DrawerMotion(drawer) }
+        // U-35必須6: the drawer is a custom implementation (see DrawerMotion).
+        // ModalNavigationDrawer's internal drag/scrim animations cannot take
+        // the user-decided 180ms/140ms specs, so every path — ☰ tap, item
+        // selection, Back, swipe settle and scrim tap — animates through
+        // DrawerMotion.run with the M-01 durations.
+        val motion = remember { DrawerMotion() }
+        val dragScope = rememberCoroutineScope()
+        motion.dragScope = dragScope
         val command = motion.command
         LaunchedEffect(motion, command) {
             if (command != null) motion.run(command)
         }
+        // U-35必須7・10: child screens report their back handling / drawer
+        // blockage here (note editor, settings edit forms, …).
+        val childState = remember { FrameChildState() }
         val appName = stringResource(R.string.app_name)
         val projects = state.projects.readyOrNull().orEmpty()
         val chats = state.conversations.readyOrNull().orEmpty()
@@ -204,47 +218,48 @@ internal fun NavigationFrame(
         BackHandler(enabled = settingsDepth(dest) > 0 && !confirmLogout) {
             when (backTarget()) {
                 FrameBackTarget.Drawer -> requestDrawer(DrawerCommand.BackClose)
-                FrameBackTarget.Settings -> onBack()
+                // U-35必須10: an internal edit form's own back handling
+                // (unsaved / saving / confirming) runs before the frame moves.
+                FrameBackTarget.Settings -> if (childState.backHandler?.invoke() != true) onBack()
                 FrameBackTarget.Host -> Unit
             }
         }
         BoxWithConstraints(Modifier.fillMaxSize()) {
             val width = minOf(maxWidth * 0.74f, dimensionResource(R.dimen.sb_drawer_width))
-            ModalNavigationDrawer(
-                drawerState = drawer,
-                // While Back is closing the drawer, revoke an in-flight drag so it cannot
-                // take ownership back from the dismissal. Normal gesture behavior is unchanged.
-                gesturesEnabled = drawerAvailable(dest) && command?.action != DrawerCommand.BackClose,
-                drawerContent = {
-                    ModalDrawerSheet(modifier = Modifier.width(width).onSizeChanged { motion.sheetWidthPx = it.width }) {
-                        DrawerContent(state, groups, dest, appName,
-                            onSelectProject = { fromDrawer(AppDestination.Board(it)) },
-                            onSelectChat = { fromDrawer(AppDestination.Conversation(it)) },
-                            onSettings = { fromDrawer(AppDestination.Settings) },
-                            onOpenThreads = { fromDrawer(AppDestination.ThreadIndex) },
-                            retryProjects = { projectRequest++ }, retryChats = { conversationRequest++ })
-                    }
-                },
-            ) {
+            val widthPx = with(LocalDensity.current) { width.toPx() }
+            SideEffect { motion.widthPx = widthPx }
+            // U-35必須7: a child screen (e.g. the note editor) can block the
+            // drawer on an otherwise drawer-capable top destination.
+            val drawerOn = drawerAvailable(dest) && !childState.drawerBlocked
+            val fraction = motion.fraction
+            val backCloseInFlight = command?.action == DrawerCommand.BackClose
+            Box(Modifier.fillMaxSize()) {
+                CompositionLocalProvider(LocalFrameChildState provides childState) {
                 Scaffold(topBar = {
                     Column(Modifier.fillMaxWidth().windowInsetsPadding(
                         WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)
                     )) {
                         Row(Modifier.fillMaxWidth().height(52.dp), verticalAlignment = Alignment.CenterVertically) {
-                            if (drawerAvailable(dest)) {
+                            if (drawerOn) {
                                 IconButton(onClick = { requestDrawer(DrawerCommand.Open) }) {
                                     Icon(LucideIcons.Menu, contentDescription = "メニュー")
                                 }
                             } else {
                                 // U-35: child screens / full-screen sheets get a back
-                                // arrow instead of the drawer handle.
-                                IconButton(onClick = onBack) {
+                                // arrow instead of the drawer handle. U-35必須10:
+                                // a child screen's own back handling (edit form
+                                // guards) runs before the frame navigates.
+                                IconButton(onClick = {
+                                    if (childState.backHandler?.invoke() != true) onBack()
+                                }) {
                                     Icon(LucideIcons.ArrowLeft, contentDescription = "戻る")
                                 }
                             }
                             Row(Modifier.weight(1f).padding(end = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                                // U-36必須11: heading() plus an actual focus
+                                // move, so TalkBack starts at the screen title.
                                 Text(destinationTitle(dest, projects, chats, appName),
-                                    Modifier.weight(1f, fill = false).semantics { heading() },
+                                    Modifier.weight(1f, fill = false).screenHeading(dest),
                                     maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleMedium)
                                 if (vm != null) VmDot(vm)
                             }
@@ -279,6 +294,40 @@ internal fun NavigationFrame(
                                 }
                             }
                         }
+                    }
+                }
+                }
+                // U-35①: right-swipe to open, starting inside the left-edge
+                // band reserved for the system Back gesture (24dp). Only
+                // composed while fully closed; unconsumed touches fall
+                // through to the content below.
+                if (drawerOn && fraction == 0f && !backCloseInFlight) {
+                    val edgePx = with(LocalDensity.current) { 24.dp.toPx() }
+                    Box(Modifier.fillMaxSize().drawerDragGestures(motion, minStartXPx = edgePx))
+                }
+                if (fraction > 0f) {
+                    // Scrim: a tap closes with the 140ms spec via DrawerMotion.
+                    Box(
+                        Modifier.fillMaxSize()
+                            .background(Color.Black.copy(alpha = 0.32f * fraction))
+                            .clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null,
+                            ) { requestDrawer(DrawerCommand.Close) }
+                            .drawerDragGestures(motion, active = !backCloseInFlight),
+                    )
+                    ModalDrawerSheet(
+                        modifier = Modifier.width(width)
+                            .offset { IntOffset(x = (-widthPx * (1f - fraction)).toInt(), y = 0) }
+                            .onSizeChanged { motion.sheetWidthPx = it.width }
+                            .drawerDragGestures(motion, active = !backCloseInFlight),
+                    ) {
+                        DrawerContent(state, groups, dest, appName,
+                            onSelectProject = { fromDrawer(AppDestination.Board(it)) },
+                            onSelectChat = { fromDrawer(AppDestination.Conversation(it)) },
+                            onSettings = { fromDrawer(AppDestination.Settings) },
+                            onOpenThreads = { fromDrawer(AppDestination.ThreadIndex) },
+                            retryProjects = { projectRequest++ }, retryChats = { conversationRequest++ })
                     }
                 }
             }
@@ -332,59 +381,105 @@ internal class DrawerPriorityBackCallback(
 private enum class DrawerCommand { Open, Close, BackClose }
 private class DrawerRequest(val action: DrawerCommand)
 
-private class DrawerMotion(private val drawer: DrawerState) {
+/**
+ * U-35必須6: custom drawer motion. A single [Animatable] fraction
+ * (0 = closed, 1 = open) drives the sheet offset and the scrim alpha, and
+ * EVERY transition — ☰ tap, item selection, Back, swipe settle, scrim tap —
+ * animates through [run] with the user-decided durations (open 180ms /
+ * close 140ms). Material 3's ModalNavigationDrawer could not take those
+ * specs for its internal drag/scrim paths, which is why it was replaced.
+ */
+private class DrawerMotion {
+    private val animatable = Animatable(0f)
+    val fraction: Float get() = animatable.value
     var command by mutableStateOf<DrawerRequest?>(null)
         private set
     var sheetWidthPx by mutableIntStateOf(0)
+    var widthPx: Float = 0f
+    var dragScope: CoroutineScope? = null
     private var running: Job? = null
+    private var targetOpen: Boolean = false
+    private var lastDragDelta: Float = 0f
 
     fun ownsBack(): Boolean = drawerOwnsBack(
         requested = command != null,
-        currentOpen = drawer.isOpen,
-        targetOpen = drawer.targetValue == DrawerValue.Open,
-        animating = drawer.isAnimationRunning,
-        offsetPx = drawer.currentOffset,
+        currentOpen = fraction >= 1f,
+        targetOpen = targetOpen,
+        animating = animatable.isRunning,
+        offsetPx = -sheetWidthPx.toFloat() * (1f - fraction),
         sheetWidthPx = sheetWidthPx,
     )
 
     // Invoked on the composition's Main thread. Publish the successor before cancelling.
     fun request(action: DrawerCommand) {
         if (command?.action == action) return
+        targetOpen = action == DrawerCommand.Open
         command = DrawerRequest(action)
         running?.cancel()
     }
 
-    // A LaunchedEffect owns the operation. On BackClose, gesturesEnabled=false has
-    // already been applied; isolate cancellation by a previous user-input mutation.
+    /** Finger-follow for swipe drags; takes over from any running animation. */
+    fun dragBy(deltaPx: Float) {
+        if (widthPx <= 0f) return
+        lastDragDelta = deltaPx
+        val scope = dragScope ?: return
+        scope.launch {
+            animatable.snapTo((fraction + deltaPx / widthPx).coerceIn(0f, 1f))
+        }
+    }
+
+    /** Settle after a drag: past halfway (or a clear opening fling) opens. */
+    fun settle() {
+        val open = fraction > 0.5f || (lastDragDelta > 0f && fraction > 0.35f)
+        request(if (open) DrawerCommand.Open else DrawerCommand.Close)
+    }
+
+    // A LaunchedEffect owns the operation. Unlike the Material 3 drawer,
+    // nothing outside this class can mutate the animatable behind its back:
+    // drags go through dragBy (disabled while a BackClose is in flight), so a
+    // plain animateTo is sufficient and no retry loop is needed.
     suspend fun run(request: DrawerRequest) {
         if (command !== request) return
         val self = currentCoroutineContext()[Job]
         running = self
         try {
             when (request.action) {
-                // U-35: explicit M-01 durations instead of the Material 3 defaults.
-                DrawerCommand.Open -> drawer.animateTo(DrawerValue.Open,
+                // U-35: explicit M-01 durations instead of library defaults.
+                DrawerCommand.Open -> animatable.animateTo(1f,
                     tween(drawerMillis(opening = true), easing = ChatMotion.Easing))
-                DrawerCommand.Close -> drawer.animateTo(DrawerValue.Closed,
+                DrawerCommand.Close, DrawerCommand.BackClose -> animatable.animateTo(0f,
                     tween(drawerMillis(opening = false), easing = ChatMotion.Easing))
-                DrawerCommand.BackClose -> supervisorScope {
-                    while (true) {
-                        val attempt = async { drawer.animateTo(DrawerValue.Closed,
-                            tween(drawerMillis(opening = false), easing = ChatMotion.Easing)) }
-                        try {
-                            attempt.await()
-                            break
-                        } catch (_: CancellationException) {
-                            // If the frame/request itself was cancelled, do not retry.
-                            currentCoroutineContext().ensureActive()
-                            withFrameNanos { }
-                        }
-                    }
-                }
             }
         } finally {
             if (running === self) running = null
             if (command === request) command = null
+        }
+    }
+}
+
+/**
+ * Horizontal-drag driver for the custom drawer. Drags starting before
+ * [minStartXPx] (the system-Back edge band) are neither consumed nor
+ * applied. With [active] = false the modifier is inert (used while a
+ * BackClose animation owns the drawer).
+ */
+private fun Modifier.drawerDragGestures(
+    motion: DrawerMotion,
+    minStartXPx: Float = 0f,
+    active: Boolean = true,
+): Modifier {
+    if (!active) return this
+    return pointerInput(motion, minStartXPx) {
+        var applying = false
+        detectHorizontalDragGestures(
+            onDragStart = { offset -> applying = offset.x >= minStartXPx },
+            onDragEnd = { if (applying) motion.settle() },
+            onDragCancel = { if (applying) motion.settle() },
+        ) { change, dragAmount ->
+            if (applying && dragAmount != 0f) {
+                change.consume()
+                motion.dragBy(dragAmount)
+            }
         }
     }
 }

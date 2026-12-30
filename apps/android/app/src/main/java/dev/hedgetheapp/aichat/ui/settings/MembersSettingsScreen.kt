@@ -48,6 +48,8 @@ import dev.hedgetheapp.aichat.ui.components.DestructivePillButton
 import dev.hedgetheapp.aichat.ui.components.MemberAvatar
 import dev.hedgetheapp.aichat.ui.components.PrimaryPillButton
 import dev.hedgetheapp.aichat.ui.components.SecondaryPillButton
+import dev.hedgetheapp.aichat.ui.components.screenHeading
+import dev.hedgetheapp.aichat.ui.frame.RegisterFrameChild
 import dev.hedgetheapp.aichat.ui.icons.LucideIcons
 import dev.hedgetheapp.aichat.ui.session.AppServices
 import dev.hedgetheapp.aichat.ui.theme.ChatColor
@@ -1410,6 +1412,13 @@ private fun MemberEditor(
     }
 
     BackHandler(enabled = !saving) { onClose() }
+    // U-35必須10: the frame's back arrow must not bypass this form's back
+    // handling — delegate to the same guard as the system Back above
+    // (while saving, the press is consumed and nothing navigates).
+    RegisterFrameChild(backHandler = {
+        if (!saving) onClose()
+        true
+    })
 
     Column(
         modifier = Modifier
@@ -1436,6 +1445,9 @@ private fun MemberEditor(
             }
             Text(
                 text = if (member == null) "新しいメンバーを作成" else "メンバーの編集",
+                // U-36必須11: form headings are headings too, and opening the
+                // form moves the screen reader's initial focus here.
+                modifier = Modifier.screenHeading(member?.id ?: "new-member"),
                 style = MaterialTheme.typography.titleMedium,
                 color = ChatColor.Foreground,
             )

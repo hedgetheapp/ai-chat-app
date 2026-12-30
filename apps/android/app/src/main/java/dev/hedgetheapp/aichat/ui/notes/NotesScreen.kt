@@ -39,6 +39,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.hedgetheapp.aichat.core.model.NoteDocument
 import dev.hedgetheapp.aichat.ui.components.MemberAvatar
+import dev.hedgetheapp.aichat.ui.frame.RegisterFrameChild
 import dev.hedgetheapp.aichat.ui.icons.LucideIcons
 import dev.hedgetheapp.aichat.ui.session.AppServices
 import dev.hedgetheapp.aichat.ui.theme.ChatColor
@@ -62,6 +63,10 @@ internal fun NotesScreen(services: AppServices, onAuthExpired: () -> Unit) {
     }
 
     if (state.openId != null) {
+        // U-35必須7: the editor (S18) is a child screen — block the drawer on
+        // the frame (☰ becomes ←) and route the frame's back arrow to the
+        // editor's own close, exactly like its in-screen arrow.
+        RegisterFrameChild(backHandler = { holder.close(); true }, blockDrawer = true)
         NoteEditorScreen(state = state, holder = holder, onBack = { holder.close() })
         return
     }

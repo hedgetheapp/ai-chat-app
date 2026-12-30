@@ -217,9 +217,18 @@ internal fun ProjectMembersSheet(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(start = 16.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
+                        .padding(start = 8.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
+                    // U-18 / U-35必須8: full-screen sheets share the top-left
+                    // back arrow. It follows the same close guard as the ×
+                    // (no closing while a write is in flight).
+                    IconButton(
+                        onClick = { if (sheetCloseAllowed(busy)) onClose() },
+                        enabled = sheetCloseAllowed(busy),
+                    ) {
+                        Icon(LucideIcons.ArrowLeft, contentDescription = "戻る")
+                    }
                     Text(
                         text = data?.projectName?.let { "${it}のメンバー編成" } ?: "メンバー編成",
                         style = MaterialTheme.typography.titleMedium,

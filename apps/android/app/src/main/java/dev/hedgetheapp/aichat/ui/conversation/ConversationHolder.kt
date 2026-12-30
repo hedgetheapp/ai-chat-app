@@ -370,6 +370,15 @@ internal enum class Operation(val label: String) {
 internal fun loadedQuoteSource(rows: List<Message>, conversationId: String, id: String?): Message? =
     id?.takeIf { it.isNotBlank() }?.let { target -> rows.firstOrNull { it.id == target && it.conversation_id == conversationId } }
 
+// U-25② (U-34必須2): an empty recipient selection means "all". Quoting an AI
+// member's message in that state auto-selects the quoted member as the sole
+// recipient. Any explicit selection is left untouched.
+internal fun quoteAutoRecipients(current: List<String>, source: Message, eligibleIds: List<String>): List<String> {
+    if (current.isNotEmpty()) return current
+    val sender = source.sender_member_id?.takeIf { source.sender_type == "ai_member" } ?: return current
+    return if (sender in eligibleIds) listOf(sender) else current
+}
+
 internal data class QuotePresentation(val id: String, val speaker: String, val excerpt: String,
     val memberId: String?, val loaded: Boolean)
 
@@ -717,7 +726,10 @@ internal class ConversationHolder(
         acceptOtherScreenClear()
         val s = mutable.value
         val source = loadedQuoteSource(s.timeline.messages, conversationId, messageId) ?: return
-        editDraft(s.copy(quote = source), resetQuoteCheck = true)
+        // U-25②: with the destination still on "all", quoting an AI member
+        // narrows the recipients to that member only.
+        val recipients = quoteAutoRecipients(s.recipientIds, source, s.recipients.map { it.id })
+        editDraft(s.copy(quote = source, recipientIds = recipients), resetQuoteCheck = true)
     }
     fun clearQuote() {
         acceptOtherScreenClear()
