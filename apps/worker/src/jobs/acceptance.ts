@@ -460,6 +460,14 @@ export function registerAcceptanceRoutes(
       explicitTargetDate = rawTargetDate;
     }
 
+    // U-34: 引用元メッセージID（任意）。送信後は messages.quote_message_id に
+    // 保存し、履歴・同期で返却する。null は「引用なし」として扱う。
+    const rawQuoteMessageId = input.quote_message_id;
+    let quoteMessageId: string | undefined;
+    if (rawQuoteMessageId !== undefined && rawQuoteMessageId !== null) {
+      quoteMessageId = nonemptyString(rawQuoteMessageId, "quote_message_id");
+    }
+
     const rawCrossRefProjectId = input.cross_reference_project_id;
     let crossReferenceProjectId: string | undefined;
     if (rawCrossRefProjectId !== undefined) {
@@ -510,6 +518,9 @@ export function registerAcceptanceRoutes(
     if (crossReferenceProjectId !== undefined) {
       fingerprintInput.cross_reference_project_id = crossReferenceProjectId;
     }
+    if (quoteMessageId !== undefined) {
+      fingerprintInput.quote_message_id = quoteMessageId;
+    }
     const fingerprint = await defaultWebCryptoSha256Hex(JSON.stringify(fingerprintInput));
 
     if (existing) {
@@ -519,6 +530,29 @@ export function registerAcceptanceRoutes(
     const handler = getJobCommitHandler(jobType);
     if (!handler) {
       return c.json({ error: "job_type_not_integrated" }, 400);
+    }
+
+    // U-34: 引用元は同一会話のメッセージか、スレッド会話の場合は起点
+    // メッセージ（親会話側）でなければならない。存在しないIDや無関係な
+    // 会話の引用は受付で弾く（黙って落とすと送信後の引用表示が成立しない）。
+    if (quoteMessageId !== undefined) {
+      const quoteRow = await db
+        .prepare(
+          `SELECT m.id FROM messages AS m
+           WHERE m.id = ? AND (
+             m.conversation_id = ?
+             OR EXISTS (
+               SELECT 1 FROM conversations AS c
+               WHERE c.id = ? AND c.scope_type = 'thread'
+                 AND (m.id = c.root_message_id OR m.conversation_id = c.parent_conversation_id)
+             )
+           )`,
+        )
+        .bind(quoteMessageId, conversationId, conversationId)
+        .first<{ id: string }>();
+      if (!quoteRow) {
+        return invalid("quote_message_id", "not_found_in_conversation");
+      }
     }
 
     async function checkRecipients(): Promise<AcceptanceSnapshot[] | Response> {
@@ -654,9 +688,9 @@ export function registerAcceptanceRoutes(
             `INSERT INTO messages (
                id, conversation_id, project_id, server_seq, turn_seq,
                sender_type, content_md, delivery_status, structured_actions_json,
-               created_at, updated_at
+               quote_message_id, created_at, updated_at
              )
-             SELECT ?, ?, ?, last_server_seq, last_turn_seq, 'user', ?, 'accepted', ?, ?, ?
+             SELECT ?, ?, ?, last_server_seq, last_turn_seq, 'user', ?, 'accepted', ?, ?, ?, ?
              FROM conversations WHERE id = ? AND ${batchAcceptanceGuard.sql}`,
           )
           .bind(
@@ -665,6 +699,7 @@ export function registerAcceptanceRoutes(
             projectId,
             content,
             structuredActionsJson,
+            quoteMessageId ?? null,
             nowIso,
             nowIso,
             conversationId,

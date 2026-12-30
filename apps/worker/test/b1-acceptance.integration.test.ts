@@ -309,6 +309,47 @@ describe("T-09 B1 メッセージ受付", () => {
   );
 
   test(
+    "U-34: quote_message_id を保存し、単一行取得で返却する。存在しない引用元は拒否する",
+    async () => {
+      const fixtures = await seedFixtures(harness.appDb);
+      const first = messageBody(fixtures);
+      const firstResponse = await post(fixtures, first);
+      expect(firstResponse.status).toBe(200);
+
+      const quoted = {
+        ...messageBody(fixtures),
+        quote_message_id: first.message_id,
+      };
+      const quotedResponse = await post(fixtures, quoted);
+      expect(quotedResponse.status).toBe(200);
+      const saved = await harness.appDb
+        .prepare("SELECT quote_message_id FROM messages WHERE id = ?")
+        .bind(quoted.message_id)
+        .first<{ quote_message_id: string | null }>();
+      expect(saved?.quote_message_id).toBe(first.message_id);
+
+      const fetched = await app.request(
+        `${PUBLIC_ORIGIN}/api/v1/conversations/${fixtures.conversationId}/messages/${quoted.message_id}`,
+        { headers: { Cookie: cookie, Origin: PUBLIC_ORIGIN } },
+        harness.env,
+      );
+      expect(fetched.status).toBe(200);
+      const row = (await fetched.json()) as { quote_message_id?: string | null };
+      expect(row.quote_message_id).toBe(first.message_id);
+
+      const bogus = { ...messageBody(fixtures), quote_message_id: fixtureId() };
+      const bogusResponse = await post(fixtures, bogus);
+      expect(bogusResponse.status).toBe(400);
+      const bogusSaved = await harness.appDb
+        .prepare("SELECT id FROM messages WHERE id = ?")
+        .bind(bogus.message_id)
+        .first();
+      expect(bogusSaved).toBeNull();
+    },
+    testTimeout,
+  );
+
+  test(
     "同じ投稿を再送すると保存済み ACK を返し、行を追加しない",
     async () => {
       const fixtures = await seedFixtures(harness.appDb);
