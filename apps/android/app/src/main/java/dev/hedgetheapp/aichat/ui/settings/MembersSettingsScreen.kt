@@ -131,6 +131,99 @@ internal class GenerationGate {
     fun isCurrent(token: Long): Boolean = token == current
 }
 
+/**
+ * 個別取得同士の反映順管理（必須26）。同じ対象への個別取得が複数走った場合、
+ * 最後に開始した取得の結果だけを採用する。開始順と到着順が逆転しても、
+ * 先に開始した古い応答で新しい結果（対象行・確認対象の版）を巻き戻さない。
+ */
+internal class LatestFetchGate {
+    private var current = 0L
+
+    fun begin(): Long = ++current
+
+    fun invalidate() {
+        current++
+    }
+
+    fun isCurrent(token: Long): Boolean = token == current
+}
+
+/** 保護ジョブがまだ作業中（停止未完了）とみなす状態。 */
+internal val ACTIVE_PROTECTION_JOB_STATUSES = setOf("queued", "running", "handoff")
+
+/** [protection] の中で [jobId] のジョブがまだ作業中か。 */
+internal fun protectionJobStillActive(protection: ProtectionDto, jobId: String): Boolean =
+    protection.jobs.any { it.id == jobId && it.status in ACTIVE_PROTECTION_JOB_STATUSES }
+
+/**
+ * 停止完了の確認とメンバー本体の版確認の進行管理（必須20・27）。
+ *
+ * 停止要求が受理されたジョブは、保護ジョブ再取得で「もう作業中ではない」ことが
+ * 確認できるまでは停止完了とみなさない。停止完了を確認した後に開始した本体取得
+ * の結果だけが版照合に使える。本体取得が必要な状態（[needsMemberRefresh]）は、
+ * 保護ジョブ取得の失敗や、後続の取得による世代交代で失われず、再取得の成功時に
+ * 継続する（必須27）。
+ */
+internal class ArchiveVerificationTracker {
+    var pendingStopJobIds: Set<String> = emptySet()
+        private set
+    var needsMemberRefresh: Boolean = false
+        private set
+
+    /** 確認を開いた時など、本体を取り直す必要があることを記録する。 */
+    fun requireMemberRefresh() {
+        needsMemberRefresh = true
+    }
+
+    /** 停止要求が受理された。本体は停止完了の確認後に取り直す。 */
+    fun onStopSent(jobId: String) {
+        pendingStopJobIds = pendingStopJobIds + jobId
+        needsMemberRefresh = true
+    }
+
+    /**
+     * 保護ジョブ取得の成功を受けた遷移。停止完了が確認できた場合に限り保留中の
+     * 停止対象を外す。本体取得を開始してよい（＝停止完了確認済みで、本体の
+     * 取り直しがまだ必要）なら true を返す。
+     */
+    fun onProtectionLoaded(protection: ProtectionDto): Boolean {
+        pendingStopJobIds = pendingStopJobIds.filter { jobId ->
+            protectionJobStillActive(protection, jobId)
+        }.toSet()
+        return needsMemberRefresh && pendingStopJobIds.isEmpty()
+    }
+
+    /** 本体取得を開始する時点で、停止完了が確認済みか。 */
+    fun mayFetchMemberVersion(): Boolean = pendingStopJobIds.isEmpty()
+
+    /** 本体取得が成功し、版が確定した。 */
+    fun onMemberLoaded() {
+        needsMemberRefresh = false
+    }
+
+    /** 本体取得に失敗した。取り直しはまだ必要（再取得で継続できる）。 */
+    fun onMemberFailed() {
+        needsMemberRefresh = true
+    }
+}
+
+/** 非表示確認に表示する名称。確定時に使う対象（最新の版）と一致させる（必須28）。 */
+internal fun archiveConfirmTargetName(archiveTarget: MemberDto?, member: MemberDto): String =
+    (archiveTarget ?: member).name
+
+/**
+ * 保留中の役割の下書きと比較するための、最新役割1件の要約（必須21）。
+ * 名前・説明だけでなく、保存済みプロンプト本文まで含める。プロンプトが
+ * 更新されたかどうかは本文を見比べないと判断できないため。
+ */
+internal fun roleHoldComparisonLine(role: RoleDto): String =
+    "・${role.name}" +
+        if (role.description.isBlank()) "" else "（説明：${role.description}）" +
+        "／プロンプト：" + if (role.prompt.isBlank()) "（なし）" else role.prompt
+
+/** 役割追加ダイアログを開く時に、前回の入力を初期化してよいか（必須21）。 */
+internal fun shouldResetRoleDialog(hasRoleHold: Boolean): Boolean = !hasRoleHold
+
 /** メンバー保存の結果。書き込み開始前の取得失敗は、書き込み結果とは分けて扱う。 */
 internal sealed interface MemberSaveOutcome {
     /** 書き込みを開始した（または新規作成を送信した）結果。 */
@@ -151,6 +244,9 @@ internal class MembersSettingsHolder(
     private val state = MutableStateFlow(MembersSettingsState())
     val flow = state.asStateFlow()
     private val gate = GenerationGate()
+    // 個別取得同士の反映順（必須26）。gate.snapshot() では個別取得①②に同じ
+    // 番号が付いて応答逆転を区別できないため、開始ごとに新しい番号を振る。
+    private val memberFetchGate = LatestFetchGate()
     // 保留の発生と取得の開始の前後関係を区別するための単調増加カウンタ（必須5）。
     private var eventSeq = 0L
 
@@ -271,7 +367,7 @@ internal class MembersSettingsHolder(
                 noteWriteResult(result, WriteHoldTarget.MEMBER)
                 // 成功した書き込みより前に開始した個別取得は古い状態なので、
                 // その結果で一覧を巻き戻さない（必須26）。
-                if (result is ApiResult.Ok) gate.invalidate()
+                if (result is ApiResult.Ok) { gate.invalidate(); memberFetchGate.invalidate() }
                 auth(result)
                 onResult(MemberSaveOutcome.Completed(result))
                 return@launch
@@ -296,7 +392,7 @@ internal class MembersSettingsHolder(
                     }
                     change { it.copy(saving = false) }
                     noteWriteResult(result, WriteHoldTarget.MEMBER, writeStarted = writeStarted)
-                    if (result is ApiResult.Ok) gate.invalidate()
+                    if (result is ApiResult.Ok) { gate.invalidate(); memberFetchGate.invalidate() }
                     auth(result)
                     onResult(MemberSaveOutcome.Completed(result))
                 }
@@ -315,7 +411,7 @@ internal class MembersSettingsHolder(
             val result = call { api.setMemberArchived(member, archived) }
             change { it.copy(saving = false) }
             noteWriteResult(result, WriteHoldTarget.MEMBER)
-            if (result is ApiResult.Ok) gate.invalidate()
+            if (result is ApiResult.Ok) { gate.invalidate(); memberFetchGate.invalidate() }
             auth(result)
             onResult(result)
         }
@@ -333,9 +429,15 @@ internal class MembersSettingsHolder(
     ) {
         if (state.value.expired) return
         val token = gate.snapshot()
+        val fetchToken = memberFetchGate.begin()
         scope.launch {
             val result = call { api.member(memberId) }
-            if (!auth(result) && result is ApiResult.Ok && gate.isCurrent(token)) {
+            // 後から開始した個別取得・全件取得・書き込みで失効した取得の結果は、
+            // 対象行にも呼び出し元（確認ダイアログの版照合）にも渡さない。
+            // 古い応答が後着して新しい版を巻き戻すのを防ぐ（必須26）。
+            val superseded = !memberFetchGate.isCurrent(fetchToken) || !gate.isCurrent(token)
+            if (superseded) return@launch
+            if (!auth(result) && result is ApiResult.Ok) {
                 val fresh = result.value
                 change {
                     it.copy(
@@ -828,37 +930,22 @@ private fun MemberEditor(
     // archiveTarget が最新の本体確認で得た版かどうか。本体確認が未完了・失敗の
     // 間は古い版で非表示を確定させない（必須20）。
     var archiveTargetVerified by remember { mutableStateOf(false) }
+    // 停止完了の確認と本体取得の継続管理（必須20・27）。停止要求を受け付けた
+    // ジョブが保護ジョブ再取得で作業中でなくなったことを確認してからでないと、
+    // 本体の版を確定に使わない。
+    val archiveVerification = remember { ArchiveVerificationTracker() }
     var archiveMemberError by remember { mutableStateOf<String?>(null) }
     // 状態変化で取消を送信しなかった案内。対象行が再取得後の一覧から消えても
     // 表示先を失わないよう、行に紐づけない形で保持する。複数ジョブ分を
     // ジョブごとに積み、後発の確認処理が先の案内を上書きしない（必須19）。
     var archiveNotices by remember { mutableStateOf<List<String>>(emptyList()) }
 
-    fun loadArchiveProtection(onDone: ((Boolean) -> Unit)? = null) {
-        val target = member ?: return
-        val token = archiveProtectionGate.begin()
-        archiveProtection = null
-        archiveProtectionError = null
-        archiveProtectionLoading = true
-        holder.loadMemberProtection(target.id) cb@{ result ->
-            // 現在の確認操作に対する取得結果だけを反映する。
-            if (!archiveProtectionGate.isCurrent(token)) return@cb
-            archiveProtectionLoading = false
-            when (result) {
-                is ApiResult.Ok -> {
-                    archiveProtection = result.value
-                    onDone?.invoke(true)
-                }
-                is ApiResult.Err -> {
-                    // 失敗時は成功結果を持たない（確定は archiveProtection の
-                    // 非 null が条件なので、古い成功が残ると確定できてしまう）。
-                    archiveProtection = null
-                    archiveProtectionError = settingsErrorMessage(result)
-                    onDone?.invoke(false)
-                }
-            }
-        }
-    }
+    // loadArchiveProtection と refreshArchiveTarget は互いを呼ぶ（保護確認の
+    // 成功後に本体取得へ継続し、本体取得が停止未確認で止まったら保護確認を
+    // 取り直す）。ローカル関数の前方参照はできないため、本体取得側は
+    // この参照経由で呼ぶ。
+    val refreshArchiveTargetRef = remember { arrayOfNulls<() -> Unit>(1) }
+    val loadArchiveProtectionRef = remember { arrayOfNulls<() -> Unit>(1) }
 
     // メンバー本体を取り直し、版照合に使う対象を最新化する。失敗は握りつぶさず、
     // 未確認のまま確定できない状態にする（必須20）。
@@ -866,15 +953,35 @@ private fun MemberEditor(
         val target = member ?: return
         archiveTargetVerified = false
         archiveMemberError = null
+        // 停止完了が未確認の間は本体を取得しても確定に使えない（必須20）。
+        if (!archiveVerification.mayFetchMemberVersion()) {
+            archiveMemberError = "停止の完了をまだ確認できていません。" +
+                "対象ジョブが作業中でなくなってから、メンバー本体を再取得してください。"
+            // 停止完了は保護ジョブの再取得でしか確認できないため、そちらを
+            // 取り直す。成功すれば継続で本体取得まで進む（必須20・27）。
+            loadArchiveProtectionRef[0]?.invoke()
+            return
+        }
         holder.loadMember(target.id) { result ->
             when (result) {
                 is ApiResult.Ok -> {
+                    // 取得中に新しい停止要求を受け付けていたら、その版は
+                    // 停止完了前の版なので確定に使わない（必須20）。
+                    if (!archiveVerification.mayFetchMemberVersion()) {
+                        archiveTargetVerified = false
+                        archiveMemberError = "停止の完了をまだ確認できていません。" +
+                            "対象ジョブが作業中でなくなってから、メンバー本体を再取得してください。"
+                        loadArchiveProtectionRef[0]?.invoke()
+                        return@loadMember
+                    }
                     archiveTarget = result.value
                     archiveTargetVerified = true
                     archiveMemberError = null
+                    archiveVerification.onMemberLoaded()
                 }
                 is ApiResult.Err -> {
                     archiveTargetVerified = false
+                    archiveVerification.onMemberFailed()
                     archiveMemberError = "メンバー本体の最新状態を確認できませんでした。" +
                         "古い版では確定できないため、再取得してください。" +
                         settingsErrorMessage(result)
@@ -882,6 +989,44 @@ private fun MemberEditor(
             }
         }
     }
+
+    fun loadArchiveProtection() {
+        val target = member ?: return
+        val token = archiveProtectionGate.begin()
+        archiveProtection = null
+        archiveProtectionError = null
+        archiveProtectionLoading = true
+        holder.loadMemberProtection(target.id) cb@{ result ->
+            // 現在の確認操作に対する取得結果だけを反映する。失効した取得でも、
+            // 本体取得が必要な状態（archiveVerification）は残るため、後続の
+            // 取得の成功時に継続する（必須27）。
+            if (!archiveProtectionGate.isCurrent(token)) return@cb
+            archiveProtectionLoading = false
+            when (result) {
+                is ApiResult.Ok -> {
+                    archiveProtection = result.value
+                    // 停止完了が確認でき、本体の取り直しがまだ必要なら続けて
+                    // 本体を取得する。停止がまだ完了していない間は本体の版を
+                    // 確定に使わない（必須20）。
+                    if (archiveVerification.onProtectionLoaded(result.value)) {
+                        refreshArchiveTargetRef[0]?.invoke()
+                    } else if (archiveVerification.pendingStopJobIds.isNotEmpty()) {
+                        archiveMemberError = "停止の完了をまだ確認できていません。" +
+                            "対象ジョブが作業中でなくなってから、メンバー本体を再取得してください。"
+                    }
+                }
+                is ApiResult.Err -> {
+                    // 失敗時は成功結果を持たない（確定は archiveProtection の
+                    // 非 null が条件なので、古い成功が残ると確定できてしまう）。
+                    archiveProtection = null
+                    archiveProtectionError = settingsErrorMessage(result)
+                }
+            }
+        }
+    }
+
+    refreshArchiveTargetRef[0] = { refreshArchiveTarget() }
+    loadArchiveProtectionRef[0] = { loadArchiveProtection() }
 
     fun cancelArchiveProtectionJob(job: ProtectionJobDto) {
         if (job.id in archiveCancellingJobs || saving) return
@@ -892,14 +1037,13 @@ private fun MemberEditor(
             when (outcome) {
                 is JobCancelOutcome.Sent -> {
                     // 停止要求の受付と停止完了は別。受付直後の本体GETは停止完了前の
-                    // 版を返し得るため、先に保護ジョブ確認（停止完了後の状態）を
-                    // 取り直し、その完了後にメンバー本体を取り直す順序にする。
-                    // 本体確認が終わるまでは未確認として確定させない（必須20）。
+                    // 版を返し得るため、先に保護ジョブ確認を取り直し、対象ジョブが
+                    // 作業中でなくなった（停止完了）ことを確認した後にメンバー本体を
+                    // 取り直す。本体確認が終わるまでは未確認として確定させない（必須20）。
                     archiveTargetVerified = false
                     archiveMemberError = null
-                    loadArchiveProtection { protectionOk ->
-                        if (protectionOk) refreshArchiveTarget()
-                    }
+                    archiveVerification.onStopSent(job.id)
+                    loadArchiveProtection()
                 }
                 is JobCancelOutcome.StatusChanged -> {
                     archiveJobErrors = archiveJobErrors + (job.id to
@@ -933,9 +1077,10 @@ private fun MemberEditor(
             // 閉じた時点で進行中の取得を失効させる。
             archiveProtectionGate.invalidate()
         } else if (member != null && !member.isArchived) {
-            loadArchiveProtection()
             // 開いた時点の版のまま確定しないよう、本体も取り直す（必須20）。
-            refreshArchiveTarget()
+            // 保護ジョブ確認の成功後に本体取得へ継続する（必須27）。
+            archiveVerification.requireMemberRefresh()
+            loadArchiveProtection()
         }
     }
 
@@ -1593,11 +1738,19 @@ private fun MemberEditor(
                             roleTitle = choice.role.name
                         }
                         RoleChoice.Add -> {
-                            roleDialogName = ""
-                            roleDialogDescription = ""
-                            roleDialogPrompt = ""
-                            roleDialogError = null
-                            roleHoldObserved = false
+                            // 役割の保留中は、どの再表示経路でも入力を保持する。
+                            // 通常の追加導線から開き直しても、明示的に破棄を
+                            // 選ぶ前に入力を初期化しない（必須21）。
+                            if (shouldResetRoleDialog(
+                                    WriteHoldTarget.ROLE in state.writeUncertainTargets,
+                                )
+                            ) {
+                                roleDialogName = ""
+                                roleDialogDescription = ""
+                                roleDialogPrompt = ""
+                                roleDialogError = null
+                                roleHoldObserved = false
+                            }
                             showRoleDialog = true
                         }
                     }
@@ -2016,8 +2169,10 @@ private fun MemberEditor(
                                 text = if (sortedRoles.isEmpty()) {
                                     "現在の役割一覧：登録済みの役割はありません"
                                 } else {
-                                    "現在の役割一覧：" +
-                                        sortedRoles.joinToString("、") { it.name }
+                                    "現在の役割一覧（下書きと見比べてください）：" +
+                                        sortedRoles.joinToString("／") { role ->
+                                            roleHoldComparisonLine(role)
+                                        }
                                 },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = ChatColor.StateAwaitingForeground,
@@ -2085,7 +2240,7 @@ private fun MemberEditor(
         val restoring = member.isArchived
         // The dialog names the member actually being operated on: the saved
         // member, not whatever is currently typed into the name field.
-        val targetName = member.name
+        val targetName = archiveConfirmTargetName(archiveTarget, member)
         AlertDialog(
             onDismissRequest = { if (!saving) confirmArchive = false },
             title = {
@@ -2158,6 +2313,7 @@ private fun MemberEditor(
                                 )
                                 SecondaryPillButton(
                                     label = "再取得",
+                                    // 成功時は tracker の継続で本体取得まで進む（必須27）。
                                     onClick = { loadArchiveProtection() },
                                     enabled = !saving,
                                 )
