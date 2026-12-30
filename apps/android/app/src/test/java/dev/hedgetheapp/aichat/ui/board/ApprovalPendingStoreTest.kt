@@ -2347,7 +2347,13 @@ class ApprovalPendingStoreTest {
         assertTrue(s.save(record))
         assertTrue("mid-write state must not be sendable, was $observedMidWrite",
             observedMidWrite != null && observedMidWrite !is PendingApprovalLoad.Present)
-        assertEquals(PendingApprovalLoad.Unreadable, observedMidWrite)
+        // Round 15 (mandatory 13): the failed-save tombstone is armed
+        // before publishing, so at this mid-write point the state is
+        // not merely Unreadable — it is known-unsent (FailedUnsent),
+        // which is the truth at that instant: save() has not returned,
+        // so nothing has been sent. The round-10 invariant (never
+        // sendable at the process-death point) is preserved.
+        assertEquals(PendingApprovalLoad.FailedUnsent(record), observedMidWrite)
         assertEquals(PendingApprovalLoad.Present(record), store(dir).load("job1"))
     }
 
@@ -3975,10 +3981,13 @@ class ApprovalPendingStoreTest {
             File(mainPath.path + ".failedsave").exists())
         assertEquals("opA",
             File(mainPath.path + ".failedsave").readBytes().decodeToString())
-        // Once deletions work again the cleanup completes and a new
-        // operation is possible.
-        assertTrue(store(dir).clearFailedUnsent("job1", "opA"))
+        // Once deletions work again, the state self-heals on the next
+        // load (the lone-C: cleanup drops the marker first and the
+        // tombstone only after verifying it is gone) and a new
+        // operation is possible — no complete lone C:A ever remains.
         assertEquals(PendingApprovalLoad.None, store(dir).load("job1"))
+        assertFalse(File(mainPath.path + ".failed").exists())
+        assertFalse(File(mainPath.path + ".failedsave").exists())
         val recordB = PendingApproval("job1", "opB", "doc1", 3)
         assertTrue(store(dir).save(recordB))
         assertEquals(PendingApprovalLoad.Present(recordB), store(dir).load("job1"))
