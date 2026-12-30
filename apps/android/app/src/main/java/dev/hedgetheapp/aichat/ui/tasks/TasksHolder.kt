@@ -500,8 +500,12 @@ internal class TasksHolder(
         val newDirty = dirtyEditFields(baseline ?: rowBaseline, draft)
         val mergedDirty = captured.dirtyFields + newDirty
         if (mergedDirty.isEmpty()) return null
+        // Values: the LIVE draft wins for fields it still marks dirty
+        // (it is the newest input for them); a field only the captured
+        // snapshot marks dirty keeps the captured value (the draft may
+        // merely be the sheet re-reporting its baseline for it).
         fun <T> pick(field: TaskEditField, capturedValue: T, draftValue: T): T =
-            if (field in captured.dirtyFields) capturedValue else draftValue
+            if (field in newDirty) draftValue else capturedValue
         val mergedEdit = TaskEdit(
             title = pick(TaskEditField.TITLE, captured.edit.title, draft.title),
             descriptionMd = pick(TaskEditField.DESCRIPTION, captured.edit.descriptionMd, draft.descriptionMd),
