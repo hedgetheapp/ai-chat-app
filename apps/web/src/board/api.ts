@@ -54,7 +54,8 @@ function checkCards(cards: Card[], member: string, group: Group) {
   }
 }
 
-const projectPath = (id: string) => `projects/${encodeURIComponent(id)}/board`;
+const projectPath = (id: string) =>
+  id === "@all" ? "board" : `projects/${encodeURIComponent(id)}/board`;
 
 export async function fetchBoard(projectId: string, signal: AbortSignal) {
   const data = await getUi(projectPath(projectId), signal, parseBoard);

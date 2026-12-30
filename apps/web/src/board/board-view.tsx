@@ -20,6 +20,7 @@ import {
   pageSize,
   showLane,
 } from "./board-layout";
+import { CaseBoard } from "./case-board";
 import { useGoToConversation } from "./landing";
 import { useOpenJobDetail } from "./open-job-detail";
 import { CancelControl, CompactClock, FetchFailure, Records, Status } from "./parts";
@@ -663,6 +664,45 @@ function BoardSurface({ store, visible, taskLandingHash }: BoardProps) {
           "ボードを取得中"
         )}
       </div>
+    );
+  if (data.sections && !target)
+    return (
+      <CaseBoard
+        project={data}
+        store={store}
+        stale={state.error}
+        visible={visible}
+        memberHead={(col) => (
+          <ColumnHead
+            col={col}
+            icon={state.members.get(col.member_id)?.icon_preset_id ?? null}
+            held={state.error}
+          />
+        )}
+        pendingRows={(member, self, all) =>
+          self
+            ? null
+            : entries
+                .filter((e) => {
+                  const pj = state.conversations.get(e.conversation_id)?.project_id,
+                    mid = e.request.recipients[0]?.member_id;
+                  return (
+                    !!mid &&
+                    !!pj &&
+                    (all || pj === store.project) &&
+                    (!member || member === mid) &&
+                    pending([e], pj, state.conversations, mid, store.position.seen).length > 0
+                  );
+                })
+                .map((e) => (
+                  <LocalCard
+                    key={e.message_id}
+                    entry={e}
+                    name={state.members.get(e.request.recipients[0]!.member_id)?.name ?? "担当"}
+                  />
+                ))
+        }
+      />
     );
   const columns = columnsFor(data, memberId);
   const locals = new Map(

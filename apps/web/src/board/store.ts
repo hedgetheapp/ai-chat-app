@@ -463,7 +463,9 @@ export interface BoardState {
 }
 
 export function badge(state: BoardState) {
-  return state.error ? undefined : state.data?.action_required_total;
+  return state.error
+    ? undefined
+    : (state.data?.all_action_required_total ?? state.data?.action_required_total);
 }
 
 // One chain owns its own signal, independently of the five-second head read.

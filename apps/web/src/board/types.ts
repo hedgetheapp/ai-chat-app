@@ -46,7 +46,8 @@ const date = (raw: unknown) => {
 const tier = (raw: unknown): RpgFrameTier =>
   raw === "bronze" || raw === "silver" || raw === "gold" || raw === "epic" ? raw : invalid();
 const group = (raw: unknown) => groups.find((key) => key === raw) ?? invalid();
-const kind = (raw: unknown): "job" | "task" => (raw === "job" || raw === "task" ? raw : invalid());
+const kind = (raw: unknown): "job" | "task" | "case" =>
+  raw === "job" || raw === "task" || raw === "case" ? raw : invalid();
 
 const text = nullable(string);
 const seconds = nullable(count);
@@ -146,7 +147,7 @@ const column = shape({
 export type Column = ReturnType<typeof column>;
 export type Bucket = ReturnType<typeof ordinary>;
 
-export const parseBoard = shape({
+const legacyBoard = shape({
   project: shape({ id, name: string, status: id }),
   generated_at: date,
   action_required_total: count,
@@ -160,6 +161,66 @@ export const parseBoard = shape({
   ),
   columns: list(column),
 });
+export const sectionKeys = [
+  "awaiting_action",
+  "failed",
+  "stopped",
+  "review",
+  "working",
+  "completed",
+] as const;
+export type BoardSection = (typeof sectionKeys)[number];
+function choice<const T extends readonly string[]>(xs: T) {
+  return (raw: unknown): T[number] =>
+    xs.includes(String(raw)) && typeof raw === "string" ? raw : invalid();
+}
+const section = choice(sectionKeys);
+const caseInfo = shape({
+  waiting_on: choice(["self", "member", "external"]),
+  condition_kind: choice(["deadline", "event", "wait"]),
+  condition_text: id,
+  job_id: text,
+  revision: count,
+});
+function sectionCard(raw: unknown) {
+  const value = record(raw),
+    member = nullable(id)(value.member_id);
+  const parsed = card({ ...value, member_id: member ?? "unassigned" });
+  if (!member && parsed.card_type !== "case") return invalid();
+  return {
+    ...parsed,
+    member_id: member,
+    section: section(value.section),
+    project_id: text(value.project_id),
+    project_name: text(value.project_name),
+    member_name: text(value.member_name),
+    seat: nullable(shape({ active: flag, started_at: nullable(date) }))(value.seat),
+    case_info: parsed.card_type === "case" ? caseInfo(value.case_info) : null,
+  };
+}
+export type SectionCard = ReturnType<typeof sectionCard>;
+export function parseBoard(raw: unknown) {
+  const value = record(raw),
+    base = {
+      ...legacyBoard(raw),
+      ...(value.all_action_required_total === undefined
+        ? {}
+        : { all_action_required_total: count(value.all_action_required_total) }),
+    };
+  if (value.sections === undefined)
+    return { ...base, sections: undefined } as typeof base & {
+      sections?: { section: BoardSection; cards: SectionCard[] }[];
+    };
+  const parsed = list(shape({ section, cards: list(sectionCard) }))(value.sections);
+  if (
+    parsed.length !== sectionKeys.length ||
+    parsed.some(
+      (b, i) => b.section !== sectionKeys[i] || b.cards.some((c) => c.section !== b.section),
+    )
+  )
+    return invalid();
+  return { ...base, sections: parsed };
+}
 export type Board = ReturnType<typeof parseBoard>;
 
 export const parsePage = shape({ member_id: id, group, ...page });
