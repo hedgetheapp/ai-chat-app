@@ -803,6 +803,24 @@ internal class FileApprovalPendingStore(
      * deletion succeeding after a commit failure.
      */
     private fun writeFailedMarkerDirect(record: PendingApproval): Boolean {
+        // Round 23 (mandatory 18): a direct write is an IN-PLACE
+        // overwrite (writeBytes truncates first), so it must never
+        // be re-attempted over content that already stands healthy.
+        // Round 22's fail-closed marker-read judgement made the
+        // chain retry this write in states where a complete F: for
+        // this operation — or an S: settling it — was already on
+        // disk behind a transient read fault; a mid-write failure
+        // then truncated the healthy evidence into a corrupt
+        // marker. The pre-write snapshot decides: content that
+        // already establishes this operation's unsent (or settled)
+        // state is left byte-for-byte intact and counts as written.
+        when (val existing = readFailedMarker(record.jobId)) {
+            is FailedMarker.Uncommitted ->
+                if (existing.record.operationId == record.operationId) return true
+            is FailedMarker.Settled ->
+                if (existing.operationId == record.operationId) return true
+            else -> Unit
+        }
         val bytes = ("F:" + PendingApprovalRecord.encode(record).decodeToString())
             .toByteArray(Charsets.UTF_8)
         if (!writeOp(failedFile(record.jobId), bytes)) return false
@@ -1450,8 +1468,16 @@ internal class FileApprovalPendingStore(
     private fun writeSettledMarker(jobId: String, operationId: String): Boolean =
         writeMarkerBytes(failedFile(jobId), ("S:" + operationId).toByteArray(Charsets.UTF_8))
 
-    private fun deleteFailedMarker(jobId: String, operationId: String) {
-        when (val marker = readFailedMarker(jobId)) {
+    /**
+     * Round 23 (mandatory 11): returns the marker this deletion pass
+     * actually READ, so a caller can judge facts from THAT
+     * acquisition instead of a fresh re-read that may fail
+     * transiently (the same discipline as
+     * [commitChannelsGoneWithMarker]).
+     */
+    private fun deleteFailedMarker(jobId: String, operationId: String): FailedMarker {
+        val marker = readFailedMarker(jobId)
+        when (marker) {
             is FailedMarker.Uncommitted ->
                 if (marker.record.operationId == operationId) deleteOp(failedFile(jobId))
             is FailedMarker.Committed ->
@@ -1460,6 +1486,7 @@ internal class FileApprovalPendingStore(
                 if (marker.operationId == operationId) deleteOp(failedFile(jobId))
             else -> Unit
         }
+        return marker
     }
 
     /**
@@ -1496,17 +1523,6 @@ internal class FileApprovalPendingStore(
      * set by the settled exits as they are reached.
      */
     private var settledOpSampledByLoad: String? = null
-
-    /**
-     * Round 22 (mandatory 19): whether the temp file EXISTED at the
-     * moment [loadInternal] sampled it for the most recent load()
-     * call (the existence oracle's answer, taken beside the single
-     * temp read). The public load() wrapper's None blocking needs
-     * it for the ReadFailed case: a temp that exists but could not
-     * be read may be a restricted record, so the block must engage
-     * on existence alone.
-     */
-    private var tempFileExistsSampledByLoad: Boolean = false
 
     override fun load(jobId: String): PendingApprovalLoad {
         val result = loadInternal(jobId)
@@ -1583,7 +1599,19 @@ internal class FileApprovalPendingStore(
             // guards individually and the ones it does not — an
             // EXISTING but unreadable temp blocks the release
             // (fail-closed: the restricted temp may still stand).
-            if (temp is TempState.ReadFailed && tempFileExistsSampledByLoad) {
+            // Round 23 (mandatory 19, residual): the block must NOT
+            // depend on a second existence confirmation. ReadFailed
+            // is what readRaw returns exactly when absence was NOT
+            // confirmed — the file may exist, or the existence check
+            // itself came back Unknown. Rounds 22's shape re-ran the
+            // existence oracle beside the temp sample and collapsed
+            // its answer to a Boolean, so an Unknown answer (the
+            // oracle failing on the very file whose read just
+            // failed) silently lifted the block and released the
+            // suppression over a standing restricted temp. A
+            // confirmed-absent temp reads Absent, never ReadFailed,
+            // so ReadFailed alone is the blocking fact.
+            if (temp is TempState.ReadFailed) {
                 return PendingApprovalLoad.Unreadable
             }
         }
@@ -1593,7 +1621,6 @@ internal class FileApprovalPendingStore(
     private fun loadInternal(jobId: String): PendingApprovalLoad {
         tempStateSampledByLoad = null
         settledOpSampledByLoad = null
-        tempFileExistsSampledByLoad = false
         // Round 22 (mandatory 5): collect every operation id this
         // classification obtains, from every channel (see
         // observedCollector).
@@ -1621,18 +1648,36 @@ internal class FileApprovalPendingStore(
         //    came back sendable (mandatory 19-1), and once its read
         //    recovered to a readable restricted record the F:+committed
         //    exit still ignored it (mandatory 19-2).
-        val failedSave = readFailedSaveResult(jobId)
+        // Round 23 (mandatory 11): the tombstone is sampled as RAW
+        // BYTES once, and both the verdict and the mangled-content
+        // fact below are judged from those same bytes.
+        // readFailedSaveResult collapses two different facts into
+        // ReadResult.Failed — a transient READ failure (content
+        // unknown) and PROVEN-INCOMPLETE content (bytes in hand
+        // whose own verdict is Failed) — and the lone-committed
+        // cleanup further down must tell them apart: only content
+        // proven incomplete by the bytes themselves is a mangled
+        // publication remnant. (The collector reporting mirrors
+        // readFailedSaveResult: a complete armed id is reported.)
+        val failedSaveRaw = readRaw(failedSaveFile(jobId))
+        val failedSave: ReadResult<String> = when (failedSaveRaw) {
+            ReadResult.Absent -> ReadResult.Absent
+            ReadResult.Failed -> ReadResult.Failed
+            is ReadResult.Ok -> {
+                val verdict = failedSaveVerdict(failedSaveRaw.value)
+                if (verdict is ReadResult.Ok) observedCollector?.add(verdict.value)
+                verdict
+            }
+        }
         val failedSaveOp = (failedSave as? ReadResult.Ok)?.value
+        val failedSaveContentProvenIncomplete =
+            failedSaveRaw is ReadResult.Ok && failedSave is ReadResult.Failed
         val initialTempState = tempState(jobId)
         // Round 19 (mandatory 19): publish this call's single temp
         // sample for the public load() wrapper's blocking judgement
         // (see tempStateSampledByLoad) — the wrapper must not re-read
         // the temp and lose this fact to a transient re-read fault.
         tempStateSampledByLoad = initialTempState
-        // Round 22 (mandatory 19): the temp file's existence at
-        // sampling time, for the load() wrapper's ReadFailed block.
-        tempFileExistsSampledByLoad =
-            existenceOf(File(path.path + ".new")) == Existence.Present
         val committedFor: (String) -> Boolean = { op ->
             val c = committed
             c is ReadResult.Ok && c.value == op
@@ -2433,7 +2478,27 @@ internal class FileApprovalPendingStore(
                         c.value != loneOp && evidenceGone(jobId, c.value)
                     ReadResult.Failed -> false
                 }
-                val loneShape = failedSaveOp != null && failedSaveOp == loneOp &&
+                // Round 23 (mandatory 11): the tombstone half of the
+                // shape is satisfied by EITHER the armed form naming
+                // this operation (the round-17 form above) OR content
+                // PROVEN INCOMPLETE by its own bytes
+                // (failedSaveContentProvenIncomplete — e.g. a "C:12"
+                // partial disarm publication). A mangled tombstone
+                // cannot be the residue of a SUCCESSFUL save: success
+                // requires a CONFIRMED disarm (renamed aside, absent,
+                // a complete "C:<op>", or a complete foreign armed
+                // id — every one of those reads Absent/Ok, never
+                // Failed), so a lone .committed beside one is the
+                // residue of a save that reported failure, exactly
+                // like the armed form. A tombstone whose READ failed
+                // (content unknown) does NOT qualify — it may be a
+                // complete disarm — and neither does a complete
+                // FOREIGN armed id (e.g. "opMismatch"), which under
+                // the round-17 disarm semantics is indistinguishable
+                // from a successful disarm; that shape's cleanup
+                // route is clear()'s settled route, not this one.
+                val loneShape = (failedSaveOp != null && failedSaveOp == loneOp ||
+                    failedSaveContentProvenIncomplete) &&
                     marker is FailedMarker.Absent &&
                     recovery is ReadResult.Absent &&
                     restricted is ReadResult.Absent &&
@@ -2447,6 +2512,15 @@ internal class FileApprovalPendingStore(
                     deleteCommittedEvidence(jobId, loneOp)
                     if (evidenceGone(jobId, loneOp)) {
                         deleteFailedSaveTombstone(jobId, loneOp)
+                        // Round 23 (mandatory 11): proven-incomplete
+                        // tombstone content is mangled scratch — it
+                        // names no operation and confirms no disarm —
+                        // so it is dropped directly here (the helper
+                        // above only drops a tombstone naming the
+                        // operation).
+                        if (failedSaveContentProvenIncomplete) {
+                            deleteOp(failedSaveFile(jobId))
+                        }
                         // The harmless settled remnant goes too, now
                         // that its evidence is confirmed gone.
                         deleteClearedIfSafe(jobId)
@@ -2829,6 +2903,11 @@ internal class FileApprovalPendingStore(
             val settleOutcome = settleConfirmedPair(record.jobId, clearedForSettle)
             settleTargetGone = settleOutcome.targetEvidenceGone
             settleObservedOps = settleOutcome.observedOps
+            // Round 23 (mandatory 6): a settlement THIS arbitration
+            // completed is a confirmed-gone fact for the whole save
+            // unit, whether or not the settled operation happens to
+            // sit in this call's carried set.
+            if (settleTargetGone) confirmedGoneOps += clearedForSettle
         }
         val markerSnap = readFailedMarker(record.jobId)
         val bodyOp = when (val raw = readRaw(fileFor(record.jobId))) {
@@ -2907,11 +2986,17 @@ internal class FileApprovalPendingStore(
         // the pair is already cleaned — reaches the same exclusion
         // through the all-channels check, which is fail-closed: any
         // channel that cannot be read keeps the refusal.)
-        val effectiveCarriedOps = carriedOps.filter { op ->
-            !((settleTargetGone && op == clearedForSettle) ||
-                carriedOpEvidenceGone(record.jobId, op))
-        }
-        return (namedOps + settleNamedOps).any { it != record.operationId } ||
+        // Round 23 (mandatories 5/6): the filter is shared with
+        // markRestrictedDetailed (carriedOpsStillRefusing) — the
+        // gone checks' own observations join the refusal judgement,
+        // and a confirmed-gone exclusion survives into this save's
+        // later arbitrations instead of dying with this call.
+        val goneCheckObservedOps = mutableSetOf<String>()
+        val effectiveCarriedOps = carriedOpsStillRefusing(
+            record.jobId, carriedOps, settleTargetGone, clearedForSettle,
+            goneCheckObservedOps)
+        return (namedOps + settleNamedOps + goneCheckObservedOps)
+            .any { it != record.operationId } ||
             effectiveCarriedOps.any { it != record.operationId }
     }
 
@@ -2926,15 +3011,36 @@ internal class FileApprovalPendingStore(
      * carriedOps retention exclusion with the settlement exclusion
      * in the restriction arbitrations.
      */
-    private fun carriedOpEvidenceGone(jobId: String, operationId: String): Boolean {
-        if (!evidenceGone(jobId, operationId)) return false
+    private fun carriedOpEvidenceGone(
+        jobId: String, operationId: String,
+        observed: MutableSet<String>? = null,
+    ): Boolean {
+        // Round 23 (mandatory 5): the [observed] collector is
+        // propagated into EVERY channel this check reads — the
+        // evidenceGone core (commit / recovery / marker, which
+        // report through its own observed parameter) and the temp /
+        // sidecar / body checks below. Round 22 called evidenceGone
+        // WITHOUT a collector, so when this gone check was the one
+        // acquisition that happened to succeed for ANOTHER
+        // operation's evidence (e.g. it read .committed=B while
+        // judging A), that fact was dropped on the floor and A's
+        // restriction was published over B's evidence. An operation
+        // id actually READ by this check is a fact for the whole
+        // arbitration, exactly like the pre-classification's.
+        if (!evidenceGone(jobId, operationId, observed)) return false
         when (val t = tempState(jobId)) {
-            is TempState.Known -> if (t.record.operationId == operationId) return false
+            is TempState.Known -> {
+                observed?.add(t.record.operationId)
+                if (t.record.operationId == operationId) return false
+            }
             TempState.ReadFailed -> return false
             else -> Unit
         }
         when (val r = readRestrictedResult(jobId)) {
-            is ReadResult.Ok -> if (r.value.operationId == operationId) return false
+            is ReadResult.Ok -> {
+                observed?.add(r.value.operationId)
+                if (r.value.operationId == operationId) return false
+            }
             ReadResult.Failed -> return false
             ReadResult.Absent -> Unit
         }
@@ -2943,12 +3049,80 @@ internal class FileApprovalPendingStore(
                 val bodyOp = try {
                     PendingApprovalRecord.decode(raw.value, jobId).operationId
                 } catch (_: Exception) { return false }
+                observed?.add(bodyOp)
                 if (bodyOp == operationId) return false
             }
             ReadResult.Failed -> return false
             ReadResult.Absent -> Unit
         }
         return true
+    }
+
+    /**
+     * Round 23 (mandatory 6): operations whose evidence a gone check
+     * in the CURRENT save unit has CONFIRMED gone. Round 22 kept the
+     * exclusion in each arbitration's local effectiveCarriedOps, so
+     * a settlement completed in the pre-check (pair cleaned,
+     * targetEvidenceGone=true) was forgotten by the internal and
+     * post arbitrations: the .cleared tombstone was already deleted,
+     * their fresh gone check could no longer reproduce the
+     * settlement, and one transient body-read fault revived the
+     * settled operation as a refusal reason. The set is reset at
+     * the start of each save() (the save unit) and shared by every
+     * arbitration that save runs — including a markRestricted()
+     * fallback the holder runs right after a refused save() on the
+     * same store. It is an EXCLUSION memory only: the moment a
+     * later check actually READS surviving evidence for the
+     * operation again, that fresh fact wins and the operation is
+     * removed from the set (see [carriedOpsStillRefusing]).
+     */
+    private val confirmedGoneOps = mutableSetOf<String>()
+
+    /**
+     * Round 23 (mandatories 5/6): the carried-operations filter
+     * shared by both restriction arbitrations. An operation is
+     * filtered OUT (it refuses nothing) when its evidence is
+     * confirmed gone — by this arbitration's own settlement, by a
+     * fresh all-channels gone check, or by an EARLIER arbitration
+     * of the same save unit ([confirmedGoneOps]) whose confirmation
+     * a later check merely fails to reproduce (a read fault is not
+     * surviving evidence). It is kept IN when the fresh gone check
+     * actually OBTAINED surviving evidence for it (its id appears
+     * in the check's own observed set): newly obtained evidence
+     * outranks the remembered exclusion. Every operation id the
+     * gone checks obtain — for ANY operation — is merged into
+     * [observedOut], so evidence a gone check read reaches the
+     * caller's refusal judgement (round 23, mandatory 5).
+     */
+    private fun carriedOpsStillRefusing(
+        jobId: String,
+        carriedOps: Set<String>,
+        settleTargetGone: Boolean,
+        clearedForSettle: String?,
+        observedOut: MutableSet<String>,
+    ): List<String> = carriedOps.filter { op ->
+        if (settleTargetGone && op == clearedForSettle) {
+            confirmedGoneOps += op
+            return@filter false
+        }
+        val goneObserved = mutableSetOf<String>()
+        val goneNow = carriedOpEvidenceGone(jobId, op, goneObserved)
+        observedOut += goneObserved
+        when {
+            goneNow -> {
+                confirmedGoneOps += op
+                false
+            }
+            goneObserved.contains(op) -> {
+                // Fresh surviving evidence for this operation was
+                // actually read: it refuses again, and the remembered
+                // exclusion is revoked.
+                confirmedGoneOps -= op
+                true
+            }
+            op in confirmedGoneOps -> false
+            else -> true
+        }
     }
 
     /**
@@ -2993,6 +3167,11 @@ internal class FileApprovalPendingStore(
             val settleOutcome = settleConfirmedPair(record.jobId, clearedForSettle)
             settleTargetGone = settleOutcome.targetEvidenceGone
             settleObservedOps = settleOutcome.observedOps
+            // Round 23 (mandatory 6): a settlement THIS arbitration
+            // completed is a confirmed-gone fact for the whole save
+            // unit, whether or not the settled operation happens to
+            // sit in this call's carried set.
+            if (settleTargetGone) confirmedGoneOps += clearedForSettle
         }
         // Mandatory 5-1 (round 11): this is the FALLBACK path taken after
         // save() refused a restriction update — it must uphold the same
@@ -3106,12 +3285,17 @@ internal class FileApprovalPendingStore(
             // whose evidence is confirmed gone (by this call's
             // settlement, or by the fail-closed all-channels check)
             // does not refuse from carriedOps either.
-            val effectiveCarriedOps = carriedOps.filter { op ->
-                !((settleTargetGone && op == clearedForSettle) ||
-                    carriedOpEvidenceGone(record.jobId, op))
-            }
+            // Round 23 (mandatories 5/6): shared filter, as in
+            // restrictionRefusedForOtherOperation — the gone checks'
+            // observations refuse here too, and confirmed-gone
+            // exclusions are remembered for the rest of the save.
+            val goneCheckObservedOps = mutableSetOf<String>()
+            val effectiveCarriedOps = carriedOpsStillRefusing(
+                record.jobId, carriedOps, settleTargetGone, clearedForSettle,
+                goneCheckObservedOps)
             if (tempOtherOp || namedOps.any { it != record.operationId } ||
                 settleNamedOps.any { it != record.operationId } ||
+                goneCheckObservedOps.any { it != record.operationId } ||
                 effectiveCarriedOps.any { it != record.operationId }) {
                 return MarkRestrictedOutcome.RefusedOtherOperation
             }
@@ -3284,6 +3468,11 @@ internal class FileApprovalPendingStore(
 
     override fun save(record: PendingApproval): Boolean {
         if (record.jobId.isBlank() || record.operationId.isBlank()) return false
+        // Round 23 (mandatory 6): a new save is a new save unit —
+        // confirmed-gone exclusions remembered from a previous save
+        // do not carry into it. (A markRestricted() fallback after
+        // THIS save reuses the set; see confirmedGoneOps.)
+        confirmedGoneOps.clear()
         // Mandatory 14 (round 7): S:-protected settled remnant — complete
         // its cleanup if storage allows, refuse while the body remains.
         val initialMarker = readFailedMarker(record.jobId)
@@ -3804,6 +3993,16 @@ internal class FileApprovalPendingStore(
      */
     private var chainUnsentProofOp: String? = null
 
+    /** Round 23 (mandatories 13/21): remedy-cycle bounds for
+     *  [exhaustChainEndRemedies] — the base rounds always run while
+     *  risk remains (rounds 21/22's 3 rounds + final round), and
+     *  beyond them only a round that made progress continues the
+     *  cycle. The max is a pathological-loop backstop only. */
+    private companion object {
+        const val CHAIN_END_BASE_ROUNDS = 4
+        const val CHAIN_END_MAX_ROUNDS = 40
+    }
+
     private fun ensureFailedSaveNeverSendable(record: PendingApproval) {
         chainUnsentProofOp = null
         ensureFailedSaveNeverSendableChain(record)
@@ -3956,6 +4155,15 @@ internal class FileApprovalPendingStore(
      *  already failed for this file. A truncated result is a corrupt
      *  marker, which load() reads fail-closed — never Present. */
     private fun writeSettledMarkerDirect(jobId: String, operationId: String): Boolean {
+        // Round 23 (mandatory 18): same pre-write snapshot guard as
+        // writeFailedMarkerDirect — a healthy S:<op> that a previous
+        // attempt already published (its confirming read-back alone
+        // failed) must not be exposed to a second in-place write
+        // whose mid-write failure would truncate it into a corrupt
+        // marker while .committed still names the operation.
+        val existing = readFailedMarker(jobId)
+        if (existing is FailedMarker.Settled &&
+            existing.operationId == operationId) return true
         val bytes = ("S:" + operationId).toByteArray(Charsets.UTF_8)
         if (!writeOp(failedFile(jobId), bytes)) return false
         return try { readOp(failedFile(jobId)).contentEquals(bytes) }
@@ -3977,77 +4185,105 @@ internal class FileApprovalPendingStore(
      * failed, which is the identification limit the earlier rounds
      * accepted, now reached by exhaustion rather than assumed.
      */
+    /**
+     * Round 23 (mandatories 13/21): the remedies are now a true
+     * evaluate → remedy → re-evaluate CYCLE, replacing rounds
+     * 21/22's fixed rounds plus a final remedy block. Round 22's
+     * final block could itself change the state — most importantly
+     * a body deletion that succeeded for the first time there made
+     * the guarded marker deletion newly possible — and then ended
+     * without ever judging the changed state, so F:<op> +
+     * .committed=<op> survived into a Present restoration. In the
+     * cycle, EVERY remedy round is followed by a fresh evaluation
+     * (the loop head), and the LAST action before any return is
+     * always an evaluation: the function returns only from the loop
+     * head, never from inside a remedy. The cycle continues while
+     * the evaluation still sees risk AND the previous round made
+     * progress; a base number of rounds always runs while risk
+     * remains (a remedy whose earlier attempts keep failing may
+     * still succeed on a later round — the round-22 final block's
+     * first-time body deletion is exactly that shape, now just
+     * another cycle round), and beyond the base rounds only
+     * progress keeps the cycle alive. A round that changes nothing
+     * after the base rounds is the identification limit — every
+     * durable state change for the relevant files has actually
+     * failed — reached by exhaustion rather than assumed. The
+     * absolute cap only guards against a pathological
+     * progress-without-risk-resolution loop; the evaluation at the
+     * loop head still runs last.
+     */
     private fun exhaustChainEndRemedies(record: PendingApproval) {
+        var rounds = 0
+        var lastRoundProgressed = true
+        while (true) {
+            // Evaluation: the loop head, and the last action before
+            // every return from this function.
+            if (!failedSavePresentRisk(record)) return
+            if (rounds >= CHAIN_END_BASE_ROUNDS && !lastRoundProgressed) return
+            if (rounds >= CHAIN_END_MAX_ROUNDS) return
+            lastRoundProgressed = runChainEndRemedyRound(record)
+            rounds++
+        }
+    }
+
+    /** Existence snapshot of the files a remedy round can change,
+     *  for progress detection (existence only — no content reads,
+     *  so it cannot consume a staged read fault). */
+    private fun chainEndRemedyExistence(jobId: String): Set<String> =
+        listOf(
+            fileFor(jobId), failedFile(jobId), committedFile(jobId),
+            recoveryFile(jobId), clearedFile(jobId), failedSaveFile(jobId),
+        ).filter { existenceOf(it) == Existence.Present }
+            .map { it.path }.toSet()
+
+    /**
+     * One remedy round of [exhaustChainEndRemedies]: the same
+     * remedies, in the same order, as rounds 21/22 — settled
+     * evidence through BOTH marker channels, the armed tombstone
+     * re-establishment, the guarded .cleared establishment (with
+     * the body/marker deletions it then permits), and finally
+     * breaking the sendable combinations themselves. Returns
+     * whether the round made PROGRESS: a remedy write succeeded,
+     * or the existence of any relevant file changed.
+     */
+    private fun runChainEndRemedyRound(record: PendingApproval): Boolean {
         val jobId = record.jobId
         val op = record.operationId
-        repeat(3) {
-            if (!failedSavePresentRisk(record)) return
-            if (writeSettledMarker(jobId, op) || writeSettledMarkerDirect(jobId, op)) {
-                return@repeat
-            }
-            if (writeFailedSaveTombstone(jobId, op)) return@repeat
-            if (writeClearedMarkerGuarded(jobId, op)) {
+        val existenceBefore = chainEndRemedyExistence(jobId)
+        var progressed = false
+        when {
+            writeSettledMarker(jobId, op) || writeSettledMarkerDirect(jobId, op) ->
+                progressed = true
+            writeFailedSaveTombstone(jobId, op) -> progressed = true
+            writeClearedMarkerGuarded(jobId, op) -> {
                 if (gone(fileFor(jobId))) {
                     // Round 22 (mandatory 18): the guarded deletion —
                     // an S: marker is deleted only once this
                     // operation's commit evidence is confirmed gone.
                     deleteFailedMarkerGuardingSettled(jobId, op)
                 }
-                return@repeat
+                progressed = true
             }
-            // Break the sendable combinations directly: the body
-            // first (while the F: marker still classifies it), then
-            // this operation's marker, then the commit evidence.
-            // Round 22 (mandatory 18): EVERY marker deletion on this
-            // new path goes through the guarded deletion — round 21
-            // called deleteFailedMarker() directly here, so a
-            // healthy S:<op> the direct settled write had just
-            // established was deleted again while .committed still
-            // named the operation, destroying the settled evidence
-            // the existing settledMarkerSurvivesWhenCommittedDeletionFails
-            // guarantee protects.
-            val bodyWasPresent = existenceOf(fileFor(jobId)) == Existence.Present
-            val bodyGone = gone(fileFor(jobId))
-            if (bodyGone) deleteFailedMarkerGuardingSettled(jobId, op)
-            deleteCommittedEvidence(jobId, op)
-            // Round 22 (mandatories 13/21, residual 4): the early
-            // exit that used to stand here judged "no progress" from
-            // the body and the marker ALONE, without looking at what
-            // THIS round's commit-evidence deletion retry actually
-            // did — a round in which only the .recovery deletion
-            // succeeded (or only .committed's state changed) still
-            // counted as progress toward breaking the sendable
-            // combination, and a state change on the FINAL round was
-            // never evaluated at all. There is no early exit any
-            // more: the loop head re-evaluates the end state after
-            // every round, and after the loop a FINAL evaluation
-            // runs below, so the last round's changes are always
-            // judged before this function returns.
-            if (!bodyWasPresent && !bodyGone) return@repeat
+            else -> {
+                // Break the sendable combinations directly: the body
+                // first (while the F: marker still classifies it),
+                // then this operation's marker, then the commit
+                // evidence. Round 22 (mandatory 18): EVERY marker
+                // deletion on this path goes through the guarded
+                // deletion — round 21 called deleteFailedMarker()
+                // directly here, so a healthy S:<op> the direct
+                // settled write had just established was deleted
+                // again while .committed still named the operation,
+                // destroying the settled evidence the existing
+                // settledMarkerSurvivesWhenCommittedDeletionFails
+                // guarantee protects.
+                val bodyGone = gone(fileFor(jobId))
+                if (bodyGone) deleteFailedMarkerGuardingSettled(jobId, op)
+                deleteCommittedEvidence(jobId, op)
+            }
         }
-        // Round 22 (mandatories 13/21, residual 4): the final
-        // evaluation after the loop. If the last round's remedies
-        // changed the state, this is where it is judged; while a
-        // sendable combination STILL survives it, one more full
-        // remedy round runs (the same remedies, in the same order),
-        // and only a round that leaves the risk standing with every
-        // remedy attempted ends the exhaustion — the identification
-        // limit, reached by exhaustion rather than assumed.
-        if (failedSavePresentRisk(record)) {
-            if (writeSettledMarker(jobId, op) || writeSettledMarkerDirect(jobId, op)) {
-                return
-            }
-            if (writeFailedSaveTombstone(jobId, op)) return
-            if (writeClearedMarkerGuarded(jobId, op)) {
-                if (gone(fileFor(jobId))) {
-                    deleteFailedMarkerGuardingSettled(jobId, op)
-                }
-                return
-            }
-            val bodyGoneFinal = gone(fileFor(jobId))
-            if (bodyGoneFinal) deleteFailedMarkerGuardingSettled(jobId, op)
-            deleteCommittedEvidence(jobId, op)
-        }
+        if (chainEndRemedyExistence(jobId) != existenceBefore) progressed = true
+        return progressed
     }
 
     private fun ensureFailedSaveNeverSendableChain(record: PendingApproval) {
@@ -4134,7 +4370,22 @@ internal class FileApprovalPendingStore(
             // body if possible. Whatever marker remains is not an F:
             // for this operation, so no load path restores the record
             // as sendable from it.
-            if (gone(fileFor(jobId))) deleteFailedMarker(jobId, op)
+            // Round 23 (mandatory 11): the deletion's own read is
+            // the last acquisition on this exit too — if IT obtains
+            // the complete F:<op> (the re-read just above failed or
+            // read differently), the proof completed here is
+            // recorded and the cleanup runs, exactly as on the
+            // chain tail below.
+            if (gone(fileFor(jobId))) {
+                val markerAtDeletion = deleteFailedMarker(jobId, op)
+                if (markerAtDeletion is FailedMarker.Uncommitted &&
+                    markerAtDeletion.record.operationId == op ||
+                    markerAtDeletion is FailedMarker.Settled &&
+                    markerAtDeletion.operationId == op) {
+                    chainUnsentProofOp = op
+                    sanitizeIncompleteFailedSaveTombstone(jobId, op)
+                }
+            }
             return
         }
         // A commit channel STILL names this operation: an F: marker
@@ -4224,7 +4475,30 @@ internal class FileApprovalPendingStore(
             return
         }
         if (gone(fileFor(jobId))) {
-            deleteFailedMarker(jobId, op)
+            // Round 23 (mandatory 11): the commit-files-gone
+            // re-confirmation above has just established that no
+            // commit channel names this operation, and the marker
+            // acquisition inside this deletion can complete the
+            // unsent proof (a complete F:<op> — or an S:<op> —
+            // obtained HERE). Rounds 15–22 recorded the proof only
+            // on the chain's earlier exits, so a proof completed on
+            // this tail path never reached chainUnsentProofOp, the
+            // end-of-chain cleanup never ran, and an incomplete
+            // tombstone remnant stranded the proven-unsent operation
+            // as permanently Unreadable. The proof is judged from
+            // the deletion's OWN read (deleteFailedMarker returns
+            // it), not from a further re-read.
+            val markerAtDeletion = deleteFailedMarker(jobId, op)
+            val proofFromTail = when (markerAtDeletion) {
+                is FailedMarker.Uncommitted ->
+                    markerAtDeletion.record.operationId == op
+                is FailedMarker.Settled -> markerAtDeletion.operationId == op
+                else -> false
+            }
+            if (proofFromTail) {
+                chainUnsentProofOp = op
+                sanitizeIncompleteFailedSaveTombstone(jobId, op)
+            }
         }
     }
 

@@ -1107,6 +1107,66 @@ class BoardHolderTest {
         }
     }
 
+    @Test fun settledBodyWithRestrictedTempReadFaultAndUnknownExistenceBlocksReject() {
+        // Mandatory 19 (round 23), holder level: the round-22
+        // staging, except the temp's EXISTENCE confirmation degrades
+        // to Unknown after its first answer and the temp's read
+        // fails throughout. Round 22's load() wrapper collapsed a
+        // sampling-time existence re-check to a Boolean, so Unknown
+        // lifted the None block, the sheet freed, and a competing
+        // rejection POST became possible. Round 23 blocks on the
+        // ReadFailed fact alone (readRaw returns it exactly when
+        // absence was not confirmed), so the suppression stands.
+        val dir = java.io.File(System.getProperty("java.io.tmpdir"),
+            "u28-r23-19-" + System.nanoTime()).apply { mkdirs() }
+        try {
+            val probe = FileApprovalPendingStore(dir, "scope")
+            val mainPath = probe.fileFor("j")
+            val tempPath = mainPath.path + ".new"
+            val recordX = PendingApproval("j", "opX", "doc1", 3)
+            val restrictedB = PendingApproval("j", "opB", "doc1", 3, stateCheckOnly = true)
+            fun seed() {
+                mainPath.writeBytes(PendingApprovalRecord.encode(recordX))
+                java.io.File(mainPath.path + ".failed").writeBytes("S:opX".toByteArray())
+                java.io.File(tempPath).writeBytes(
+                    PendingApprovalRecord.encode(restrictedB))
+            }
+            fun faultyStore(counter: IntArray) = FileApprovalPendingStore(dir, "scope",
+                readOp = { f ->
+                    if (f.path == tempPath) {
+                        throw java.io.IOException("temp read fault")
+                    }
+                    f.readBytes()
+                },
+                existenceOp = { f ->
+                    if (f.path == tempPath) {
+                        counter[0]++
+                        if (counter[0] == 1) true else null
+                    } else f.exists()
+                })
+            // Standalone classification, with its own counter.
+            seed()
+            val standaloneCounter = intArrayOf(0)
+            assertEquals("the classification itself must stay fail-closed",
+                PendingApprovalLoad.Unreadable, faultyStore(standaloneCounter).load("j"))
+            // Holder run, re-seeded, with a fresh counter.
+            seed()
+            val holderCounter = intArrayOf(0)
+            val f = ApproveFixture(faultyStore(holderCounter))
+            val h = f.holder()
+            assertTrue("suppression must be kept while B's temp stands " +
+                "with unconfirmed existence", h.flow.value.approvalPending)
+            assertTrue(h.flow.value.approvalUnreadable)
+            h.perform(h.agreed(), Write.Reject)
+            assertTrue("no competing rejection may be sent", f.rejectCalls.isEmpty())
+            assertTrue("no approval may be sent either", f.approveCalls.isEmpty())
+            assertTrue("B's restricted temp must survive",
+                java.io.File(tempPath).exists())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
     @Test fun settledPairCleanupWithRestrictedTempKeepsSuppressionAndBlocksReject() {
         // Mandatory 19 (round 20), holder level: a settled remnant
         // pair for X (.cleared=X + .committed=X) stands beside
