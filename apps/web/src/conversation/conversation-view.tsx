@@ -36,12 +36,12 @@ import "./stage-one.css";
 import { InlineThread } from "./inline-thread";
 import { originalRecipient } from "./job-status-bar";
 import { isPublicThreadRoot, locate, matchesThread, reach } from "./landing";
-import { loadMemberRoster } from "./member-load";
 import {
   type ApprovalLandingFailure,
   isBoardApprovalRequest,
   reportApprovalLanding,
 } from "./landing-feedback";
+import { loadMemberRoster } from "./member-load";
 import { type LocalDisplayRow, MessageRow } from "./message-row";
 import { captureScrollPosition, restoreScrollPosition } from "./scroll-position";
 import { CompletionPills, holdNew, previousOrigin, scopedThreadInfo, shortTime } from "./stage-one";

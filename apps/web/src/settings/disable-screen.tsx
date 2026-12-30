@@ -65,8 +65,7 @@ function JobRow({
         <span className="rounded border border-border px-2">
           {row.status === "queued" ? "待機中" : "作業中"}
         </span>{" "}
-        {row.started_at ? "開始" : "受付"}{" "}
-        {formatDateTime(row.started_at ?? row.created_at)}
+        {row.started_at ? "開始" : "受付"} {formatDateTime(row.started_at ?? row.created_at)}
       </p>
       <button type="button" className={action} onClick={(e) => open(e.currentTarget)}>
         ジョブ詳細
