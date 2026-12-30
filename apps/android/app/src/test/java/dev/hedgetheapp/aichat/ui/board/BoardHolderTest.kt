@@ -1287,8 +1287,8 @@ class BoardHolderTest {
     @Test fun priorRemnantlessFailedSaveDoesNotShadowLaterRemnantCleanup() {
         // Mandatory 11-3 (round 25): TWO witnessed failed saves for
         // the same job in one process. The FIRST (A) fails at the
-        // body temp write, before anything is published — it leaves
-        // no remnant at all (only its F: marker, which the normal
+        // recovery write, before any commit channel — it leaves no
+        // remnant at all (body + F: marker, which the normal
         // FailedUnsent cleanup removes), but its registry entry
         // stays. The SECOND (B) fails into the round-24 remnant
         // shape (opMismatch + lone .committed=B). Round 24's
@@ -1308,29 +1308,45 @@ class BoardHolderTest {
             val fsPath = mainPath.path + ".failedsave"
             val clearedPath = mainPath.path + ".cleared"
             val failedPath = mainPath.path + ".failed"
-            // --- Operation A: temp write fails, nothing published.
-            val tempFailingStore = FileApprovalPendingStore(dir, "scope",
-                writeOp = { f, bytes ->
-                    if (f.path == mainPath.path + ".new") false
-                    else try { f.writeBytes(bytes); true }
-                        catch (_: Exception) { false }
+            // --- Operation A: the recovery write fails after the
+            // body is published, before any commit channel — the
+            // save fails with body + F: marker standing, which
+            // classifies FailedUnsent (never a remnant shape: no
+            // .committed, no tombstone mismatch). Its registry
+            // entry stays, because the holder's immediate remnant
+            // cleanup only erases the lone-.committed shape and the
+            // job does not read None.
+            val markerFailingStore = FileApprovalPendingStore(dir, "scope",
+                markerWriteOp = { f, bytes ->
+                    val text = String(bytes, Charsets.UTF_8)
+                    when {
+                        f.path == mainPath.path + ".recovery" -> false
+                        f.path == failedPath && text.startsWith("C:") -> false
+                        f.path == mainPath.path + ".committed" -> false
+                        else -> {
+                            val t = java.io.File(f.path + ".tmp")
+                            t.writeBytes(bytes); t.renameTo(f)
+                        }
+                    }
                 })
-            val fA = ApproveFixture(tempFailingStore)
+            val fA = ApproveFixture(markerFailingStore)
             val hA = fA.holder()
             hA.approve()
             assertTrue("A's save failed, so nothing may be sent",
                 fA.approveCalls.isEmpty())
-            val opA = (tempFailingStore.load("j") as? PendingApprovalLoad.FailedUnsent)
+            val opA = (markerFailingStore.load("j") as? PendingApprovalLoad.FailedUnsent)
                 ?.record?.operationId
-            assertTrue("A must classify FailedUnsent (marker only, " +
-                "no remnant), was ${tempFailingStore.load("j")}", opA != null)
+            assertTrue("A must classify FailedUnsent (body + F: " +
+                "marker, no remnant), was ${markerFailingStore.load("j")}", opA != null)
             assertFalse("A must leave no .committed behind",
                 java.io.File(mainPath.path + ".committed").exists())
-            // --- Operation B: the round-24 remnant shape.
-            java.io.File(clearedPath).writeBytes("opX".toByteArray())
-            val aside = java.io.File(mainPath.path + ".failedsave.disarmed")
-            aside.mkdirs()
-            java.io.File(aside, "blocker").writeBytes(byteArrayOf(1))
+            // --- Operation B: the round-24 remnant shape. The
+            // .cleared=opX tombstone and the disarm blocker are
+            // staged only AFTER B's holder has opened (its opening
+            // cleanup erases A's FailedUnsent record, and would
+            // drop a foreign .cleared whose evidence is gone) —
+            // they must be in place when B's SAVE runs, which is
+            // what approve() triggers.
             var mismatchPublished = false
             var bodyDeleteAttempts = 0
             var bodyDeleted = false
@@ -1389,6 +1405,10 @@ class BoardHolderTest {
                 })
             val fB = ApproveFixture(faultyStore)
             val hB = fB.holder()
+            java.io.File(clearedPath).writeBytes("opX".toByteArray())
+            val aside = java.io.File(mainPath.path + ".failedsave.disarmed")
+            aside.mkdirs()
+            java.io.File(aside, "blocker").writeBytes(byteArrayOf(1))
             hB.approve()
             assertTrue("B's save failed, so nothing may be sent",
                 fB.approveCalls.isEmpty())
