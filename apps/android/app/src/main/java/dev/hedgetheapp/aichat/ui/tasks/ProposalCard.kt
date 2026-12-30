@@ -45,6 +45,14 @@ fun ProposalCard(
     failures: Map<String, ApplyOrganizationItemResult>,
     pendingSelection: Set<String>? = null,
     error: String?,
+    // S16 「調整」: while true, the approval hint (see
+    // [proposalAdjustHint]) is shown above the action row. The flag
+    // lives in ProposalApplyStore (message key), not in this composable.
+    adjusting: Boolean = false,
+    // Today in Asia/Tokyo as ISO yyyy-MM-dd, for the hint's
+    // "今日のタスク" wording (the Web compares target_date to its
+    // Tokyo clock the same way).
+    todayIso: String = "",
     onAdjust: () -> Unit,
     onApply: () -> Unit,
     // Resolved display names for existing tasks / notes referenced by id
@@ -212,6 +220,17 @@ fun ProposalCard(
                 )
             }
 
+            if (adjusting && pendingSelection == null) {
+                // The Web shows copy.hint in its live region while
+                // adjusting; the count follows the current sendable
+                // selection, so toggling checkboxes updates the text.
+                Text(
+                    text = proposalAdjustHint(proposal, sendSelection, todayIso),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = ChatColor.MutedForeground
+                )
+            }
+
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
@@ -219,6 +238,7 @@ fun ProposalCard(
             ) {
                 Surface(
                     onClick = onAdjust,
+                    enabled = !applying && !selectionLocked,
                     modifier = Modifier.heightIn(min = 44.dp),
                     shape = ChatShape.Pill,
                     color = ChatColor.Surface,
@@ -534,6 +554,40 @@ internal fun proposalItemDisplayTitle(
     proposal.link_documents.firstOrNull { it.item_key == itemKey }
         ?.let { return linkItemTitle(proposal, it, taskTitles, documentTitles, taskProjectNames, projectNames, memberNames) }
     return "項目（${shortId(itemKey)}）"
+}
+
+/**
+ * The approval hint shown while adjusting, ported from the Web card's
+ * `approvalCopy` (apps/web/src/conversation/proposal-card.tsx): the
+ * wording depends on the target date, whether the target day is today
+ * (Asia/Tokyo) with add-only selections, and the selected counts per
+ * item kind. [selectedKeys] is the selection the hint describes (the
+ * card passes its sendable selection).
+ */
+internal fun proposalAdjustHint(
+    proposal: TaskOrganizeProposal,
+    selectedKeys: Set<String>,
+    todayIso: String
+): String {
+    val addCount = proposal.add_user_tasks.count { it.item_key in selectedKeys }
+    val delegateCount = proposal.delegate_ai_tasks.count { it.item_key in selectedKeys }
+    val orderCount = proposal.reorder_user_tasks.count { it.item_key in selectedKeys }
+    val linkCount = proposal.link_documents.count { it.item_key in selectedKeys }
+    val total = addCount + delegateCount + orderCount + linkCount
+    if (total > 0 && proposal.target_date == todayIso && addCount == total) {
+        return "追加する項目を選び、最後に「今日のタスクへ追加」を押してください（選択${total}件）。"
+    }
+    if (total == 0) {
+        return "反映する項目を選択してください。選択0件のままでは反映できません。"
+    }
+    val effects = listOfNotNull(
+        if (addCount > 0) "本人タスクを追加 ${addCount}件" else null,
+        if (delegateCount > 0) "実行依頼を作成 ${delegateCount}件" else null,
+        if (orderCount > 0) "並び替え ${orderCount}件" else null,
+        if (linkCount > 0) "ノートを紐づけ ${linkCount}件" else null
+    ).joinToString("・")
+    val action = "${formatTargetDate(proposal.target_date)}の選択${total}件を反映（${effects}）"
+    return "反映する項目を選び、対象日と効果を確認して「${action}」を押してください。"
 }
 
 private fun formatTargetDate(targetDate: String): String {

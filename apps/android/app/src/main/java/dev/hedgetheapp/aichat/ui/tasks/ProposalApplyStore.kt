@@ -197,6 +197,11 @@ class ProposalApplyStore(
         val failures: Map<String, ApplyOrganizationItemResult> = emptyMap(),
         val pending: PendingOperation? = null,
         val error: String? = null,
+        // S16 「調整」: whether the approval hint is shown. Kept here,
+        // keyed by message like the selection, so recreating the card
+        // never drops the hint mid-adjustment (same principle as the
+        // selection state, required by the E review).
+        val adjusting: Boolean = false,
         // Required 14 (round 5): ids of members that actually exist in
         // the directory (null while it has not been loaded). Only used
         // to tell a nonexistent delegate target apart from a temporarily
@@ -218,6 +223,14 @@ class ProposalApplyStore(
         val current = stateFor(key)
         if (current.knownMemberIds == memberIds) return
         _states.value = _states.value + (key to current.copy(knownMemberIds = memberIds))
+    }
+
+    /** Shows / hides the S16 approval hint (「調整」). Survives card recreation. */
+    @Synchronized
+    fun setAdjusting(key: String, adjusting: Boolean) {
+        val current = stateFor(key)
+        if (current.adjusting == adjusting) return
+        _states.value = _states.value + (key to current.copy(adjusting = adjusting))
     }
 
     /** The selection to display: the stored one, or all items before any toggle. */
@@ -252,7 +265,7 @@ class ProposalApplyStore(
         if (current.applying) return null
         current.pending?.let { pending ->
             _states.value = _states.value + (key to current.copy(
-                applying = true, error = null
+                applying = true, error = null, adjusting = false
             ))
             return pending
         }
@@ -263,7 +276,7 @@ class ProposalApplyStore(
         if (send.isEmpty()) return null
         val pending = PendingOperation(UUID.randomUUID().toString(), send)
         _states.value = _states.value + (key to current.copy(
-            applying = true, pending = pending, error = null
+            applying = true, pending = pending, error = null, adjusting = false
         ))
         return pending
     }
