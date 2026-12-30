@@ -417,6 +417,75 @@ class BoardHolderTest {
         assertTrue(h.flow.value.approvalNotice!!.contains("保存できなかった"))
     }
 
+    @Test fun recoverySaveFailureSendsNothingAndReopenDoesNotAutoSend() {
+        // Mandatory 13/21-3 (round 13), holder level: both commit
+        // channels of the save succeed but the .recovery write fails, so
+        // save() reports failure and the holder sends nothing. Round 12
+        // left the commit evidence standing, so reopening the detail
+        // restored the record as Present and auto-sent the operation
+        // the user had been told was never sent. Round 13: the reopen
+        // must still send nothing (POST count stays 0).
+        val dir = java.io.File(System.getProperty("java.io.tmpdir"),
+            "u28-r13-" + System.nanoTime()).apply { mkdirs() }
+        try {
+            val fileStore = FileApprovalPendingStore(dir, "scope",
+                markerWriteOp = { f, bytes ->
+                    if (f.path.endsWith(".recovery")) false
+                    else {
+                        val t = java.io.File(f.path + ".tmp")
+                        t.writeBytes(bytes); t.renameTo(f)
+                    }
+                })
+            val f = ApproveFixture(fileStore)
+            val h = f.holder()
+            h.approve()
+            assertTrue("save failed, so nothing may be sent", f.approveCalls.isEmpty())
+            assertTrue(h.flow.value.approvalNotice!!.contains("保存できなかった"))
+            assertTrue("the failed save must not load as sendable, was ${fileStore.load("j")}",
+                fileStore.load("j") !is PendingApprovalLoad.Present)
+            // Reopening the detail (a fresh holder over the same store)
+            // must not auto-send the failed operation either.
+            val reopened = f.holder()
+            assertTrue("reopen must not auto-send a failed save", f.approveCalls.isEmpty())
+            assertFalse(reopened.flow.value.approvalPending &&
+                reopened.flow.value.approved)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test fun holderDoesNotCallMarkRestrictedWhenReloadShowsDifferentOperation() {
+        // Optional 1 (round 13): the store-level refusal of the
+        // alternative restriction save is also verified through the
+        // real holder — after a fingerprint_mismatch, when the holder's
+        // verification load confirms a DIFFERENT operation's Present,
+        // markRestricted must not be called at all (round 12 holder
+        // fix), so the other operation's evidence cannot be hidden.
+        var mismatchSeen = false
+        var markRestrictedCalls = 0
+        val counting = object : ApprovalPendingStore {
+            val mem = MemoryApprovalPendingStore()
+            override fun load(jobId: String): PendingApprovalLoad =
+                if (mismatchSeen) PendingApprovalLoad.Present(
+                    PendingApproval(jobId, "opB", "doc1", 3))
+                else mem.load(jobId)
+            override fun save(record: PendingApproval): Boolean =
+                if (record.stateCheckOnly) false else mem.save(record)
+            override fun clear(jobId: String, operationId: String) = mem.clear(jobId, operationId)
+            override fun markRestricted(record: PendingApproval): Boolean {
+                markRestrictedCalls++
+                return true
+            }
+        }
+        val f = ApproveFixture(counting)
+        f.approveResponse = { mismatchSeen = true; conflict("fingerprint_mismatch") }
+        val h = f.holder()
+        h.approve()
+        assertEquals(1, f.approveCalls.size) // only the original send
+        assertEquals("markRestricted must not run over another operation's Present",
+            0, markRestrictedCalls)
+    }
+
     @Test fun acceptanceRejectionIsDefinitiveAndClearsRecord() {
         val f = ApproveFixture()
         f.approveResponse = { conflict("member_not_nominatable") }

@@ -492,7 +492,16 @@ internal class BoardHolder(
                                 approvalNotice = "前の承認の記録を確認できないため、新しい承認と差し戻しはできません。") }
                             return
                         }
-                        else -> Unit // None / still FailedUnsent: fall through to the free path
+                        else -> Unit // None / still FailedUnsent: fall through to the free path.
+                        // Mandatory 19 (round 13): this is deliberate and is the
+                        // exact scope of FailedUnsent — the store PROVES this
+                        // operation was never sent, so the sheet may free for a
+                        // NEW explicit operation even while the unsent record's
+                        // erasure is still pending; the store's save() remains
+                        // the gatekeeper (it refuses a new save unless the
+                        // unsent prior can be retired). FailedUnsent never
+                        // auto-sends the old operation; it does not claim to
+                        // keep the sheet suppressed by itself.
                     }
                 }
                 if (pendingRecord?.operationId == loaded.record.operationId) pendingRecord = null
