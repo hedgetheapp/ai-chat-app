@@ -41,17 +41,23 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       - name: Verify before deploy
+        run: |
+          pnpm lint
+          pnpm typecheck
+          pnpm test
+
+      - name: Build before deploy
         env:
           # ライブ進捗の本番 on 構成（2026-12-29 本人承認、LIVEIMPL ライン）：
           # Web のビルド時 env が無いとクライアント側モードが off になり、
           # Worker 側の WEB_SYNC_MODE/LIVE_PROGRESS_MODE（wrangler.jsonc env.prod）
           # だけではライブ進捗が表示されない。配備時に落とさないこと。
+          # この env はビルドにだけ効かせる。Verify（test）へ効かせると
+          # sync-session.ts の resolveWebSyncMode() が既定モードとして読み、
+          # 「既定 off」前提の会話同期テストが Deploy の Verify でのみ大量失敗する
+          # （2026-12-30 実測：run 52649540612 で 93 件失敗。CI には env が無く通過）。
           VITE_WEB_SYNC_MODE: primary
-        run: |
-          pnpm lint
-          pnpm typecheck
-          pnpm test
-          pnpm build
+        run: pnpm build
 
       - name: Deploy Worker (prod)
         working-directory: apps/worker
