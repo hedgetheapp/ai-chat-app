@@ -6424,7 +6424,14 @@ class ApprovalPendingStoreTest {
                         throw java.io.IOException("direct-write verify fault")
                     }
                     postDirectMarkerReads++
-                    if (postDirectMarkerReads == 2 || postDirectMarkerReads == 3) {
+                    // The staged faults belong to the CHAIN phase —
+                    // they fire only while the "C:12" remnant still
+                    // stands (i.e. until the propagated proof's
+                    // cleanup removes it). Faulting later reads too
+                    // would leak into the chain-end evaluation and
+                    // change the end state this test is not about.
+                    if ((postDirectMarkerReads == 2 || postDirectMarkerReads == 3) &&
+                        File(fsPath).exists()) {
                         throw java.io.IOException("post-proof marker read fault")
                     }
                 }
