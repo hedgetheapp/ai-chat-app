@@ -4585,4 +4585,3 @@ class ApprovalPendingStoreTest {
             loaded !is PendingApprovalLoad.FailedUnsent)
     }
 }
-}
