@@ -49,14 +49,31 @@ export function ThreadCardDetail({
   const [model, setModel] = useState<Model | null>(null),
     [fail, setFail] = useState(false),
     [seq, retry] = useState(0);
+  // U-23 R4 必須6: 再取得中・失敗中は旧配属で送信させない。通知時点で
+  // rosterValid を落とし、最新の取得が成功するまでコンポーザを止める。
+  const [rosterValid, setRosterValid] = useState(false),
+    [rosterReloading, setRosterReloading] = useState(false),
+    [rosterError, setRosterError] = useState<string | null>(null);
+  // 初回取得と再取得で共有する世代番号。古い取得結果は新しい結果を
+  // 上書きしない (世代が進んでいたら自分の roster は採用しない)。
+  const rosterGenRef = useRef(0);
+  const latestRosterRef = useRef<{
+    gen: number;
+    roster: ConversationMember[];
+    all: ReadonlyMap<string, ConversationMember>;
+  } | null>(null);
   const { projects } = useProjects(),
     { hasZeroEnabledProviders } = useProvidersStatus(parent_id);
   // biome-ignore lint/correctness/useExhaustiveDependencies: 依存はレビュー通過時の形に固定する（統合では追加しない）
   useLayoutEffect(() => {
     const c = new AbortController(),
       s = c.signal;
+    const gen = ++rosterGenRef.current;
     setModel(null);
     setFail(false);
+    setRosterValid(false);
+    setRosterReloading(false);
+    setRosterError(null);
     void (async () => {
       const [th, pa] = await Promise.all([
         fetchConversationDetail(id, s),
@@ -75,17 +92,30 @@ export function ThreadCardDetail({
         fetchMembers(true, s),
         project_id === null ? Promise.resolve(null) : fetchProjectMembers(project_id, s),
       ]);
-      if (!s.aborted)
+      if (s.aborted) return;
+      const ownRoster =
+        assign === null || project_id === null
+          ? members.filter((m) => !m.is_archived)
+          : rosterFromAssignments(project_id, assign);
+      const ownAll = new Map(members.map((m) => [m.id, m]));
+      // より新しい取得 (再取得) が始まっている場合、その結果を優先する。
+      // まだ完了していなければ roster は空のまま無効とし、完了済みなら
+      // その最新結果を使う。自分の古い roster は決して採用しない。
+      const newer = latestRosterRef.current;
+      const superseded = gen < rosterGenRef.current;
+      if (!superseded) {
+        latestRosterRef.current = { gen, roster: ownRoster, all: ownAll };
+        setRosterValid(true);
+        setModel({ thread: th, parent: pa, root, all: ownAll, roster: ownRoster });
+      } else {
         setModel({
           thread: th,
           parent: pa,
           root,
-          all: new Map(members.map((m) => [m.id, m])),
-          roster:
-            assign === null || project_id === null
-              ? members.filter((m) => !m.is_archived)
-              : rosterFromAssignments(project_id, assign),
+          all: newer && newer.gen > gen ? newer.all : ownAll,
+          roster: newer && newer.gen > gen ? newer.roster : [],
         });
+      }
     })().catch(() => {
       if (!s.aborted) setFail(true);
     });
@@ -103,23 +133,29 @@ export function ThreadCardDetail({
       const owner = new AbortController();
       rosterReloadOwner.current = owner;
       const signal = owner.signal;
+      const gen = ++rosterGenRef.current;
+      // 通知時点で送信候補を無効化する (旧配属のまま送信できる窓を閉じる)。
+      setRosterValid(false);
+      setRosterReloading(true);
+      setRosterError(null);
+      setModel((prev) => (prev ? { ...prev, roster: [] } : prev));
       void (async () => {
         const [members, assign] = await Promise.all([
           fetchMembers(true, signal),
           fetchProjectMembers(project_id, signal),
         ]);
-        if (signal.aborted) return;
-        setModel((prev) =>
-          prev && prev.thread.id === id
-            ? {
-                ...prev,
-                all: new Map(members.map((m) => [m.id, m])),
-                roster: rosterFromAssignments(project_id, assign),
-              }
-            : prev,
-        );
+        if (signal.aborted || gen !== rosterGenRef.current) return;
+        const roster = rosterFromAssignments(project_id, assign);
+        const all = new Map(members.map((m) => [m.id, m]));
+        latestRosterRef.current = { gen, roster, all };
+        setModel((prev) => (prev && prev.thread.id === id ? { ...prev, all, roster } : prev));
+        setRosterValid(true);
+        setRosterReloading(false);
       })().catch(() => {
-        // 再取得に失敗した場合は現在の表示を維持する（次回の通知で再試行される）
+        if (signal.aborted || gen !== rosterGenRef.current) return;
+        // 失敗時も旧配属には戻さない。最新取得が成功するまで送信禁止。
+        setRosterReloading(false);
+        setRosterError("メンバー編成を取得できませんでした");
       });
     });
   }, [id, project_id]);
@@ -159,7 +195,9 @@ export function ThreadCardDetail({
         isMainConversation={project_id === null}
         viewProjectId={project_id}
         membersById={model.all}
-        candidateMembers={model.roster}
+        candidateMembers={rosterValid ? model.roster : []}
+        membersLoading={rosterReloading}
+        membersError={rosterError}
         projects={projects}
         hasZeroEnabledProviders={hasZeroEnabledProviders}
         visible={visible}

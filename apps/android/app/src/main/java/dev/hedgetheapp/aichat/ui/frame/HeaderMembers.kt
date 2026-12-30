@@ -133,7 +133,12 @@ internal fun HeaderMembers(services: AppServices, source: HeaderSource, onAuthEx
                 // Confirming the editor is the point where the conversation side
                 // must re-read its recipient roster (projectRoster).
                 services.notifyProjectRosterChanged(project.id)
-            }, onAuthExpired = { expire() })
+            },
+            // U-23 R4 必須17: 保存が確定した時点でも通知する。閉じる操作は
+            // 書き込み中は制御されるため、閉じる起点の通知が保存完了より
+            // 先に発火して旧一覧を取りに行くことはない。
+            onMembersChanged = { services.notifyProjectRosterChanged(project.id) },
+            onAuthExpired = { expire() })
     }
 }
 

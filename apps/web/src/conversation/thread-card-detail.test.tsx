@@ -27,11 +27,19 @@ vi.mock("../frame", () => ({
 
 const captured = vi.hoisted(() => ({
   candidateMembers: [] as string[],
+  membersLoading: false as boolean | undefined,
+  membersError: null as string | null | undefined,
 }));
 
 vi.mock("./inline-thread", () => ({
-  InlineThread: (props: { candidateMembers: readonly { id: string }[] }) => {
+  InlineThread: (props: {
+    candidateMembers: readonly { id: string }[];
+    membersLoading?: boolean;
+    membersError?: string | null;
+  }) => {
     captured.candidateMembers = props.candidateMembers.map((m) => m.id);
+    captured.membersLoading = props.membersLoading;
+    captured.membersError = props.membersError;
     return <div data-testid="inline-thread" />;
   },
 }));
@@ -85,6 +93,8 @@ describe("ThreadCardDetail roster refresh (U-23 R3 必須6)", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     captured.candidateMembers = [];
+    captured.membersLoading = false;
+    captured.membersError = null;
     apiMocks.fetchConversationDetail.mockImplementation(async (id: string) =>
       id === "th-1" ? threadDetail : parentDetail,
     );
@@ -116,6 +126,94 @@ describe("ThreadCardDetail roster refresh (U-23 R3 必須6)", () => {
     assignments = [assignment(memberB)];
     act(() => {
       conversationSessionStore.notifyProjectMembersChanged("proj-1");
+    });
+    await waitFor(() => expect(captured.candidateMembers).toEqual(["mem-b"]));
+  });
+  it("R4必須6: 再取得中は旧配属を候補から外し、完了まで送信候補を無効化する", async () => {
+    let assignments = [assignment(memberA)];
+    let resolveReload: ((v: unknown) => void) | null = null;
+    let calls = 0;
+    apiMocks.fetchProjectMembers.mockImplementation(async () => {
+      calls += 1;
+      if (calls === 1) return assignments;
+      return new Promise((resolve) => {
+        resolveReload = resolve as (v: unknown) => void;
+      });
+    });
+    render(
+      <ThreadCardDetail
+        target={{ id: "th-1", parent_id: "conv-p", root_id: "root-1", project_id: "proj-1" }}
+        onClose={() => {}}
+        visible
+      />,
+    );
+    await waitFor(() => expect(captured.candidateMembers).toEqual(["mem-a"]));
+    assignments = [assignment(memberB)];
+    act(() => {
+      conversationSessionStore.notifyProjectMembersChanged("proj-1");
+    });
+    // 再取得中: 旧配属 A は候補から消え、loading で送信が止まる
+    await waitFor(() => expect(captured.candidateMembers).toEqual([]));
+    expect(captured.membersLoading).toBe(true);
+    await act(async () => {
+      resolveReload?.(assignments);
+    });
+    await waitFor(() => expect(captured.candidateMembers).toEqual(["mem-b"]));
+    expect(captured.membersLoading).toBe(false);
+  });
+
+  it("R4必須6: 再取得が失敗したら旧配属に戻さず送信を禁止し続ける", async () => {
+    let calls = 0;
+    apiMocks.fetchProjectMembers.mockImplementation(async () => {
+      calls += 1;
+      if (calls === 1) return [assignment(memberA)];
+      throw new Error("network");
+    });
+    render(
+      <ThreadCardDetail
+        target={{ id: "th-1", parent_id: "conv-p", root_id: "root-1", project_id: "proj-1" }}
+        onClose={() => {}}
+        visible
+      />,
+    );
+    await waitFor(() => expect(captured.candidateMembers).toEqual(["mem-a"]));
+    act(() => {
+      conversationSessionStore.notifyProjectMembersChanged("proj-1");
+    });
+    await waitFor(() => expect(captured.membersError).toBeTruthy());
+    expect(captured.candidateMembers).toEqual([]);
+    expect(captured.membersLoading).toBe(false);
+  });
+
+  it("R4必須6: 初回取得が新しい再取得より後に完了しても旧配属で上書きしない", async () => {
+    let resolveInitial: ((v: unknown) => void) | null = null;
+    let calls = 0;
+    apiMocks.fetchProjectMembers.mockImplementation(async () => {
+      calls += 1;
+      if (calls === 1) {
+        return new Promise((resolve) => {
+          resolveInitial = resolve as (v: unknown) => void;
+        });
+      }
+      return [assignment(memberB)];
+    });
+    render(
+      <ThreadCardDetail
+        target={{ id: "th-1", parent_id: "conv-p", root_id: "root-1", project_id: "proj-1" }}
+        onClose={() => {}}
+        visible
+      />,
+    );
+    // 初回取得 (fetchProjectMembers の1回目) が始まって遅れている間に、
+    // 通知が来て再取得 (B) が先に完了する
+    await waitFor(() => expect(apiMocks.fetchProjectMembers).toHaveBeenCalledTimes(1));
+    act(() => {
+      conversationSessionStore.notifyProjectMembersChanged("proj-1");
+    });
+    await act(async () => {});
+    // その後に初回取得 (旧配属 A) が完了しても B のまま
+    await act(async () => {
+      resolveInitial?.([assignment(memberA)]);
     });
     await waitFor(() => expect(captured.candidateMembers).toEqual(["mem-b"]));
   });
