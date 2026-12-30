@@ -472,9 +472,10 @@ export async function clearUnconfirmedApproval(
  * complement from every copy. This variant re-reads the record INSIDE
  * the removal lock: complement the published copies do not yet carry
  * (a project_id they lack, a larger record order) is reflected onto
- * them first — both copies are tried, one success is enough for the
- * merged readers — and when it cannot be reflected anywhere, the
- * record is NOT removed, so a later recovery can retry.
+ * them first — and since round 13 (items 4-B①/7-B②) the removal only
+ * proceeds once a re-read confirms BOTH copies carry the complement;
+ * while either copy cannot be reflected, the record is NOT removed,
+ * so a later recovery can retry.
  */
 export async function clearUnconfirmedApprovalAfterPublish(
   jobId: string,
@@ -497,44 +498,76 @@ export async function clearUnconfirmedApprovalAfterPublish(
       if (slotMine) publishedMetas.push(slotMine.meta);
       if (publishedMetas.length > 0) {
         const publishedRecordSeq = Math.max(...publishedMetas.map((m) => m.record_seq));
-        const publishedProject = publishedMetas.find((m) => m.project_id)?.project_id;
-        const needProject =
-          existing.project_id !== undefined && existing.project_id !== publishedProject;
-        const needRecordSeq = (existing.seq ?? 0) > publishedRecordSeq;
-        if (needProject || needRecordSeq) {
-          const targetRecordSeq = Math.max(publishedRecordSeq, existing.seq ?? 0);
-          let reflected = false;
-          if (entryRow && !entryRow.meta.pending) {
+        // Round 13, item 7-B②: the need is judged PER COPY, not from
+        // the aggregate of both copies. The aggregate view hid a copy
+        // that lacked the complement whenever the other copy carried
+        // it (including the state a previous partial reflection left
+        // behind), so the record was deleted without ever repairing
+        // the lacking copy.
+        const targetRecordSeq = Math.max(publishedRecordSeq, existing.seq ?? 0);
+        const lacksComplement = (m: ApprovalResolutionMeta): boolean =>
+          (existing.project_id !== undefined && m.project_id !== existing.project_id) ||
+          m.record_seq < targetRecordSeq;
+        const entryLacks =
+          entryRow !== null && !entryRow.meta.pending && lacksComplement(entryRow.meta);
+        const slotLacks = slotMine !== null && lacksComplement(slotMine.meta);
+        if (entryLacks || slotLacks) {
+          // Round 13, items 4-B①/7-B②: publication is complete only
+          // when the complement is carried by BOTH published copies.
+          // The round-12 rule ("either copy carries it") let the
+          // record be deleted while one copy still lacked the project
+          // / record order; a later delayed write then overwrote the
+          // carrying copy from its stale snapshot and the complement
+          // was lost from every copy. Each copy that holds this
+          // operation is reflected individually, and the reflection is
+          // verified by re-reading both copies: while either one
+          // still lacks the complement, the record is NOT removed, so
+          // a later recovery can retry the reflection.
+          const carriesComplement = (m: ApprovalResolutionMeta): boolean =>
+            !lacksComplement(m);
+          if (entryLacks && entryRow) {
             try {
               store.setItem(
                 entryKeyFor(jobId, operationId),
                 JSON.stringify({
                   ...entryRow.meta,
-                  ...(needProject ? { project_id: existing.project_id } : {}),
+                  ...(existing.project_id !== undefined
+                    ? { project_id: existing.project_id }
+                    : {}),
                   record_seq: targetRecordSeq,
                 }),
               );
-              reflected = true;
             } catch {
-              // Try the slot copy below; either copy carries it.
+              // Verified by the re-read below; the slot is still tried.
             }
           }
-          if (slotMine) {
+          if (slotLacks && slotMine) {
             try {
               store.setItem(
                 `${RESOLUTION_KEY_PREFIX}${jobId}`,
                 JSON.stringify({
                   ...slotMine.meta,
-                  ...(needProject ? { project_id: existing.project_id } : {}),
+                  ...(existing.project_id !== undefined
+                    ? { project_id: existing.project_id }
+                    : {}),
                   record_seq: Math.max(slotMine.meta.record_seq, targetRecordSeq),
                 }),
               );
-              reflected = true;
             } catch {
-              // The entry copy above may still have been updated.
+              // Verified by the re-read below.
             }
           }
-          if (!reflected) return false;
+          const entryAfter = readResolutionRow(entryKeyFor(jobId, operationId), jobId);
+          const slotAfter = readResolutionRow(`${RESOLUTION_KEY_PREFIX}${jobId}`, jobId);
+          const entryOk =
+            !entryRow ||
+            (entryAfter !== null && !entryAfter.meta.pending && carriesComplement(entryAfter.meta));
+          const slotOk =
+            !slotMine ||
+            (slotAfter !== null &&
+              slotAfter.resolution.operation_id === operationId &&
+              carriesComplement(slotAfter.meta));
+          if (!entryOk || !slotOk) return false;
         }
       }
       try {
@@ -923,9 +956,22 @@ export async function saveApprovalResolution(
             ...(completedProjectId ? { project_id: completedProjectId } : {}),
             record_seq: completedRecordSeq,
           };
-          const carriesCompletion = (m: ApprovalResolutionMeta): boolean =>
+          // Round 13, item 9-B①: the verification also covers the
+          // entry_seq correspondence — the entry copy must carry the
+          // completed entry's own seq, and the slot copy must point at
+          // that same seq through its entry_seq. Round 12 verified
+          // only record_seq / project_id, so a slot whose entry_seq
+          // stayed behind the completed entry's seq (a one-digit
+          // growth that no longer fit the quota) still passed as
+          // "published" and a delayed write then rewound the entry.
+          const carriesCompletion = (
+            m: ApprovalResolutionMeta,
+            copy: "entry" | "slot",
+          ): boolean =>
             m.record_seq >= completedRecordSeq &&
-            (!completedProjectId || m.project_id === completedProjectId);
+            (!completedProjectId || m.project_id === completedProjectId) &&
+            (completedEntry.seq <= 0 ||
+              (copy === "entry" ? m.seq === completedEntry.seq : m.entry_seq === completedEntry.seq));
           const slotRowForCompletion = readResolutionRow(
             `${RESOLUTION_KEY_PREFIX}${jobId}`,
             jobId,
@@ -956,8 +1002,19 @@ export async function saveApprovalResolution(
             }
             changed = true;
           }
+          // Round 13, items 4/9 regression: the slot write below runs
+          // ONLY when the slot actually needs this completion. Round
+          // 12 ran it unconditionally in this branch, and — unlike the
+          // fresh-publication path — it had no superseded guard, so a
+          // delayed completion attempt for an OLD operation rewrote
+          // the shared slot over a NEWER operation's slot-only
+          // publication, erasing the newer result from every reader.
+          // When a write IS needed, the slot is re-read immediately
+          // before it (the same synchronous block): a slot that no
+          // longer holds this operation is never written back.
           const slotNow = readResolutionRow(`${RESOLUTION_KEY_PREFIX}${jobId}`, jobId);
           if (
+            slotNeedsCompletion &&
             slotNow &&
             slotNow.resolution.operation_id === operationId &&
             slotNow.resolution.resolution === resolution
@@ -1022,9 +1079,9 @@ export async function saveApprovalResolution(
             const entryComplete =
               verifyEntry !== null &&
               !verifyEntry.meta.pending &&
-              carriesCompletion(verifyEntry.meta);
+              carriesCompletion(verifyEntry.meta, "entry");
             const slotComplete =
-              verifySlotMine === null || carriesCompletion(verifySlotMine.meta);
+              verifySlotMine === null || carriesCompletion(verifySlotMine.meta, "slot");
             if (!entryComplete || !slotComplete) {
               const stageToken =
                 typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
@@ -1511,8 +1568,9 @@ export async function saveApprovalResolution(
       // complement (project / first causal seq) neither published
       // copy has; when BOTH repair writes above fail on quota, round
       // 11 still reported "published" and the caller cleared the
-      // record, erasing the complement from every copy. While the
-      // record's complement is on neither copy, this publication is
+      // record, erasing the complement from every copy. While either
+      // copy still lacks the record's complement (round 13: both
+      // copies must carry it), this publication is
       // NOT complete: refresh this attempt's staging row with the
       // merged information (a delayed publication's slot restoration
       // reads staging rows as evidence of a newer result) and report
@@ -1521,17 +1579,44 @@ export async function saveApprovalResolution(
       if (heldFinal && heldFinal.operation_id === operationId) {
         const entryNow = readResolutionRow(entryKeyFor(jobId, operationId), jobId);
         const slotNowRow = readResolutionRow(`${RESOLUTION_KEY_PREFIX}${jobId}`, jobId);
-        const copies: ApprovalResolutionMeta[] = [];
-        if (entryNow && !entryNow.meta.pending) copies.push(entryNow.meta);
-        if (slotNowRow && slotNowRow.resolution.operation_id === operationId)
-          copies.push(slotNowRow.meta);
+        // Round 13, items 4-B①/7-B①: the round-12 check above passed
+        // when the complement survived on EITHER copy. That still let
+        // the caller clear the record while one copy lacked it, and a
+        // delayed write overwriting the carrying copy then erased the
+        // complement from every copy. Publication is complete only
+        // when a re-read confirms that BOTH copies holding this
+        // operation carry the complement — and (item 9-B①) that the
+        // slot's entry_seq still points at the entry's seq: a slot
+        // left pointing at an older entry seq passed the round-12
+        // verification even though a delayed write could then rewind
+        // the confirmed entry to that older seq. A copy that no
+        // longer holds this operation (the slot was superseded) is
+        // judged by the superseded-restoration instead and does not
+        // block completion; a missing entry copy always blocks it.
+        const slotIsMineNow =
+          slotNowRow && slotNowRow.resolution.operation_id === operationId ? slotNowRow : null;
+        const entryCarriesProject =
+          entryNow !== null &&
+          !entryNow.meta.pending &&
+          entryNow.meta.project_id === heldFinal.project_id;
+        const slotCarriesProject =
+          slotIsMineNow === null || slotIsMineNow.meta.project_id === heldFinal.project_id;
         const projectLost =
-          heldFinal.project_id !== undefined &&
-          !copies.some((m) => m.project_id === heldFinal.project_id);
-        const orderLost =
-          (heldFinal.seq ?? 0) > 0 &&
-          !copies.some((m) => m.record_seq >= (heldFinal.seq ?? 0));
-        if (projectLost || orderLost) {
+          heldFinal.project_id !== undefined && !(entryCarriesProject && slotCarriesProject);
+        const entryCarriesOrder =
+          entryNow !== null &&
+          !entryNow.meta.pending &&
+          entryNow.meta.record_seq >= (heldFinal.seq ?? 0);
+        const slotCarriesOrder =
+          slotIsMineNow === null || slotIsMineNow.meta.record_seq >= (heldFinal.seq ?? 0);
+        const orderLost = (heldFinal.seq ?? 0) > 0 && !(entryCarriesOrder && slotCarriesOrder);
+        const seqMismatch =
+          entryNow !== null &&
+          !entryNow.meta.pending &&
+          entryNow.meta.seq > 0 &&
+          slotIsMineNow !== null &&
+          slotIsMineNow.meta.entry_seq !== entryNow.meta.seq;
+        if (projectLost || orderLost || seqMismatch) {
           const stagedBase: ApprovalResolutionMeta =
             mergedFinal ??
             ({
@@ -1795,6 +1880,44 @@ export function loadConfirmedResolutionFor(
     return entry.resolution;
   const shared = loadApprovalResolution(jobId);
   return shared && shared.operation_id === operationId ? shared : null;
+}
+
+/**
+ * Round 13, item 9: whether the publication of this operation is
+ * COMPLETE in the round-13 sense — a confirmed entry exists, every
+ * copy holding this operation (entry, and the shared slot while it is
+ * this operation's) carries the full complement (the richest project /
+ * record order known across the copies and the still-held record),
+ * and the slot's entry_seq points at the entry's seq. Callers that
+ * report a failure stage (the job detail's re-settle guidance) use
+ * this to distinguish "the publication save did not complete" from
+ * "the publication is complete but the record removal failed": while
+ * this is false, neither the record nor the staging rows may be
+ * deleted, because the kept record is the retry channel for the
+ * completion.
+ */
+export function resolutionPublicationComplete(jobId: string, operationId: string): boolean {
+  const entry = readResolutionRow(entryKeyFor(jobId, operationId), jobId);
+  if (!entry || entry.meta.pending) return false;
+  const slot = readResolutionRow(`${RESOLUTION_KEY_PREFIX}${jobId}`, jobId);
+  const slotMine =
+    slot && slot.resolution.operation_id === operationId ? slot.meta : null;
+  const record = loadUnconfirmedApproval(jobId);
+  const heldRecord = record && record.operation_id === operationId ? record : null;
+  const copies: ApprovalResolutionMeta[] = [entry.meta, ...(slotMine ? [slotMine] : [])];
+  const requiredRecordSeq = Math.max(
+    ...copies.map((m) => m.record_seq),
+    heldRecord?.seq ?? 0,
+  );
+  const requiredProject =
+    copies.find((m) => m.project_id)?.project_id ?? heldRecord?.project_id;
+  for (const copy of copies) {
+    if (copy.record_seq < requiredRecordSeq) return false;
+    if (requiredProject !== undefined && copy.project_id !== requiredProject) return false;
+  }
+  if (heldRecord?.project_id !== undefined && requiredProject === undefined) return false;
+  if (slotMine && entry.meta.seq > 0 && slotMine.entry_seq !== entry.meta.seq) return false;
+  return true;
 }
 
 /**

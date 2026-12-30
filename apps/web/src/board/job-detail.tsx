@@ -26,15 +26,14 @@ import {
 } from "./approval-recovery";
 import {
   type ApprovalResolutionKind,
-  clearUnconfirmedApprovalAfterPublish,
   currentOrderSeq,
   loadApprovalResolution,
   loadApprovalResolutionMeta,
-  loadConfirmedResolutionEntryFor,
   loadConfirmedResolutionFor,
   loadDirectlyConfirmedResolution,
   loadPendingBoardRefreshes,
   loadUnconfirmedApproval,
+  resolutionPublicationComplete,
   savePendingBoardRefresh,
   saveUnconfirmedApproval,
   saveUnconfirmedApprovalStamped,
@@ -1855,36 +1854,19 @@ export function useApprovalRecovery(
       // only then clears the record. Treating the slot alone as a
       // finished publication skipped the restoration and misreported
       // the failure stage below.
-      const sharedEntry = loadConfirmedResolutionEntryFor(jobId, existing.operation_id);
-      if (!sharedConfirmed || !sharedEntry) {
-        // Confirmed directly by this screen but never (fully)
-        // published: replay the same operation_id — its finish
-        // bookkeeping republishes the outcome and clears the record
-        // now that storage may have recovered (round 6, item 9-C).
-        settleOutcome = await attemptRef.current(existing);
-      } else {
-        let removed = false;
-        try {
-          // Round 12, item 7-B②: same reflecting removal as the
-          // recovery layer — a complement saved by another tab after
-          // this operation was published is reflected onto the
-          // published copies inside the removal lock, and the record
-          // is kept when the reflection cannot be stored.
-          removed = await clearUnconfirmedApprovalAfterPublish(jobId, existing.operation_id);
-        } catch {
-          removed = false;
-        }
-        if (!removed && loadUnconfirmedApproval(jobId)) {
-          // Round 7, item 9-C: the settle failure is reported in the
-          // separate `notice` field — the confirmed refusal's reason in
-          // `message` (restored by applyResolution above) stays intact.
-          if (live.current)
-            setNotice(
-              "確定済みの承認記録を削除できなかったため、新しい承認を開始できませんでした。通信状態を確認してから、もう一度お試しください。",
-            );
-          return;
-        }
-      }
+      // Round 13, item 9: the same applies when a confirmed entry DOES
+      // exist but the publication is still incomplete (a copy lacks
+      // the complement). Round 12 sent that state straight to the
+      // removal, which deleted the record without ever completing the
+      // slot — the retained staging row of the failed publication
+      // stayed behind and blocked the next approval's save. The
+      // settle therefore ALWAYS goes through the same-ID attempt: its
+      // finish bookkeeping completes the publication first (no server
+      // resend — an already-confirmed operation is re-published from
+      // the shared copies) and removes the record only once the
+      // publication is complete; while it reports "failed", neither
+      // the record nor the staging rows are deleted.
+      settleOutcome = await attemptRef.current(existing);
       if (loadUnconfirmedApproval(jobId)) {
         // The settle attempt left the record in place: do not stack a
         // new operation_id on top of it. The failure goes to `notice`,
@@ -1892,18 +1874,20 @@ export function useApprovalRecovery(
         // 9-C). Round 8, item 9-C: the notice names the stage that
         // ACTUALLY failed. Round 9, item 9-C: the stage is judged from
         // the post-settle storage state, not from how the confirmation
-        // looked before the settle — a record whose confirmed ENTRY
-        // now exists reached the deletion step (its failure is the
-        // deletion); a record with no confirmed entry never got past
-        // publication, whatever the slot alone suggested.
+        // looked before the settle. Round 13, item 9-C: an existing
+        // confirmed ENTRY alone no longer proves the deletion step
+        // was reached — the publication (both copies carrying the
+        // complement, entry_seq in agreement) must be COMPLETE; an
+        // incomplete publication is a publication-save failure even
+        // when its entry exists, and only a complete publication with
+        // a surviving record is a deletion failure.
         if (live.current) {
-          const entryNow = loadConfirmedResolutionEntryFor(jobId, existing.operation_id);
           const sharedNow = loadConfirmedResolutionFor(jobId, existing.operation_id);
           if (!sharedConfirmed && settleOutcome === "unconfirmed" && !sharedNow) {
             setNotice(
               "承認結果を再確認できなかったため、新しい承認を開始できませんでした。通信状態を確認してから、もう一度お試しください。",
             );
-          } else if (!entryNow) {
+          } else if (!resolutionPublicationComplete(jobId, existing.operation_id)) {
             setNotice(
               "確定済みの承認結果を保存できなかったため、新しい承認を開始できませんでした。通信状態を確認してから、もう一度お試しください。",
             );
