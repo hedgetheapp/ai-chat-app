@@ -1,5 +1,6 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { ConversationApiError } from "../conversation/api";
 import { BoardView } from "./board-view";
 import { BoardStore } from "./store";
 import { parseBoard, sectionKeys } from "./types";
@@ -91,7 +92,8 @@ function mount() {
     state = { ...store.snapshot(), data, received: Date.now() };
   store.snapshot = () => state;
   store.refresh = vi.fn(async () => {});
-  render(<BoardView store={store} visible />);
+  const { rerender } = render(<BoardView store={store} visible />);
+  return { store, rerender };
 }
 beforeEach(() => {
   m.global.mockResolvedValue(board("@all"));
@@ -362,4 +364,209 @@ test("past history filters the completed set before paging it by twenty and rese
   fireEvent.click(ui.getByRole("button", { name: "直近の履歴に戻る" }));
   expect(section.querySelectorAll("article")).toHaveLength(20);
   expect(ui.getByText("完了した案件")).toBeTruthy();
+}, 30000);
+
+test("approval keeps sending and unknown state across a full face remount on the same store", async () => {
+  let reject!: (error: Error) => void;
+  m.approve.mockImplementationOnce(
+    () =>
+      new Promise((_, no) => {
+        reject = no;
+      }),
+  );
+  const uuid = vi.spyOn(crypto, "randomUUID");
+  try {
+    const { store, rerender } = mount();
+    fireEvent.click(await screen.findByRole("button", { name: "承認" }));
+    fireEvent.click(await screen.findByRole("button", { name: "承認を確定" }));
+    const original = m.approve.mock.calls[0];
+    expect(original?.[1].operationId).toEqual(expect.any(String));
+    expect(uuid).toHaveBeenCalledTimes(1);
+
+    // A full surface removal also removes its CaseBoard, just like the target
+    // branch of BoardSurface does. The caller deliberately reuses the Store.
+    rerender(<div data-testid="other-board-face" />);
+    expect(screen.queryByTestId("s14-board")).toBeNull();
+    rerender(<BoardView store={store} visible />);
+    const sending = await screen.findByRole("button", { name: "承認を確定" });
+    expect((sending as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(sending);
+    expect(screen.queryByRole("button", { name: "承認" })).toBeNull();
+    expect(m.approve).toHaveBeenCalledTimes(1);
+    expect(uuid).toHaveBeenCalledTimes(1);
+
+    // The old handler settles after a second removal, not in its originating Row.
+    rerender(<div data-testid="other-board-face" />);
+    reject(Error("no response"));
+    rerender(<BoardView store={store} visible />);
+    await screen.findByText(/結果未確認/);
+    expect(screen.queryByRole("button", { name: "承認" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "戻る" })).toBeNull();
+    expect(m.approve).toHaveBeenCalledTimes(1);
+    expect(m.detail).toHaveBeenCalledTimes(1);
+    expect(uuid).toHaveBeenCalledTimes(1);
+
+    // A subsequent 4xx cannot settle an earlier ambiguous write.
+    m.approve.mockRejectedValueOnce(Object.assign(Error("conflict"), { status: 409 }));
+    fireEvent.click(screen.getByRole("button", { name: "同じ承認の結果を確認" }));
+    const same = await screen.findByRole("button", { name: "同じ承認の結果を確認" });
+    expect(m.approve.mock.calls).toEqual([original, original]);
+    fireEvent.click(same);
+    await screen.findByText("承認しました（会話に記録）");
+    expect(m.approve.mock.calls).toEqual([original, original, original]);
+    expect(uuid).toHaveBeenCalledTimes(1);
+  } finally {
+    uuid.mockRestore();
+  }
+}, 30000);
+
+test("retry retains its unknown state and original message ID across a full face remount", async () => {
+  const digest = vi.fn(async () => new Uint8Array(32).fill(7).buffer);
+  vi.stubGlobal("crypto", { subtle: { digest } });
+  try {
+    const data = board("@all");
+    const awaiting = data.sections?.find((s) => s.section === "awaiting_action");
+    const failed = data.sections?.find((s) => s.section === "failed");
+    const src = awaiting?.cards[0];
+    if (!awaiting || !failed || !src) throw Error("missing fixture");
+    awaiting.cards = [];
+    failed.cards = [
+      {
+        ...src,
+        card_key: "failed",
+        status: "failed",
+        section: "failed",
+        group: "failed",
+        message_id: "origin",
+      },
+    ];
+    m.global.mockResolvedValue(data);
+    m.detail.mockResolvedValue({
+      job: {
+        id: "failed",
+        status: "failed",
+        updated_at: stamp,
+        message_id: "origin",
+        target_member_id: "m",
+      },
+      conversation: { id: "c", project_id: "p" },
+    });
+    m.retry.mockRejectedValueOnce(Error("no response")).mockResolvedValueOnce(undefined);
+    const { store, rerender } = mount();
+    fireEvent.click(await screen.findByRole("button", { name: "再実行" }));
+    fireEvent.click(screen.getByRole("button", { name: "再実行を依頼する" }));
+    await screen.findByRole("button", { name: "同じ依頼の結果を確認" });
+    const original = m.retry.mock.calls[0];
+    expect(original).toEqual(["c", "m", "origin", "failed", expect.any(String)]);
+    expect(digest).toHaveBeenCalledTimes(1);
+
+    rerender(<div data-testid="other-board-face" />);
+    expect(screen.queryByTestId("s14-board")).toBeNull();
+    rerender(<BoardView store={store} visible />);
+    const same = await screen.findByRole("button", { name: "同じ依頼の結果を確認" });
+    expect(screen.getByText(/受付結果が未確認/)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "再実行を依頼する" })).toBeNull();
+    expect((screen.getByRole("button", { name: "再実行" }) as HTMLButtonElement).disabled).toBe(
+      true,
+    );
+    expect(m.retry).toHaveBeenCalledTimes(1);
+    expect(digest).toHaveBeenCalledTimes(1);
+    fireEvent.click(same);
+    await screen.findByText("元の会話で同じ担当へ再実行を依頼しました。");
+    expect(m.retry.mock.calls).toEqual([original, original]);
+    // A merely deterministic regenerated ID would match but call digest again.
+    expect(digest).toHaveBeenCalledTimes(1);
+    expect(m.approve).not.toHaveBeenCalled();
+  } finally {
+    vi.unstubAllGlobals();
+  }
+}, 30000);
+
+test("transient detail GET failures allow a fresh read on the same card before any approval write", async () => {
+  m.detail
+    .mockRejectedValueOnce(new TypeError("network unavailable"))
+    .mockRejectedValueOnce(new ConversationApiError("取得失敗", 503));
+  const uuid = vi.spyOn(crypto, "randomUUID");
+  try {
+    mount();
+    for (const attempts of [1, 2]) {
+      fireEvent.click(await screen.findByRole("button", { name: "承認" }));
+      await waitFor(() => {
+        expect(m.detail).toHaveBeenCalledTimes(attempts);
+        expect(
+          (screen.getByRole("button", { name: "承認" }) as HTMLButtonElement).disabled,
+        ).toBe(false);
+      });
+      expect(screen.queryByRole("button", { name: "承認を確定" })).toBeNull();
+      expect(m.approve).not.toHaveBeenCalled();
+      expect(uuid).not.toHaveBeenCalled();
+    }
+    fireEvent.click(screen.getByRole("button", { name: "承認" }));
+    const confirm = await screen.findByRole("button", { name: "承認を確定" });
+    expect(m.detail).toHaveBeenCalledTimes(3);
+    expect(m.approve).not.toHaveBeenCalled();
+    expect(uuid).toHaveBeenCalledTimes(1);
+    fireEvent.click(confirm);
+    await screen.findByText("承認しました（会話に記録）");
+    expect(m.approve).toHaveBeenCalledTimes(1);
+  } finally {
+    uuid.mockRestore();
+  }
+}, 30000);
+
+test("a rejected invalid detail response remains refused even though the API uses a synthetic 500", async () => {
+  // api.ts itself rejects the wrong job/conversation ID before returning Detail.
+  m.detail.mockRejectedValueOnce(
+    new ConversationApiError("Invalid response", 500, "invalid_response"),
+  );
+  const { store, rerender } = mount();
+  fireEvent.click(await screen.findByRole("button", { name: "承認" }));
+  await screen.findByText("最新の依頼を元の会話で確認してください。");
+  rerender(<div data-testid="other-board-face" />);
+  rerender(<BoardView store={store} visible />);
+  await screen.findByText("最新の依頼を元の会話で確認してください。");
+  expect(screen.queryByRole("button", { name: "承認" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "承認を確定" })).toBeNull();
+  expect(m.detail).toHaveBeenCalledTimes(1);
+  expect(m.approve).not.toHaveBeenCalled();
+}, 30000);
+
+test("an uncertain approval survives the real target-specification round trip on the same store", async () => {
+  m.approve.mockRejectedValueOnce(Error("no response"));
+  const uuid = vi.spyOn(crypto, "randomUUID");
+  try {
+    const { store, rerender } = mount();
+    fireEvent.click(await screen.findByRole("button", { name: "承認" }));
+    fireEvent.click(await screen.findByRole("button", { name: "承認を確定" }));
+    await screen.findByText(/結果未確認/);
+    const original = m.approve.mock.calls[0];
+    expect(original?.[1].operationId).toEqual(expect.any(String));
+    expect(m.approve).toHaveBeenCalledTimes(1);
+    expect(uuid).toHaveBeenCalledTimes(1);
+
+    // Take the actual target-specification route of BoardSurface: a linked-task
+    // hash makes it drop CaseBoard (data.sections && !target) for the column face.
+    rerender(<BoardView store={store} visible taskLandingHash="#linked-task:m:task-1" />);
+    await screen.findByText(/対象タスクは表示範囲にありません/);
+    expect(screen.queryByRole("button", { name: "同じ承認の結果を確認" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "承認" })).toBeNull();
+    expect(m.approve).toHaveBeenCalledTimes(1);
+
+    // Back to the unspecified face on the same store: the uncertain approval is
+    // restored under its original operation ID, with no fresh read or write.
+    rerender(<BoardView store={store} visible />);
+    const same = await screen.findByRole("button", { name: "同じ承認の結果を確認" });
+    expect(screen.getByText(/結果未確認/)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "承認" })).toBeNull();
+    expect(m.detail).toHaveBeenCalledTimes(1);
+    expect(m.approve).toHaveBeenCalledTimes(1);
+    expect(uuid).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(same);
+    await screen.findByText("承認しました（会話に記録）");
+    expect(m.approve.mock.calls).toEqual([original, original]);
+    expect(uuid).toHaveBeenCalledTimes(1);
+  } finally {
+    uuid.mockRestore();
+  }
 }, 30000);

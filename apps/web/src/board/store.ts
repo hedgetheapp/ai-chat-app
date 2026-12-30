@@ -500,6 +500,52 @@ function basis(col: Column, group: Group) {
   ]);
 }
 
+// Each BoardStore owns its action ledger. Rows and display surfaces are just projections:
+// filtering, remounting, or a late response must not create a new user operation.
+export type Approval = {
+  kind: "approval";
+  snapshot: string;
+  phase: "checking" | "ready" | "sending" | "unknown" | "refused" | "done";
+  operation: string;
+  target: string;
+};
+export type Retry = {
+  kind: "retry";
+  snapshot: string;
+  phase:
+    | "ready"
+    | "checking"
+    | "rechecking"
+    | "sending"
+    | "unknown"
+    | "accepted"
+    | "stale"
+    | "held";
+  operation: string;
+};
+export type Action = Approval | Retry;
+export class BoardActions {
+  private jobs = new Map<string, Action>();
+  private listeners = new Set<() => void>();
+  get(id: string) {
+    return this.jobs.get(id);
+  }
+  subscribe = (listener: () => void) => {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  };
+  // Synchronous identity check also closes the interval before React re-renders.
+  change(id: string, expected: Action | undefined, next?: Action) {
+    if (this.get(id) !== expected) return false;
+    if (next) this.jobs.set(id, next);
+    else this.jobs.delete(id);
+    for (const listener of this.listeners) listener();
+    return true;
+  }
+}
+
 export class BoardStore {
   readonly project: string;
   readonly position: Position;
@@ -536,6 +582,7 @@ export class BoardStore {
   private head: Board | null = null;
 
   readonly operations: Operations;
+  readonly caseActions = new BoardActions();
   constructor(projectId: string, operations = standalone) {
     this.operations = operations;
     this.project = projectId;
