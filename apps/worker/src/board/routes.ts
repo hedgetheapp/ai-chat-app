@@ -4,7 +4,7 @@ import {
   ONLINE_WINDOW_SEC,
   type TaskStatus,
 } from "@ai-chat-app/shared";
-import type { Hono } from "hono";
+import type { Context, Hono } from "hono";
 import type { AppEnv } from "../env";
 import type { JobRow } from "../jobs/shared";
 import { displayError } from "../observability/diagnostics";
@@ -15,6 +15,8 @@ import {
   type SettingsModel,
   type SettingsProvider,
 } from "../settings/resolve";
+
+import { type CaseRow, registerCaseRoutes, type Section, sections } from "./cases";
 
 export type BoardGroupKey = "awaiting_action" | "failed" | "working" | "waiting" | "completed";
 
@@ -102,9 +104,15 @@ type RunnerHeartbeatRow = {
 };
 
 type BoardCard = {
-  card_type: "job" | "task";
+  card_type: "job" | "task" | "case";
+  project_id: string | null;
+  section: Section;
+  case_info?: Pick<
+    CaseRow,
+    "waiting_on" | "condition_kind" | "condition_text" | "job_id" | "revision"
+  >;
   card_key: string;
-  member_id: string;
+  member_id: string | null;
   group: BoardGroupKey;
   title: string;
   status: string;
@@ -222,6 +230,24 @@ function jobGroupForStatus(status: JobStatus): BoardGroupKey {
   }
 }
 
+function jobSection(status: JobStatus): Section {
+  if (status === "manual_review") return "review";
+  if (status === "unresumable") return "stopped";
+  const group = jobGroupForStatus(status);
+  return group === "waiting" ? "working" : group;
+}
+const needsAttention = (section: Section) => section !== "working" && section !== "completed";
+const jobStates: readonly JobStatus[] = [
+  "waiting_approval",
+  "manual_review",
+  "unresumable",
+  "failed",
+  "running",
+  "handoff",
+  "queued",
+  "completed",
+  "cancelled",
+];
 function taskGroupForStatus(status: TaskStatus): BoardGroupKey {
   switch (status) {
     case "in_progress":
@@ -300,7 +326,7 @@ function stripSortKey(card: BoardCard): SerializedBoardCard {
 
 async function buildProjectCards(
   db: D1Database,
-  projectId: string,
+  projectId: string | null,
   nowMs: number,
   memberIdFilter?: string,
 ): Promise<BoardCard[]> {
@@ -310,32 +336,29 @@ async function buildProjectCards(
     LEFT JOIN job_live_progress p ON p.job_id = j.id
       AND p.attempt_generation = j.attempt_generation AND p.kind = 'phase'
       AND j.status IN ('running', 'handoff')
-    WHERE j.project_id = ?`;
-  const jobsQuery = memberIdFilter
-    ? db.prepare(`${jobRows} AND j.target_member_id = ?`).bind(projectId, memberIdFilter)
-    : db.prepare(jobRows).bind(projectId);
-
-  const tasksQuery = memberIdFilter
-    ? db
-        .prepare(
-          `SELECT id, owner_type, owner_member_id, project_id, title, status,
-                  estimated_sec, started_at, ended_at, actual_sec,
-                  linked_conversation_id, linked_job_id, created_at, updated_at
-           FROM tasks
-           WHERE project_id = ? AND owner_type = 'ai_member' AND owner_member_id = ?`,
-        )
-        .bind(projectId, memberIdFilter)
-    : db
-        .prepare(
-          `SELECT id, owner_type, owner_member_id, project_id, title, status,
-                  estimated_sec, started_at, ended_at, actual_sec,
-                  linked_conversation_id, linked_job_id, created_at, updated_at
-           FROM tasks
-           WHERE project_id = ? AND owner_type = 'ai_member'`,
-        )
-        .bind(projectId);
-
-  const [jobsRes, tasksRes] = await db.batch([jobsQuery, tasksQuery]);
+    WHERE 1=1`;
+  function query(base: string, pj: string, member: string) {
+    const args: string[] = [];
+    if (projectId !== null) {
+      base += " AND " + pj + " = ?";
+      args.push(projectId);
+    }
+    if (memberIdFilter) {
+      base += " AND " + member + " = ?";
+      args.push(memberIdFilter);
+    }
+    const stmt = db.prepare(base);
+    return args.length ? stmt.bind(...args) : stmt;
+  }
+  const [jobsRes, tasksRes, casesRes] = await db.batch([
+    query(jobRows, "j.project_id", "j.target_member_id"),
+    query(
+      "SELECT id, owner_type, owner_member_id, project_id, title, status,estimated_sec, started_at, ended_at, actual_sec,linked_conversation_id, linked_job_id, created_at, updated_at FROM tasks WHERE owner_type='ai_member'",
+      "project_id",
+      "owner_member_id",
+    ),
+    query("SELECT * FROM board_cases WHERE 1=1", "project_id", "member_id"),
+  ]);
   const jobs = (jobsRes?.results ?? []) as (JobRow & { board_phase: string | null })[];
   const tasks = (tasksRes?.results ?? []) as TaskBoardRow[];
 
@@ -488,6 +511,8 @@ async function buildProjectCards(
 
     cards.push({
       card_type: "job",
+      project_id: job.project_id,
+      section: jobSection(job.status),
       card_key: job.id,
       member_id: job.target_member_id,
       group,
@@ -533,6 +558,8 @@ async function buildProjectCards(
     const notes = docsByTaskId.get(task.id) ?? [];
     cards.push({
       card_type: "task",
+      project_id: task.project_id,
+      section: group === "waiting" ? "working" : group,
       card_key: task.id,
       member_id: task.owner_member_id,
       group,
@@ -559,6 +586,55 @@ async function buildProjectCards(
     });
   }
 
+  for (const row of (casesRes?.results ?? []) as CaseRow[]) {
+    const section = row.state === "cancelled" ? "completed" : row.state;
+    const group: BoardGroupKey =
+      section === "review" || section === "stopped" ? "awaiting_action" : section;
+    const labels = {
+      awaiting_action: "判断・回答待ち",
+      failed: "失敗",
+      stopped: "停止",
+      review: "レビュー待ち",
+      working: "進行中",
+      completed: "完了",
+      cancelled: "中止",
+    };
+    cards.push({
+      card_type: "case",
+      card_key: row.id,
+      member_id: row.member_id,
+      project_id: row.project_id,
+      group,
+      section,
+      title: row.title,
+      status: row.state,
+      canonical_status: row.state,
+      status_label: labels[row.state],
+      current_stage: null,
+      case_info: {
+        waiting_on: row.waiting_on,
+        condition_kind: row.condition_kind,
+        condition_text: row.condition_text,
+        job_id: row.job_id,
+        revision: row.revision,
+      },
+      conversation_id: row.conversation_id,
+      message_id: null,
+      linked_tasks: [],
+      related_notes: [],
+      baton: null,
+      error: null,
+      estimated_sec: null,
+      started_at: null,
+      ended_at: null,
+      actual_sec: null,
+      elapsed_sec: null,
+      execution_session: null,
+      created_at: row.created_at,
+      updated_at: row.updated_at,
+      _sort_key: computeSortKey(group, null, row.created_at, row.updated_at),
+    });
+  }
   return cards;
 }
 
@@ -567,12 +643,16 @@ export function registerBoardRoutes(
   { now = Date.now }: BoardRouteOptions = {},
 ): void {
   // 1. プロジェクトボード全体取得
-  app.get("/api/v1/projects/:projectId/board", async (c) => {
+  registerCaseRoutes(app, now);
+  const board = async (c: Context<AppEnv>) => {
     const db = c.env.APP_DB;
-    const projectId = c.req.param("projectId");
+    const projectId = c.req.param("projectId") ?? null;
     const appUserId = c.get("appUserId");
 
-    const project = await getProject(db, projectId);
+    const project =
+      projectId === null
+        ? { id: "@all", name: "全案件", status: "active" }
+        : await getProject(db, projectId);
     if (!project) return c.json({ error: "not_found" }, 404);
 
     const nowMs = now();
@@ -582,10 +662,10 @@ export function registerBoardRoutes(
     ).toISOString();
 
     const [assignmentsRes, commanderRes, heartbeatRes, allCards] = await Promise.all([
-      db
-        .prepare("SELECT * FROM project_members WHERE project_id = ?")
-        .bind(projectId)
-        .all<AssignmentRow>(),
+      (projectId === null
+        ? db.prepare("SELECT * FROM project_members ORDER BY is_active DESC,sort_order,id")
+        : db.prepare("SELECT * FROM project_members WHERE project_id = ?").bind(projectId)
+      ).all<AssignmentRow>(),
       db
         .prepare(
           "SELECT id, display_name, commander_level, commander_exp FROM app_users WHERE id = ?",
@@ -606,12 +686,13 @@ export function registerBoardRoutes(
     const assignmentsByMember = new Map<string, AssignmentRow>();
     const candidateMemberIds = new Set<string>();
     for (const a of assignmentsRes.results) {
-      assignmentsByMember.set(a.member_id, a);
+      if (!assignmentsByMember.has(a.member_id)) assignmentsByMember.set(a.member_id, a);
       candidateMemberIds.add(a.member_id);
     }
 
     const cardsByMember = new Map<string, BoardCard[]>();
     for (const card of allCards) {
+      if (!card.member_id) continue;
       candidateMemberIds.add(card.member_id);
       const list = cardsByMember.get(card.member_id);
       if (list) list.push(card);
@@ -706,13 +787,58 @@ export function registerBoardRoutes(
       ...historyEntries.map((e) => ({ ...e, isHistory: true })),
     ];
 
-    let actionRequiredTotal = 0;
+    const projects = await (projectId === null
+      ? db.prepare("SELECT id,name FROM projects")
+      : db.prepare("SELECT id,name FROM projects WHERE id=?").bind(projectId)
+    ).all<{ id: string; name: string }>();
+    const labels = new Map(projects.results.map((row) => [row.id, row.name]));
+    const buckets = Object.fromEntries(sections.map((key) => [key, []])) as unknown as Record<
+      Section,
+      BoardCard[]
+    >;
+    for (const card of allCards) buckets[card.section].push(card);
+    const u32 = sections.map((section) => ({
+      section,
+      cards: buckets[section]
+        .sort(
+          (a, b) =>
+            b.updated_at.localeCompare(a.updated_at) ||
+            a.card_type.localeCompare(b.card_type) ||
+            a.card_key.localeCompare(b.card_key),
+        )
+        .map((card) => ({
+          ...stripSortKey(card),
+          project_name: card.project_id ? (labels.get(card.project_id) ?? null) : null,
+          member_name: card.member_id ? (memberMap.get(card.member_id)?.name ?? null) : null,
+        })),
+    }));
+    const needsAction = (card: BoardCard) => needsAttention(card.section);
+    const actionRequiredTotal = allCards.filter(needsAction).length;
+    const globalCount =
+      projectId === null
+        ? actionRequiredTotal
+        : (
+            await db
+              .prepare(
+                "SELECT (SELECT count(*) FROM ai_jobs WHERE status IN (SELECT value FROM json_each(?))) + (SELECT count(*) FROM board_cases WHERE state IN (SELECT value FROM json_each(?))) AS n",
+              )
+              .bind(
+                JSON.stringify(jobStates.filter((s) => needsAttention(jobSection(s)))),
+                JSON.stringify(sections.filter(needsAttention)),
+              )
+              .first<{ n: number }>()
+          )?.n;
     const columns = await Promise.all(
       orderedEntries.map(async ({ member, assignment, isHistory }) => {
         const provider = providerMap.get(member.provider_id);
         const models = modelsByProvider.get(member.provider_id) ?? [];
         const effective = provider
-          ? await resolveEffectiveSettings(provider, models, member, assignment)
+          ? await resolveEffectiveSettings(
+              provider,
+              models,
+              member,
+              projectId === null ? null : assignment,
+            )
           : null;
 
         const effectiveSettings: { model?: string | null; effort?: string | null } = {};
@@ -734,11 +860,11 @@ export function registerBoardRoutes(
           completed: [],
         };
         for (const card of memberCards) {
-          grouped[card.group].push(card);
+          // Existing Android columns retain the legacy job/task DTO contract.
+          if (card.card_type !== "case") grouped[card.group].push(card);
         }
 
-        const columnActionRequired = grouped.awaiting_action.length + grouped.failed.length;
-        actionRequiredTotal += columnActionRequired;
+        const columnActionRequired = memberCards.filter(needsAction).length;
 
         const groupsResponse: Record<
           BoardGroupKey,
@@ -837,6 +963,8 @@ export function registerBoardRoutes(
       },
       generated_at: nowIso,
       action_required_total: actionRequiredTotal,
+      all_action_required_total: globalCount,
+      sections: u32,
       commander: commanderRes
         ? {
             app_user_id: commanderRes.id,
@@ -848,7 +976,9 @@ export function registerBoardRoutes(
       runner_indicator: runnerIndicator,
       columns,
     });
-  });
+  };
+  app.get("/api/v1/projects/:projectId/board", board);
+  app.get("/api/v1/board", board);
 
   // 2. グループの続き取得（キーセットカーソル。完了グループの7日より前も同一経路で取得可能）
   app.get("/api/v1/projects/:projectId/board/cards", async (c) => {
@@ -889,7 +1019,7 @@ export function registerBoardRoutes(
 
     const nowMs = now();
     const memberCards = await buildProjectCards(db, projectId, nowMs, memberId);
-    const inGroup = memberCards.filter((card) => card.group === group);
+    const inGroup = memberCards.filter((card) => card.card_type !== "case" && card.group === group);
     inGroup.sort((a, b) => compareCards(group, a, b));
 
     const afterCursor = cursor

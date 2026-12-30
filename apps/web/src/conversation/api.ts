@@ -963,7 +963,10 @@ export async function cancelJobApi(
 
 export async function approveJobApi(
   jobId: string,
-  params: { readonly operationId: string; readonly approvalMessageId: string },
+  params: { readonly operationId: string } & (
+    | { readonly approvalMessageId: string }
+    | { readonly approvalSource: "job_detail" }
+  ),
   signal?: AbortSignal,
   fetchFn: typeof fetch = globalThis.fetch,
 ): Promise<unknown> {
@@ -973,7 +976,9 @@ export async function approveJobApi(
       method: "POST",
       body: {
         operation_id: params.operationId,
-        approval_message_id: params.approvalMessageId,
+        ...("approvalMessageId" in params
+          ? { approval_message_id: params.approvalMessageId }
+          : { approval_source: params.approvalSource }),
       },
       signal,
     },
@@ -1036,4 +1041,34 @@ export async function fetchThreadOrigin(
   )
     throw new Error("分岐元を確認できません");
   return m;
+}
+
+/** Explicit human re-request. Reuse normal conversation acceptance, never reset an old lease. */
+export async function retryBoardTurn(
+  conversationId: string,
+  memberId: string,
+  origin: string,
+  jobId: string,
+  messageId: string,
+) {
+  const raw = await fetchConversationJson(
+    `/api/v1/conversations/${encodeURIComponent(conversationId)}/messages`,
+    {
+      method: "POST",
+      body: {
+        message_id: messageId,
+        quote_message_id: origin,
+        content_md: `引用した依頼を新しいターンで再実行してください。（元ジョブ：${jobId}）`,
+        recipients: [{ member_id: memberId }],
+      },
+    },
+  );
+  if (
+    !isRecord(raw) ||
+    !Array.isArray(raw.job_ids) ||
+    raw.job_ids.length !== 1 ||
+    typeof raw.job_ids[0] !== "string" ||
+    !raw.job_ids[0]
+  )
+    throw new Error("再実行の受付結果が未確認です");
 }
