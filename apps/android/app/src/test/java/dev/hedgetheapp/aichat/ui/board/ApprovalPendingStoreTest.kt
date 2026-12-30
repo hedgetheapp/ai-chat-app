@@ -6868,10 +6868,10 @@ class ApprovalPendingStoreTest {
         // Mandatory 6 (round 23), first condition: the settled-pair
         // staging of settledPairConfirmedGoneDoesNotRefuseCurrent-
         // RestrictionSave, except the BODY read performed by the
-        // internal arbitration's gone re-check (read #7 of the body:
-        // clearSettledRemnant ×2, classification, the settlement's
-        // own body snapshot, the pre-check body read, the internal
-        // snapshot, then the gone re-check) fails once. Round 22
+        // internal arbitration's gone re-check (read #5 of the body:
+        // classification, the settlement's own body snapshot, the
+        // pre-check body read, the internal snapshot, then the gone
+        // re-check) fails once. Round 22
         // kept the confirmed-gone exclusion in the pre-check's local
         // filter only, so the internal arbitration's fresh gone
         // check — its .cleared already deleted by the settlement —
@@ -6893,7 +6893,7 @@ class ApprovalPendingStoreTest {
             readOp = { f ->
                 if (f.path == mainPath.path) {
                     bodyReads++
-                    if (bodyReads == 7) {
+                    if (bodyReads == 5) {
                         bodyFaultFired = true
                         throw java.io.IOException("gone re-check body read fault")
                     }
@@ -6912,9 +6912,11 @@ class ApprovalPendingStoreTest {
     @Test fun settledPairGoneConfirmationSurvivesPersistentBodyReadFaults() {
         // Mandatory 6 (round 23), second condition: the same settled
         // pair, but the body reads fail persistently from the
-        // internal arbitration on (reads #6–#10: internal snapshot,
+        // internal arbitration on (reads #4–#12: internal snapshot,
         // internal gone re-check, post-check body read, post-check
-        // gone re-check, post-rename read-back). Round 22 refused
+        // gone re-check, post-rename read-back, and — on the
+        // round-22 path — the fallback's own snapshot and gone
+        // re-check). Round 22 refused
         // the save at the internal arbitration, and the holder's
         // markRestricted fallback then failed on the same body
         // faults, leaving A UNRESTRICTED on disk. Round 23's
@@ -6936,7 +6938,7 @@ class ApprovalPendingStoreTest {
             readOp = { f ->
                 if (f.path == mainPath.path) {
                     bodyReads++
-                    if (bodyReads in 6..10) {
+                    if (bodyReads in 4..12) {
                         bodyFaults++
                         throw java.io.IOException("persistent body read fault")
                     }
