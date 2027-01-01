@@ -78,6 +78,14 @@ internal fun threadQuoteSource(root: Message?, replies: List<Message>, id: Strin
 internal fun ThreadState.selectQuoteSource(id: String): ThreadState? =
     threadQuoteSource(root, replies, id)?.let { copy(quote = it) }
 
+// threadId, the restored selection and the roster are published together.
+// A stale reply on lifecycle re-entry cannot become a draft quote before that.
+internal fun ThreadState.selectDraftQuote(id: String): ThreadState? {
+    if (threadId == null) return null
+    val selected = selectQuoteSource(id) ?: return null
+    return if (selected.quote == quote) selected else selected.withQuoteAutoRecipient(selected.quote!!)
+}
+
 // Reverse-layout thread list has no auxiliary tail item: the index is direct.
 internal fun threadQuoteJumpIndex(ordered: List<Message>, id: String): Int? =
     ordered.indexOfFirst { it.id == id }.takeIf { it >= 0 }
@@ -307,7 +315,7 @@ internal class ThreadHolder(
         run = active
         // Empty composer starts at the origin. Only an actual saved draft can restore a target.
         mutable.value = s.copy(busy = true, ready = false, threadId = null, failure = null, paging = false,
-            recipientIds = null, members = emptyList(), displayMembers = emptyMap())
+            root = null, recipientIds = null, members = emptyList(), displayMembers = emptyMap())
         drafts?.let { editor ->
             active.launch { editor.versions.collect { if (run === active) acceptOtherScreenClear() } }
             active.launch {
@@ -321,7 +329,6 @@ internal class ThreadHolder(
             try {
                 val root = requireNotNull(services.conversationApi.message(parentId, rootId).need("起点を取得できません"))
                 require(root.id == rootId && root.conversation_id == parentId)
-                mutable.value = s.copy(root = root)
                 val thread = api.open(parentId, rootId).need("スレッドを特定できないため送信できません")
                 // A thread in a project conversation expands "all" over the
                 // project's active assignments, not the global member list.
@@ -353,7 +360,7 @@ internal class ThreadHolder(
                     members.any { it.id == id && !it.archived }
                 }
                 mutable.value = s.emptyHistory(s.resetFor?.takeIf { it == thread.id }).copy(
-                    threadId = thread.id, members = members, recipientIds = selection.ids,
+                    root = root, threadId = thread.id, members = members, recipientIds = selection.ids,
                     recipientsInvalid = selection.invalid,
                     archived = thread.is_archived != 0 || thread.project_is_archived == true ||
                         thread.project_status == "archived")
@@ -476,13 +483,11 @@ internal class ThreadHolder(
     fun selectQuote(id: String) {
         if (run == null) return
         acceptOtherScreenClear()
-        val selected = s.selectQuoteSource(id) ?: return
-        // Same rule as the main conversation: the U-25② auto-selection fires
-        // only when the quote actually changes. Re-selecting the already
-        // selected quote is a no-op edit and must not advance the draft
-        // generation (it could otherwise escape an in-flight acceptance).
-        editDraft(if (selected.quote == s.quote) selected
-            else selected.withQuoteAutoRecipient(selected.quote!!))
+        if (s.threadId == null) {
+            mutable.value = s.copy(sendNotice = "宛先の取得後に引用を選び直してください")
+            return
+        }
+        s.selectDraftQuote(id)?.let(::editDraft)
     }
     fun clearQuote() {
         acceptOtherScreenClear()

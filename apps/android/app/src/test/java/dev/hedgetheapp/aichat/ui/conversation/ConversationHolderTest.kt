@@ -371,6 +371,37 @@ class ConversationHolderTest {
         assertFalse(h.state.value.displayMembersComplete)
     }
 
+    @Test fun supersededDirectorySuccessCannotCertifyALaterFailingRoster() = runBlocking {
+        val p = Fake()
+        val h = ConversationHolder("c", p) {}
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val second = CompletableDeferred<Unit>()
+        val failSecond = CompletableDeferred<Unit>()
+        p.rosterImpl = { call -> if (call == 1) ApiResult.Ok(listOf(testMember("old")), 200) else {
+            second.complete(Unit); failSecond.await()
+            ApiResult.Err(HttpKind.SERVER_ERROR, 503, null)
+        } }
+        p.completeImpl = {
+            entered.complete(Unit); release.await()
+            ApiResult.Ok(listOf(testMember("old")), 200)
+        }
+        val first = launch { h.loadMembers() }
+        withTimeout(5_000L) { entered.await() }
+        h.loadMembers() // queued while the first complete directory is suspended
+        release.complete(Unit)
+        withTimeout(5_000L) { second.await() }
+        try {
+            assertFalse(h.state.value.displayMembersComplete)
+            assertFalse(h.state.value.recipientsReady)
+        } finally { failSecond.complete(Unit) }
+        first.join()
+        assertEquals(2, p.rosterCalls)
+        assertFalse(h.state.value.displayMembersComplete)
+        assertFalse(h.state.value.recipientsReady)
+        assertTrue(Operation.MEMBERS in h.state.value.failures)
+    }
+
     @Test fun splitsClosedFencesOnlyAndPreservesUnclosedAndInline() {
         assertEquals(listOf(BodyBlock("before\r\n", false), BodyBlock("val x = 1", true), BodyBlock("after", false)),
             splitBody("before\r\n```kt\r\nval x = 1\r\n```\r\nafter"))

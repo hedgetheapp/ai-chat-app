@@ -28,8 +28,13 @@ class ConversationQuoteTest {
         override suspend fun sync(after: Long): ApiResult<Sync> = ApiResult.Ok(
             Sync(conversation, 2L, 2L, false, false, rows, emptyList(), SyncSummary(false, false), emptyList()), 200)
         override suspend fun page(before: Long): ApiResult<OlderPage> = error("no history read")
-        override suspend fun members(): ApiResult<List<Member>> = ApiResult.Ok(
-            listOfNotNull(parseMember(Json.parseToJsonElement("""{"id":"m","name":"花子","is_archived":0}"""))), 200)
+        var rosterGate: CompletableDeferred<Unit>? = null
+        var rosterIds = listOf("m")
+        override suspend fun members(): ApiResult<List<Member>> {
+            rosterGate?.await()
+            return ApiResult.Ok(rosterIds.map { id -> requireNotNull(parseMember(
+                Json.parseToJsonElement("""{"id":"$id","name":"$id","is_archived":0}"""))) }, 200)
+        }
         override suspend fun enqueue(text: String, recipientIds: List<String>) = enqueue(text, recipientIds, null)
         override suspend fun enqueue(text: String, recipientIds: List<String>, quoteMessageId: String?) {
             entered?.complete(Unit)
@@ -105,6 +110,43 @@ class ConversationQuoteTest {
         assertEquals(2, quoteJumpIndex(listOf(mine, origin), "c", "origin"))
         assertNull(quoteJumpIndex(listOf(mine, origin), "c", "missing"))
         assertNull(quoteJumpIndex(listOf(foreign), "c", "origin"))
+    }
+
+    @Test fun historyBeforeRosterEnqueuesOnlyQuotedAiAndNeverTheOtherActiveAi() = runBlocking {
+        val fake = Fake("c", listOf(origin)).apply {
+            rosterIds = listOf("m", "other"); rosterGate = CompletableDeferred()
+        }
+        val holder = ConversationHolder("c", fake) {}
+        val load = launch { holder.loadMembers() }
+        holder.refresh(); holder.selectQuote("origin"); holder.edit("返信")
+        holder.send()
+        assertTrue(fake.enqueues.isEmpty())
+        fake.rosterGate!!.complete(Unit); load.join()
+        holder.send()
+        assertEquals(listOf(Triple("返信", listOf("m"), "origin")), fake.enqueues)
+    }
+
+    @Test fun currentSelectionAndQuoteWinOverAnOutstandingRosterRead() = runBlocking {
+        val fake = Fake("c", listOf(origin, mine)).apply { rosterIds = listOf("m", "other") }
+        val holder = ConversationHolder("c", fake) {}
+        holder.refresh(); holder.loadMembers()
+        fake.rosterGate = CompletableDeferred()
+        val reload = launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) { holder.loadMembers() }
+        holder.selectQuote("origin")
+        holder.selectAllRecipients() // deliberate manual override of the pending directed reply
+        holder.selectQuote("mine"); holder.edit("変更後")
+        fake.rosterGate!!.complete(Unit); reload.join(); holder.send()
+        assertEquals(listOf(Triple("変更後", listOf("m", "other"), "mine")), fake.enqueues)
+    }
+
+    @Test fun unknownQuotedAiDoesNotSilentlyExpandToAllAfterLoad() = runBlocking {
+        val fake = Fake("c", listOf(origin)).apply { rosterIds = listOf("other") }
+        val holder = ConversationHolder("c", fake) {}
+        holder.refresh(); holder.selectQuote("origin"); holder.edit("確認"); holder.loadMembers()
+        assertTrue(holder.state.value.recipientsInvalid)
+        holder.send(); assertTrue(fake.enqueues.isEmpty())
+        holder.toggleRecipient("other"); holder.send()
+        assertEquals(listOf(Triple("確認", listOf("other"), "origin")), fake.enqueues)
     }
 
     @Test fun quoteAutoRecipientsOnlyFromAll() {

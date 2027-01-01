@@ -454,7 +454,7 @@ internal fun ConversationScreenActions(
             value = s.text, onValueChange = holder::edit, editable = !s.sending,
             recipients = s.recipients.map { ComposerRecipient(it.id, it.name, palette(it.theme_color).avatar) },
             selectedIds = s.recipientIds,
-            canPick = s.recipients.isNotEmpty() && !s.sending,
+            canPick = s.recipientsReady && s.recipients.isNotEmpty() && !s.sending,
             onToggle = holder::toggleRecipient, onSelectAll = holder::selectAllRecipients,
             sendEnabled = !s.sending && s.text.isNotBlank() && s.recipients.isNotEmpty() && s.recipientsReady,
             sending = s.sending, onSend = { scope.launch { holder.send() } },

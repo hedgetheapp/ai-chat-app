@@ -64,6 +64,22 @@ class ThreadQuoteTest {
         assertEquals(emptyList<String>(), all.withQuoteAutoRecipient(mine).recipientIds)
     }
 
+    @Test fun staleReplyCannotSetAQuoteBeforeRosterAndResolvedQuoteEnqueuesOnlyItsAuthor() =
+        kotlinx.coroutines.runBlocking {
+            val pending = ThreadState(root = root, replies = replies, draft = "返信",
+                quote = replyB, recipientIds = emptyList())
+            assertNull(pending.selectDraftQuote("a"))
+            assertEquals(replyB, pending.quote)
+            val loaded = pending.copy(threadId = "thread", ready = true, members = members)
+            val quoted = requireNotNull(loaded.selectDraftQuote("a"))
+            val sent = mutableListOf<List<String>>()
+            quoted.enqueueDraft(null, null, { true }) { _, ids -> sent.add(ids) }
+            assertEquals(listOf(listOf("m")), sent)
+            assertEquals(replyA, quoted.quote)
+            val manual = loaded.copy(recipientIds = listOf("x"))
+            assertEquals(listOf("x"), manual.selectDraftQuote("a")?.sendTargets)
+        }
+
     @Test fun userRootThreadCanPickAndSend() {
         // U-34必須3: the user's own message as root has no origin recipient,
         // yet picking recipients and sending must be possible.

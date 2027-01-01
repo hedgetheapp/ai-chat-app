@@ -617,87 +617,54 @@ internal class ConversationHolder(
         catch (_: Exception) { failed(Operation.PAGE) }
         finally { mutable.update { it.copy(paging = false) }; pageGate.unlock() }
     }
-    // Set when a loadMembers() call arrives while another load is running.
-    // The running load may have started before the roster change it must
-    // observe, so its result must not be treated as current: the load loops
-    // once more instead of dropping the request (U-23 R3 必須3).
-    private val membersReloadPending = java.util.concurrent.atomic.AtomicBoolean(false)
+    // Holder transitions run on the screen's main dispatcher. Coalesce requests,
+    // but only the latest generation may publish eligibility or completeness.
+    private var membersGeneration = 0L
 
     suspend fun loadMembers() {
-        // Invalidate the current roster for sending the moment a (re)load is
-        // requested, even if the actual fetch has to wait for the gate: from
-        // here on the old list must not be used to send.
-        // Required 14 (round 7): the same moment also invalidates the
-        // member directory's COMPLETENESS. Round 6 only cleared it
-        // inside loadMembersOnce AFTER the recipient roster had been
-        // fetched successfully, so a reload that failed earlier (e.g.
-        // the roster fetch) left the previous directory marked
-        // complete and a member created elsewhere was judged
-        // nonexistent from the stale list. Only a completeMembers()
-        // success in THIS load may set it again.
-        mutable.update { it.copy(recipientsReady = false, displayMembersComplete = false) }
         if (expired) return
-        if (!membersGate.tryLock()) {
-            membersReloadPending.set(true)
-            return
-        }
+        ++membersGeneration
+        mutable.update { it.copy(recipientsReady = false, displayMembersComplete = false) }
+        if (!membersGate.tryLock()) return
         try {
-            var loaded = false
             do {
-                membersReloadPending.set(false)
-                mutable.update { it.copy(recipientsReady = false) }
-                loaded = loadMembersOnce()
-            } while (membersReloadPending.get() && !expired)
-            if (loaded && !expired) mutable.update { it.copy(recipientsReady = true) }
+                val generation = membersGeneration
+                loadMembersOnce(generation)
+            } while (generation != membersGeneration && !expired)
         } finally { membersGate.unlock() }
     }
 
-    /** One roster fetch. Returns true only when the roster was applied. */
-    private suspend fun loadMembersOnce(): Boolean {
+    private suspend fun loadMembersOnce(generation: Long) {
         try {
             clear(Operation.MEMBERS)
-            val members = value(port.recipientRoster(), Operation.MEMBERS) ?: return false
-            acceptOtherScreenClear()
+            val result = port.recipientRoster()
+            if (generation != membersGeneration && !(result is ApiResult.Err && result.kind == HttpKind.AUTH_REQUIRED)) return
+            val members = value(result, Operation.MEMBERS) ?: return
             val active = members.filterNot { it.is_archived }.distinctBy { it.id }
-            mutable.update { s ->
-                val savedData = drafts?.version?.data
-                val saved = savedData?.recipients.orEmpty()
-                val wanted = s.recipientIds.ifEmpty { saved }
-                // Keep the saved selection verbatim. If any of it no longer
-                // resolves, mark the selection invalid instead of pruning it
-                // into a different (smaller or "all") destination.
-                val invalid = (savedData?.recipientsInvalid == true && wanted.isNotEmpty()) ||
-                    wanted.any { id -> active.none { it.id == id } }
-                s.copy(recipients = active, recipientIds = wanted, recipientsInvalid = invalid)
-            }
-            // Required 14 (round 6): the directory used to judge member
-            // EXISTENCE must be the completeness-verified list. Try it
-            // first: on success it also serves history display. On
-            // failure, fall back to the tolerant display fetch for
-            // names only and mark the directory NOT complete — a
-            // recipient roster (project assignments only) plus a failed
-            // directory fetch must never be treated as the full list of
-            // existing members.
-            mutable.update { s -> s.copy(displayMembersComplete = false) }
             val complete = try { port.completeMembers() } catch (e: CancellationException) { throw e }
                 catch (_: Exception) { null }
-            if (complete is ApiResult.Ok) {
-                mutable.update { s ->
-                    s.copy(
-                        displayMembers = complete.value.associateBy { it.id },
-                        displayMembersComplete = true,
-                    )
-                }
-            } else {
-                val display = try { port.displayMembers() } catch (e: CancellationException) { throw e }
+            if (generation != membersGeneration) return
+            val display = if (complete is ApiResult.Ok) complete.value else {
+                val fallback = try { port.displayMembers() } catch (e: CancellationException) { throw e }
                     catch (_: Exception) { null }
-                if (display is ApiResult.Ok) {
-                    mutable.update { s -> s.copy(displayMembers = display.value.associateBy { it.id }) }
-                }
+                if (fallback is ApiResult.Ok) fallback.value else null
             }
-            return true
+            if (generation != membersGeneration || expired) return
+            acceptOtherScreenClear()
+            // Publish the current draft's selection (not the selection at fetch time),
+            // its validation, readiness and directory evidence in one transition.
+            mutable.update { s ->
+                val savedData = drafts?.version?.data
+                val wanted = s.recipientIds.ifEmpty { savedData?.recipients.orEmpty() }
+                val invalid = (savedData?.recipientsInvalid == true && wanted.isNotEmpty()) ||
+                    wanted.any { id -> active.none { it.id == id } }
+                s.copy(recipients = active, recipientIds = wanted, recipientsInvalid = invalid,
+                    recipientsReady = true,
+                    displayMembers = display?.associateBy { it.id } ?: s.displayMembers,
+                    displayMembersComplete = complete is ApiResult.Ok)
+            }
         } catch (e: CancellationException) { throw e }
-        catch (_: Exception) { failed(Operation.MEMBERS); return false }
+        catch (_: Exception) { if (generation == membersGeneration) failed(Operation.MEMBERS) }
     }
     fun toggleRecipient(id: String) {
         acceptOtherScreenClear()
@@ -733,8 +700,15 @@ internal class ConversationHolder(
         // operation, not an edit — it must not advance the draft generation,
         // or it could escape an in-flight acceptance of the same draft and
         // requeue it (ConversationDraftRestoreTest).
-        val recipients = if (source == s.quote) s.recipientIds
-            else quoteAutoRecipients(s.recipientIds, source, s.recipients.map { it.id })
+        val recipients = when {
+            source == s.quote || s.recipientsInvalid -> s.recipientIds
+            // Before a roster is confirmed, retain the intended AI ID with the
+            // quote in the draft. It is NOT permission to send: the current
+            // roster must validate it; an unavailable ID requires reselection.
+            !s.recipientsReady && s.recipientIds.isEmpty() && source.sender_type == "ai_member" ->
+                listOfNotNull(source.sender_member_id?.takeIf { it.isNotBlank() })
+            else -> quoteAutoRecipients(s.recipientIds, source, s.recipients.map { it.id })
+        }
         editDraft(s.copy(quote = source, recipientIds = recipients), resetQuoteCheck = true)
     }
     fun clearQuote() {
