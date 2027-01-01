@@ -11,6 +11,7 @@ import dev.hedgetheapp.aichat.ui.settings.SettingsApi
 import dev.hedgetheapp.aichat.ui.settings.SettingsJsonClient
 import dev.hedgetheapp.aichat.ui.settings.parseFcmSubscription
 import dev.hedgetheapp.aichat.ui.settings.parseNotificationPreferences
+import dev.hedgetheapp.aichat.ui.settings.pushRegistrationLabel
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -452,7 +453,7 @@ class NotificationSettingsTest {
             assertEquals("$path/preferences", it)
             ApiResult.Ok(Json.parseToJsonElement(original.replace("user-1", userId)), 200)
         }
-        return checkNotNull(pushStore.bind(client, provider, session(), deviceLabel))
+        return pushStore.bind(client, provider, session(), deviceLabel) as PushRegistrar
     }
 
     @Test fun postsInitialAndRotatedTokensAndDeletesByReceiptId() = runBlocking {
@@ -622,7 +623,7 @@ class NotificationSettingsTest {
         val state get() = observer.state.value
 
         suspend fun bind() {
-            observer = checkNotNull(pushStore.bind(client, PushTokenProvider { flowOf(token) }, session()))
+            observer = pushStore.bind(client, PushTokenProvider { flowOf(token) }, session()) as PushRegistrar
         }
 
         suspend fun register(endpoint: String) {
@@ -883,6 +884,97 @@ class NotificationSettingsTest {
         assertEquals("device-3", inherited.lastConfirmed?.id)
     }
 
+    @Test fun failedIdentityReadStaysUnverifiedAfterSettingsLoadUntilSameUserRebinds() = runBlocking {
+        val provider = PushTokenProvider { flowOf("dummy-a") }
+        val old = bindRegistrar(provider)
+        respond(-1)
+        old.registerAndObserve()
+        assertEquals(1, (old.state.value as PushRegistration.Unknown).unresolvedCount)
+
+        sessions.value = login()
+        val fresh = session()
+        respond(503)
+        val failed = checkNotNull(pushStore.bind(api, provider, fresh))
+        assertEquals(PushBinding.Unverified, failed)
+        holder = NotificationSettingsHolder(api, fresh, this, mutableSetOf())
+        respond(original)
+        holder.load().join()
+        assertNotNull(holder.flow.value.draft)
+        assertEquals("user-1", holder.flow.value.saved?.userId)
+        assertEquals("登録状態未確認", pushRegistrationLabel(failed, fresh.owner) {
+            error("Unverified binding cannot read subscription details")
+        })
+
+        respond(original)
+        val recovered = pushStore.bind(api, provider, fresh) as PushRegistrar
+        assertEquals(1, (recovered.state.value as PushRegistration.Unknown).unresolvedCount)
+        assertEquals("登録未確認（1件）", pushRegistrationLabel(recovered, fresh.owner) { it.state.value })
+        assertEquals(listOf("POST", "GET", "GET", "GET"), requests.map { it.method })
+        assertFalse(expired)
+    }
+
+    @Test fun failedIdentityReadHidesDeleteDetailsUntilSameUserRebinds() = runBlocking {
+        val old = bindRegistrar(PushTokenProvider { flowOf("dummy-a", "dummy-b", "dummy-a") })
+        respond(receipt)
+        respond(receipt.replace("device-1", "device-2"))
+        respond(-1)
+        respond(receipt)
+        old.registerAndObserve()
+        assertTrue((old.state.value as PushRegistration.CleanupUnknown).currentAtRisk)
+
+        sessions.value = login()
+        val fresh = session()
+        val provider = PushTokenProvider { flowOf("dummy-a") }
+        holder = NotificationSettingsHolder(api, fresh, this, mutableSetOf())
+        respond(original)
+        holder.load().join()
+        assertNotNull(holder.flow.value.draft)
+        respond(503)
+        val failed = checkNotNull(pushStore.bind(api, provider, fresh))
+        assertEquals("登録状態未確認", pushRegistrationLabel(failed, fresh.owner) { error("No verified owner") })
+        respond(original)
+        val recovered = pushStore.bind(api, provider, fresh) as PushRegistrar
+        assertEquals("現行登録の解除未確認", pushRegistrationLabel(recovered, fresh.owner) { it.state.value })
+        assertEquals(listOf("POST", "POST", "DELETE", "POST", "GET", "GET", "GET"), requests.map { it.method })
+    }
+
+    @Test fun unverifiedLoginCannotDisplayAnotherUsersReceiptOrUnknownCount() = runBlocking {
+        val old = bindRegistrar(PushTokenProvider { flowOf("dummy-a", "dummy-b") })
+        respond(receipt)
+        respond(503)
+        old.registerAndObserve()
+        val previous = old.state.value as PushRegistration.Unknown
+        assertEquals("device-1", previous.lastConfirmed?.id)
+        assertEquals(1, previous.unresolvedCount)
+
+        sessions.value = login()
+        val other = session()
+        holder = NotificationSettingsHolder(api, other, this, mutableSetOf())
+        respond(original.replace("user-1", "user-2"))
+        holder.load().join()
+        assertEquals("user-2", holder.flow.value.saved?.userId)
+        val provider = PushTokenProvider { error("Unverified login must not collect tokens") }
+        respond(-1)
+        respond("{}")
+        val offline = checkNotNull(pushStore.bind(api, provider, other))
+        val malformed = checkNotNull(pushStore.bind(api, provider, other))
+        assertEquals(PushBinding.Unverified, offline)
+        assertEquals(PushBinding.Unverified, malformed)
+        for (binding in listOf(old, offline, malformed)) {
+            assertEquals("登録状態未確認", pushRegistrationLabel(binding, other.owner) {
+                error("Must not read another user's registration")
+            })
+        }
+        assertEquals(listOf("POST", "POST", "GET", "GET", "GET"), requests.map { it.method })
+        assertFalse(expired)
+    }
+
+    @Test fun unconfiguredSdkAndIdentityCheckHaveDistinctLabels() {
+        val owner = session().owner
+        assertEquals("未設定", pushRegistrationLabel(PushBinding.Unconfigured, owner) { error("No SDK") })
+        assertEquals("本人確認中", pushRegistrationLabel(PushBinding.Checking, owner) { error("Still checking") })
+    }
+
     @Test fun staleIdentityReadCannotBindOrExpireNewLogin() = runBlocking {
         val provider = PushTokenProvider { error("No token collection without a verified user") }
         for (status in listOf(200, 401)) {
@@ -897,7 +989,7 @@ class NotificationSettingsTest {
             old.join()
         }
         respond(503)
-        assertNull(pushStore.bind(api, provider, session()))
+        assertEquals(PushBinding.Unverified, pushStore.bind(api, provider, session()))
         assertEquals(List(3) { "GET" }, requests.map { it.method })
         assertFalse(expired)
     }

@@ -20,6 +20,13 @@ internal fun interface PushTokenProvider {
     fun tokens(): Flow<String>
 }
 
+/** A wired caller shows Checking until bind returns. Only a verified registrar has device details. */
+internal sealed interface PushBinding {
+    data object Unconfigured : PushBinding
+    data object Checking : PushBinding
+    data object Unverified : PushBinding
+}
+
 internal sealed interface PushRegistration {
     data object Pending : PushRegistration
     data class Registered(val receipt: PushSubscriptionDto) : PushRegistration
@@ -44,7 +51,7 @@ internal class PushRegistrar private constructor(
     private val session: NotificationSession,
     private val deviceLabel: String?,
     private val subscriptions: Subscriptions,
-) {
+) : PushBinding {
     companion object {
         val processStore = Store()
     }
@@ -53,12 +60,13 @@ internal class PushRegistrar private constructor(
     class Store {
         private val byAppUser = mutableMapOf<String, Subscriptions>()
 
+        /** Discard null results from an ended session. An active login can fail verification. */
         suspend fun bind(
             api: SettingsApi,
             provider: PushTokenProvider,
             session: NotificationSession,
             deviceLabel: String? = null,
-        ): PushRegistrar? {
+        ): PushBinding? {
             if (!session.active) return null
             // Subscription receipts omit user_id. Resolve it under this login before
             // accessing any prior record, even when the login subject looks identical.
@@ -68,7 +76,7 @@ internal class PushRegistrar private constructor(
                 is ApiResult.Ok -> preferences.value.userId
                 is ApiResult.Err -> {
                     if (isSessionExpiredError(preferences)) session.onAuthExpired()
-                    return null
+                    return if (session.active) PushBinding.Unverified else null
                 }
             }
             val subscriptions = byAppUser.getOrPut(userId) { Subscriptions() }

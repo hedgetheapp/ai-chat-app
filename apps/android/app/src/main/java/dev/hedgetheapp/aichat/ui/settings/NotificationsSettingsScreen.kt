@@ -24,6 +24,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import dev.hedgetheapp.aichat.core.network.ApiResult
 import dev.hedgetheapp.aichat.notifications.NotificationSession
+import dev.hedgetheapp.aichat.notifications.PushBinding
 import dev.hedgetheapp.aichat.notifications.PushRegistrar
 import dev.hedgetheapp.aichat.notifications.PushRegistration
 import dev.hedgetheapp.aichat.ui.components.PrimaryPillButton
@@ -170,10 +171,33 @@ internal class NotificationSettingsHolder(
     }
 }
 
+// A successful preferences load in the holder does not verify the registrar's owner.
+internal inline fun pushRegistrationLabel(
+    binding: PushBinding,
+    owner: SessionState.SignedIn,
+    readRegistration: (PushRegistrar) -> PushRegistration,
+): String = when {
+    binding == PushBinding.Unconfigured -> "未設定"
+    binding == PushBinding.Checking -> "本人確認中"
+    binding !is PushRegistrar || !binding.belongsTo(owner) -> "登録状態未確認"
+    else -> when (val registration = readRegistration(binding)) {
+        PushRegistration.Pending -> "登録中"
+        is PushRegistration.Registered -> "登録済み"
+        is PushRegistration.CleanupUnknown ->
+            if (registration.currentAtRisk) "現行登録の解除未確認" else "旧登録の解除未確認"
+        PushRegistration.Failed -> "登録失敗"
+        is PushRegistration.Unknown -> when {
+            registration.cleanupUnknown -> "登録・解除未確認"
+            registration.currentConfirmed -> "現行登録を確認\n過去${registration.unresolvedCount}件は未確認"
+            else -> "登録未確認（${registration.unresolvedCount}件）"
+        }
+    }
+}
+
 @Composable
 internal fun NotificationsSettingsScreen(
     services: AppServices,
-    registrar: PushRegistrar? = null,
+    binding: PushBinding = PushBinding.Unconfigured,
 ) {
     val sessions = services.sessionHolder
     val owner = sessions.state.collectAsState().value as? SessionState.SignedIn ?: return
@@ -199,19 +223,8 @@ internal fun NotificationsSettingsScreen(
                     BlockTitle("プッシュ通知")
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                         Text("この端末", Modifier.weight(1f))
-                        val registration = registrar?.takeIf { it.belongsTo(owner) }?.state?.collectAsState()?.value
-                        val status = when (registration) {
-                            null -> "未設定"
-                            PushRegistration.Pending -> "登録中"
-                            is PushRegistration.Registered -> "登録済み"
-                            is PushRegistration.CleanupUnknown ->
-                                if (registration.currentAtRisk) "現行登録の解除未確認" else "旧登録の解除未確認"
-                            PushRegistration.Failed -> "登録失敗"
-                            is PushRegistration.Unknown -> when {
-                                registration.cleanupUnknown -> "登録・解除未確認"
-                                registration.currentConfirmed -> "現行登録を確認\n過去${registration.unresolvedCount}件は未確認"
-                                else -> "登録未確認（${registration.unresolvedCount}件）"
-                            }
+                        val status = pushRegistrationLabel(binding, owner) { registrar ->
+                            key(registrar) { registrar.state.collectAsState().value }
                         }
                         Text(status, color = ChatColor.MutedForeground, textAlign = TextAlign.End)
                     }
