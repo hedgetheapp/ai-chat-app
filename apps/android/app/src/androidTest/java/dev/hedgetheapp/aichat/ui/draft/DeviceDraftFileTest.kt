@@ -24,7 +24,7 @@ class DeviceDraftFileTest {
                 path("prod", "u", "thread", "p/r", "s"), path("prod", "u", "thread", "p", "r/s"))
             assertEquals(ids.size, ids.toSet().size)
             val writer = DraftEditor(DeviceDrafts.openFile(ids[1], io)) { true }
-            val expected = DraftData("一行目\n二行目", "member")
+            val expected = DraftData("一行目\n二行目", listOf("member"))
             assertTrue(writer.change(expected))
             assertTrue(writer.version.written.await())
             val fresh = DraftEditor(DeviceDrafts.openFile(ids[1], io)) { true }
