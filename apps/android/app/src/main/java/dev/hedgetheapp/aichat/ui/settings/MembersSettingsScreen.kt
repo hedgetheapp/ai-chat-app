@@ -167,6 +167,77 @@ internal fun protectionJobStillActive(protection: ProtectionDto, jobId: String):
  * 継続する（必須27）。
  */
 internal class ArchiveVerificationTracker {
+    // Only the currently open confirmation may start work or receive UI callbacks.
+    // The cancellation itself belongs to the member, not to the editor that sent it.
+    private var owner: Any? = null
+    private var recheck: (() -> Unit)? = null
+    private val protectionGate = LatestFetchGate()
+    private var protectionChecked = false
+
+    fun beginProtectionRead(session: Any): Long? {
+        if (!owns(session)) return null
+        protectionChecked = false
+        invalidateMemberFetches()
+        return protectionGate.begin()
+    }
+
+    fun acceptsProtection(session: Any, token: Long) = owns(session) && protectionGate.isCurrent(token)
+
+    fun beginCheckedMemberRead(session: Any): Long? =
+        if (owns(session) && protectionChecked && mayFetchMemberVersion()) beginMemberFetch() else null
+
+    fun acceptsMember(session: Any, token: Long) =
+        owns(session) && protectionChecked && mayFetchMemberVersion() && isMemberFetchCurrent(token)
+
+    private fun invalidateReads() {
+        protectionGate.invalidate()
+        protectionChecked = false
+        invalidateMemberFetches()
+    }
+
+    var cancellingJobIds by mutableStateOf<Set<String>>(emptySet())
+        private set
+
+    fun openConfirmation(session: Any, onRecheck: () -> Unit) {
+        owner = session
+        recheck = onRecheck
+        invalidateReads()
+        requireMemberRefresh()
+    }
+
+    fun owns(session: Any): Boolean = owner === session
+
+    fun closeConfirmation(session: Any) {
+        if (!owns(session)) return
+        owner = null
+        recheck = null
+        invalidateReads()
+    }
+
+    fun beginCancel(session: Any, jobId: String): Boolean {
+        if (!owns(session) || jobId in cancellingJobIds) return false
+        cancellingJobIds = cancellingJobIds + jobId
+        return true
+    }
+
+    fun finishCancel(jobId: String, outcome: JobCancelOutcome) {
+        if (jobId !in cancellingJobIds) return
+        when {
+            outcome is JobCancelOutcome.Sent -> onStopSent(jobId)
+            outcome is JobCancelOutcome.StatusChanged ||
+                (outcome is JobCancelOutcome.Failed && outcome.statusChangedOnPost) ->
+                onJobStatusChanged()
+            else -> {
+                cancellingJobIds = cancellingJobIds - jobId
+                return
+            }
+        }
+        cancellingJobIds = cancellingJobIds - jobId
+        // A late receipt is a shared fact. Only the active confirmation gets
+        // a fresh protection read; a closed sender never starts a continuation.
+        recheck?.invoke()
+    }
+
     var pendingStopJobIds: Set<String> = emptySet()
         private set
     var needsMemberRefresh: Boolean = false
@@ -179,6 +250,7 @@ internal class ArchiveVerificationTracker {
 
     /** 停止要求が受理された。本体は停止完了の確認後に取り直す。 */
     fun onStopSent(jobId: String) {
+        invalidateReads()
         pendingStopJobIds = pendingStopJobIds + jobId
         needsMemberRefresh = true
     }
@@ -189,6 +261,7 @@ internal class ArchiveVerificationTracker {
      * 取り直しがまだ必要）なら true を返す。
      */
     fun onProtectionLoaded(protection: ProtectionDto): Boolean {
+        protectionChecked = true
         pendingStopJobIds = pendingStopJobIds.filter { jobId ->
             protectionJobStillActive(protection, jobId)
         }.toSet()
@@ -226,6 +299,7 @@ internal class ArchiveVerificationTracker {
      * 継続として行われる。
      */
     fun onJobStatusChanged() {
+        invalidateReads()
         needsMemberRefresh = true
     }
 
@@ -525,6 +599,7 @@ internal class MembersSettingsHolder(
      */
     fun loadMember(
         memberId: String,
+        stillWanted: () -> Boolean = { true },
         onResult: (ApiResult<MemberDto>) -> Unit,
     ) {
         if (state.value.expired) return
@@ -538,7 +613,7 @@ internal class MembersSettingsHolder(
             // にも渡さない。古い応答が後着して新しい版を巻き戻すのを防ぐ
             // （必須26）。別メンバーの取得では失効しない（必須30）。
             val superseded = !fetchGate.isCurrent(fetchToken) || !gate.isCurrent(token)
-            if (superseded) return@launch
+            if (superseded || !stillWanted()) return@launch
             if (!auth(result) && result is ApiResult.Ok) {
                 val fresh = result.value
                 change {
@@ -1023,8 +1098,7 @@ private fun MemberEditor(
     var archiveProtectionLoading by remember { mutableStateOf(false) }
     // 非表示確認の取得世代。閉じて開き直した時に、古い取得の成功が新しい確認の
     // 結果として採用されて確定できてしまわないようにする。
-    val archiveProtectionGate = remember { GenerationGate() }
-    var archiveCancellingJobs by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var archiveSession by remember { mutableStateOf<Any?>(null) }
     var archiveJobErrors by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
     // 非表示の版照合に使うメンバー本体。個別停止の完了で updated_at が進むため、
     // 停止後は本体を再取得して差し替える（編集開始時の版のままだと 409 になる。必須20）。
@@ -1050,40 +1124,33 @@ private fun MemberEditor(
     // 成功後に本体取得へ継続し、本体取得が停止未確認で止まったら保護確認を
     // 取り直す）。ローカル関数の前方参照はできないため、本体取得側は
     // この参照経由で呼ぶ。
-    val refreshArchiveTargetRef = remember { arrayOfNulls<() -> Unit>(1) }
-    val loadArchiveProtectionRef = remember { arrayOfNulls<() -> Unit>(1) }
+    val refreshArchiveTargetRef = remember { arrayOfNulls<(Any) -> Unit>(1) }
+    val loadArchiveProtectionRef = remember { arrayOfNulls<(Any) -> Unit>(1) }
 
     // メンバー本体を取り直し、版照合に使う対象を最新化する。失敗は握りつぶさず、
     // 未確認のまま確定できない状態にする（必須20）。
-    fun refreshArchiveTarget() {
+    fun refreshArchiveTarget(session: Any) {
+        if (!archiveVerification.owns(session)) return
         val target = member ?: return
         archiveTargetVerified = false
         archiveMemberError = null
         // 停止完了が未確認の間は本体を取得しても確定に使えない（必須20）。
-        if (!archiveVerification.mayFetchMemberVersion()) {
+        val fetchToken = archiveVerification.beginCheckedMemberRead(session)
+        if (fetchToken == null) {
             archiveMemberError = "停止の完了をまだ確認できていません。" +
                 "対象ジョブが作業中でなくなってから、メンバー本体を再取得してください。"
             // 停止完了は保護ジョブの再取得でしか確認できないため、そちらを
             // 取り直す。成功すれば継続で本体取得まで進む（必須20・27）。
-            loadArchiveProtectionRef[0]?.invoke()
+            loadArchiveProtectionRef[0]?.invoke(session)
             return
         }
-        val fetchToken = archiveVerification.beginMemberFetch()
-        holder.loadMember(target.id) { result ->
-            // 前回の確認操作で開始した本体取得の旧応答は、今回の確認を完了
-            // させない。ダイアログを閉じた時点で失効させてある（必須29）。
-            if (!archiveVerification.isMemberFetchCurrent(fetchToken)) return@loadMember
+        holder.loadMember(target.id, stillWanted = {
+            archiveVerification.acceptsMember(session, fetchToken)
+        }) { result ->
+            // The Holder checked the same session and read token before updating the row.
+            if (!archiveVerification.acceptsMember(session, fetchToken)) return@loadMember
             when (result) {
                 is ApiResult.Ok -> {
-                    // 取得中に新しい停止要求を受け付けていたら、その版は
-                    // 停止完了前の版なので確定に使わない（必須20）。
-                    if (!archiveVerification.mayFetchMemberVersion()) {
-                        archiveTargetVerified = false
-                        archiveMemberError = "停止の完了をまだ確認できていません。" +
-                            "対象ジョブが作業中でなくなってから、メンバー本体を再取得してください。"
-                        loadArchiveProtectionRef[0]?.invoke()
-                        return@loadMember
-                    }
                     archiveTarget = result.value
                     archiveTargetVerified = true
                     archiveMemberError = null
@@ -1100,9 +1167,10 @@ private fun MemberEditor(
         }
     }
 
-    fun loadArchiveProtection() {
+    fun loadArchiveProtection(session: Any) {
+        if (!archiveVerification.owns(session)) return
         val target = member ?: return
-        val token = archiveProtectionGate.begin()
+        val token = archiveVerification.beginProtectionRead(session) ?: return
         archiveProtection = null
         archiveProtectionError = null
         archiveProtectionLoading = true
@@ -1110,7 +1178,7 @@ private fun MemberEditor(
             // 現在の確認操作に対する取得結果だけを反映する。失効した取得でも、
             // 本体取得が必要な状態（archiveVerification）は残るため、後続の
             // 取得の成功時に継続する（必須27）。
-            if (!archiveProtectionGate.isCurrent(token)) return@cb
+            if (!archiveVerification.acceptsProtection(session, token)) return@cb
             archiveProtectionLoading = false
             when (result) {
                 is ApiResult.Ok -> {
@@ -1119,7 +1187,7 @@ private fun MemberEditor(
                     // 本体を取得する。停止がまだ完了していない間は本体の版を
                     // 確定に使わない（必須20）。
                     if (archiveVerification.onProtectionLoaded(result.value)) {
-                        refreshArchiveTargetRef[0]?.invoke()
+                        refreshArchiveTargetRef[0]?.invoke(session)
                     } else if (archiveVerification.pendingStopJobIds.isNotEmpty()) {
                         archiveMemberError = "停止の完了をまだ確認できていません。" +
                             "対象ジョブが作業中でなくなってから、メンバー本体を再取得してください。"
@@ -1135,26 +1203,17 @@ private fun MemberEditor(
         }
     }
 
-    refreshArchiveTargetRef[0] = { refreshArchiveTarget() }
-    loadArchiveProtectionRef[0] = { loadArchiveProtection() }
+    refreshArchiveTargetRef[0] = { refreshArchiveTarget(it) }
+    loadArchiveProtectionRef[0] = { loadArchiveProtection(it) }
 
-    fun cancelArchiveProtectionJob(job: ProtectionJobDto) {
-        if (job.id in archiveCancellingJobs || saving) return
-        archiveCancellingJobs = archiveCancellingJobs + job.id
+    fun cancelArchiveProtectionJob(session: Any, job: ProtectionJobDto) {
+        if (saving || state.expired || !archiveVerification.beginCancel(session, job.id)) return
         archiveJobErrors = archiveJobErrors - job.id
         holder.cancelProtectionJob(job) { outcome ->
-            archiveCancellingJobs = archiveCancellingJobs - job.id
+            archiveVerification.finishCancel(job.id, outcome)
+            if (!archiveVerification.owns(session)) return@cancelProtectionJob
             when (outcome) {
-                is JobCancelOutcome.Sent -> {
-                    // 停止要求の受付と停止完了は別。受付直後の本体GETは停止完了前の
-                    // 版を返し得るため、先に保護ジョブ確認を取り直し、対象ジョブが
-                    // 作業中でなくなった（停止完了）ことを確認した後にメンバー本体を
-                    // 取り直す。本体確認が終わるまでは未確認として確定させない（必須20）。
-                    archiveTargetVerified = false
-                    archiveMemberError = null
-                    archiveVerification.onStopSent(job.id)
-                    loadArchiveProtection()
-                }
+                is JobCancelOutcome.Sent -> Unit // finishCancel forwards the fact to the active owner.
                 is JobCancelOutcome.StatusChanged -> {
                     archiveJobErrors = archiveJobErrors + (job.id to
                         "ジョブの状態が変わりました。送信していません")
@@ -1164,12 +1223,6 @@ private fun MemberEditor(
                         archiveNotices,
                         cancelNotSentMessage(job.title, outcome.freshStatus),
                     )
-                    // ジョブが通常完了していた場合、稼働秒数加算でメンバー
-                    // 本体の版が進んでいる。確認済み状態を解除し、保護ジョブ
-                    // 再取得の成功後の継続で本体も取り直す（必須31）。
-                    archiveTargetVerified = false
-                    archiveVerification.onJobStatusChanged()
-                    loadArchiveProtection()
                 }
                 is JobCancelOutcome.PreflightFailed -> {
                     archiveJobErrors = archiveJobErrors + (job.id to
@@ -1182,24 +1235,38 @@ private fun MemberEditor(
                         "取消・停止の成否を確認できませんでした。${settingsErrorMessage(outcome.error)}"
                     }
                     archiveJobErrors = archiveJobErrors + (job.id to message)
+                    if (outcome.statusChangedOnPost) {
+                        archiveNotices = appendArchiveNotice(archiveNotices, "${job.title}：$message")
+                    }
                 }
             }
         }
     }
 
-    LaunchedEffect(confirmArchive, member?.id, member?.isArchived) {
-        if (!confirmArchive) {
-            // 閉じた時点で進行中の取得を失効させる。本体GETも対象に含める：
-            // 前回の本体GETの旧応答が、開き直した今回の版確認を完了させて
-            // しまわないようにする（必須29）。
-            archiveProtectionGate.invalidate()
-            archiveVerification.invalidateMemberFetches()
-        } else if (member != null && !member.isArchived) {
-            // 開いた時点の版のまま確定しないよう、本体も取り直す（必須20）。
-            // 保護ジョブ確認の成功後に本体取得へ継続する（必須27）。
-            archiveVerification.requireMemberRefresh()
-            loadArchiveProtection()
+    fun openArchiveConfirmation() {
+        val session = Any()
+        archiveSession = session
+        archiveProtection = null
+        archiveMemberError = null
+        archiveTargetVerified = false
+        archiveVerification.openConfirmation(session) {
+            archiveTargetVerified = false
+            archiveMemberError = null
+            if (member != null && !member.isArchived) loadArchiveProtection(session)
         }
+        confirmArchive = true
+        if (member != null && !member.isArchived) loadArchiveProtection(session)
+    }
+
+    fun closeArchiveConfirmation() {
+        archiveSession?.let { archiveVerification.closeConfirmation(it) }
+        archiveSession = null
+        confirmArchive = false
+    }
+
+    // Also detach the owner when navigation removes the entire editor.
+    DisposableEffect(archiveVerification) {
+        onDispose { archiveSession?.let { archiveVerification.closeConfirmation(it) } }
     }
 
     var showRoleDialog by remember { mutableStateOf(false) }
@@ -2200,13 +2267,13 @@ private fun MemberEditor(
                     if (member.isArchived) {
                         SecondaryPillButton(
                             label = "復帰する",
-                            onClick = { confirmArchive = true },
+                            onClick = { openArchiveConfirmation() },
                             enabled = !saving && !state.writeUncertain,
                         )
                     } else {
                         DestructivePillButton(
                             label = "非表示にする",
-                            onClick = { confirmArchive = true },
+                            onClick = { openArchiveConfirmation() },
                             enabled = !saving && !state.writeUncertain,
                         )
                     }
@@ -2387,8 +2454,16 @@ private fun MemberEditor(
         // The dialog names the member actually being operated on: the saved
         // member, not whatever is currently typed into the name field.
         val targetName = archiveConfirmTargetName(archiveTarget, member)
+        val session = archiveSession
+        fun canSubmit(): Boolean = session != null && archiveVerification.owns(session) &&
+            !saving && canConfirmMemberArchive(
+                restoring = restoring,
+                protectionLoaded = archiveProtection != null,
+                targetVerified = archiveTargetVerified && !archiveVerification.needsMemberRefresh,
+                cancelling = archiveVerification.cancellingJobIds.isNotEmpty(),
+            )
         AlertDialog(
-            onDismissRequest = { if (!saving) confirmArchive = false },
+            onDismissRequest = { if (!saving) closeArchiveConfirmation() },
             title = {
                 Text(if (restoring) "メンバーを復帰しますか？" else "メンバーを非表示にしますか？")
             },
@@ -2424,7 +2499,7 @@ private fun MemberEditor(
                             )
                             SecondaryPillButton(
                                 label = "メンバー本体を再取得",
-                                onClick = { refreshArchiveTarget() },
+                                onClick = { session?.let { refreshArchiveTarget(it) } },
                                 enabled = !saving,
                             )
                         }
@@ -2460,7 +2535,7 @@ private fun MemberEditor(
                                 SecondaryPillButton(
                                     label = "再取得",
                                     // 成功時は tracker の継続で本体取得まで進む（必須27）。
-                                    onClick = { loadArchiveProtection() },
+                                    onClick = { session?.let { loadArchiveProtection(it) } },
                                     enabled = !saving,
                                 )
                             }
@@ -2481,10 +2556,10 @@ private fun MemberEditor(
                                     protection.jobs.forEach { job ->
                                         MemberProtectionJobRow(
                                             job = job,
-                                            cancelling = job.id in archiveCancellingJobs,
+                                            cancelling = job.id in archiveVerification.cancellingJobIds,
                                             error = archiveJobErrors[job.id],
                                             actionsEnabled = !saving,
-                                            onCancel = { cancelArchiveProtectionJob(job) },
+                                            onCancel = { session?.let { cancelArchiveProtectionJob(it, job) } },
                                         )
                                     }
                                 }
@@ -2500,14 +2575,13 @@ private fun MemberEditor(
                     // 個別取消の処理中も確定しない（結果が見えなくなるため）。
                     // さらに、メンバー本体の版確認が済むまでは古い版で確定
                     // させない（必須20）。
-                    enabled = !saving && canConfirmMemberArchive(
-                        restoring = restoring,
-                        protectionLoaded = archiveProtection != null,
-                        targetVerified = archiveTargetVerified,
-                        cancelling = archiveCancellingJobs.isNotEmpty(),
-                    ),
-                    onClick = {
-                        confirmArchive = false
+                    enabled = canSubmit(),
+                    onClick = submitArchive@{
+                        if (!canSubmit()) return@submitArchive
+                        closeArchiveConfirmation()
+                        // A conflict read-back may update this editor while closed,
+                        // but must not outrank a subsequently reopened confirmation.
+                        val submittedVersion = archiveVerification.beginMemberFetch()
                         val target = archiveTarget ?: member
                         holder.setArchived(target, archived = !restoring) { result ->
                             when (result) {
@@ -2527,7 +2601,10 @@ private fun MemberEditor(
                                                 "入力中の内容（下書き）は保持しています。最新の状態で再度お試しください",
                                         )
                                         archiveTargetVerified = false
-                                        holder.loadMember(target.id) { latest ->
+                                        if (!archiveVerification.isMemberFetchCurrent(submittedVersion)) return@setArchived
+                                        holder.loadMember(target.id, stillWanted = {
+                                            archiveVerification.isMemberFetchCurrent(submittedVersion)
+                                        }) { latest ->
                                             when (latest) {
                                                 is ApiResult.Ok -> {
                                                     archiveTarget = latest.value
@@ -2559,7 +2636,7 @@ private fun MemberEditor(
             dismissButton = {
                 TextButton(
                     enabled = !saving,
-                    onClick = { confirmArchive = false },
+                    onClick = { closeArchiveConfirmation() },
                 ) {
                     Text("キャンセル")
                 }

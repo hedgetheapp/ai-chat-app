@@ -151,7 +151,19 @@ internal sealed interface JobCancelOutcome {
     data class PreflightFailed(val error: ApiResult.Err) : JobCancelOutcome
 
     /** 取消 POST 自体が失敗した（成否不明を含む）。 */
-    data class Failed(val error: ApiResult.Err) : JobCancelOutcome
+    data class Failed(val error: ApiResult.Err) : JobCancelOutcome {
+        // A POST rejection is not the preflight/no-send case.
+        val statusChangedOnPost: Boolean get() {
+            if (error.status != 409) return false
+            val raw = error.rawBody ?: return false
+            val obj = try {
+                Json.parseToJsonElement(raw) as? JsonObject
+            } catch (_: SerializationException) {
+                null
+            }
+            return obj?.get("error").wireString() == "status_changed"
+        }
+    }
 }
 
 internal fun jobStatusLabel(status: String): String = when (status) {
