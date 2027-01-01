@@ -1,8 +1,22 @@
 import { generateUuidV7 } from "@ai-chat-app/shared";
 import { Check, Clock, Hourglass, Zap } from "lucide-react";
-import { type ReactNode, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import {
+  type ReactNode,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { approveJobApi, ConversationApiError, retryBoardTurn } from "../conversation/api";
 import { fetchBoard, fetchJobDetail } from "./api";
+import { isCaseRevision } from "./case-evidence-api";
+import {
+  CaseEvidenceCard,
+  type RecoveryEvents,
+  type RecoveryNotice,
+  sameRow,
+} from "./case-evidence-card";
 import { useGoToConversation } from "./landing";
 import { useOpenJobDetail } from "./open-job-detail";
 import { CancelControl, CompactClock } from "./parts";
@@ -202,18 +216,26 @@ function Row({
   c,
   all,
   stale,
+  displayed,
   store,
   onSuccess,
   received,
   actions,
+  refresh,
+  recovery,
+  recoveryEvents,
 }: {
   c: SectionCard;
   all: boolean;
   stale: boolean;
+  displayed: boolean;
   store: BoardStore;
   onSuccess: () => void;
   received: number;
   actions: BoardActions;
+  refresh: () => void;
+  recovery: RecoveryNotice | null;
+  recoveryEvents: RecoveryEvents;
 }) {
   const open = useOpenJobDetail(),
     go = useGoToConversation(),
@@ -342,7 +364,7 @@ function Row({
         ...(c.card_type === "job" ? { jobId: c.card_key, statusLabel: c.status_label } : {}),
       });
   };
-  return (
+  const legacy = (
     <article
       className="u32-card"
       data-card={c.card_key}
@@ -355,7 +377,9 @@ function Row({
             ? "判断待ち"
             : c.section === "completed"
               ? c.status_label
-              : labels[c.section]}
+              : c.section === "working" && (c.card_type === "case" || live)
+                ? "実行中"
+                : labels[c.section]}
         </b>
         {all && (
           <span className="u32-project">
@@ -368,6 +392,9 @@ function Row({
             {waitLabel[w]}
           </span>
         )}
+        {c.section === "working" && c.member_name && (
+          <span className="w13-owner">{c.member_name}</span>
+        )}
       </div>
       <h4>{c.title}</h4>
       <p className="u32-condition" title={condition}>
@@ -376,7 +403,7 @@ function Row({
       </p>
       <div className="u32-foot">
         <small>
-          {c.member_name ?? "担当未設定"} ·{" "}
+          {c.section !== "working" || !c.member_name ? (c.member_name ?? "担当未設定") + " · " : ""}
           {seatLive
             ? "作業中"
             : c.section === "stopped"
@@ -424,7 +451,7 @@ function Row({
               <button type="button" disabled={!c.conversation_id} onClick={visit}>
                 会話
               </button>
-              {!held && (
+              {!held && c.card_type !== "case" && (
                 <QuickApproval
                   actions={actions}
                   previous={previous}
@@ -520,6 +547,47 @@ function Row({
       )}
     </article>
   );
+  if (c.card_type !== "case" || !c.case_info || !isCaseRevision(c.case_info.revision))
+    return legacy;
+  return (
+    <CaseEvidenceCard
+      key={JSON.stringify([
+        all,
+        store.project,
+        c.card_key,
+        c.case_info.revision,
+        c.section,
+        c.status,
+        c.case_info.waiting_on,
+      ])}
+      card={c}
+      scope={all ? "@all" : store.project}
+      stale={stale}
+      displayed={displayed}
+      refresh={refresh}
+      recovery={recovery}
+      recoveryEvents={recoveryEvents}
+      source={
+        <div className="u32-actions">
+          {c.conversation_id && (
+            <button type="button" onClick={visit}>
+              元の会話を開く
+            </button>
+          )}
+          {c.case_info.job_id && (
+            <button
+              type="button"
+              onClick={(e) => open(c.case_info!.job_id!, "参照元ジョブ", e.currentTarget)}
+            >
+              参照元ジョブ
+            </button>
+          )}
+        </div>
+      }
+    >
+      {legacy}
+    </CaseEvidenceCard>
+  );
 }
 
 export function CaseBoard({
@@ -549,6 +617,45 @@ export function CaseBoard({
     [toast, say] = useState("");
   const actions = store.caseActions;
   const [hiding, hide] = useState<string | null>(null);
+  const currentOperation = useRef<symbol | null>(null);
+  const [recovery, setRecovery] = useState<RecoveryNotice | null>(null);
+  const [proof, setProof] = useState<{ notice: RecoveryNotice; row: SectionCard } | null>(null);
+  const clearRecovery = useCallback(() => {
+    currentOperation.current = null;
+    setRecovery(null);
+    setProof(null);
+  }, []);
+  const beginRecovery = useCallback((operation: symbol) => {
+    currentOperation.current = operation;
+    setRecovery(null);
+    setProof(null);
+    say("");
+  }, []);
+  const waitRecovery = useCallback((notice: RecoveryNotice) => {
+    if (currentOperation.current !== notice.operation) return;
+    setRecovery(notice);
+    setProof(null);
+  }, []);
+  const reportRecovery = useCallback((notice: RecoveryNotice, row: SectionCard) => {
+    if (currentOperation.current !== notice.operation) return;
+    const report = { notice, row };
+    setProof(report);
+    return () => setProof((current) => (current === report ? null : current));
+  }, []);
+  const finishRecovery = useCallback(
+    (operation: symbol, message: string) => {
+      if (currentOperation.current !== operation) return;
+      clearRecovery();
+      say(message);
+    },
+    [clearRecovery],
+  );
+  const recoveryEvents = {
+    begin: beginRecovery,
+    pending: waitRecovery,
+    displayed: reportRecovery,
+    finish: finishRecovery,
+  };
   // biome-ignore lint/correctness/useExhaustiveDependencies: both the project head and an explicit refresh invalidate this board read.
   useEffect(() => {
     if (!all || !visible) return;
@@ -567,6 +674,10 @@ export function CaseBoard({
     return () => ctrl.abort();
   }, [all, visible, project.generated_at, tick]);
   function reset() {
+    // Scope/filter changes invalidate outstanding UI notifications, even if
+    // the previous Row's asynchronous work settles after this event.
+    clearRecovery();
+    say("");
     select(null);
     owner(false);
     setFold(null);
@@ -587,11 +698,29 @@ export function CaseBoard({
   const show = (c: SectionCard) => (!filter || c.member_id === filter) && (!self || mine(c));
   const active = flat.some((c) => show(c) && c.section !== "completed"),
     expanded = fold ?? !active;
+  const completionHistory = (list: SectionCard[]) =>
+    history && data
+      ? list.filter((c) => Date.parse(c.updated_at) < Date.parse(data.generated_at) - 7 * 86400000)
+      : list;
+  const visibleCases = flat.filter((c) => show(c) && c.section !== "completed");
+  if (expanded) {
+    const completed = flat.filter((c) => show(c) && c.section === "completed");
+    visibleCases.push(...completionHistory(completed).slice(0, limit));
+  }
+  // Check the actual current render as well as the child's post-commit proof:
+  // a hidden/removed row or a failed board refresh is not an updated display.
+  const recovered =
+    recovery &&
+    proof &&
+    proof.notice === recovery &&
+    visible &&
+    !locked &&
+    visibleCases.some((c) => sameRow(c, proof.row));
   const selected = data?.columns.find((c) => c.member_id === filter);
-  const refresh = () => {
+  const refresh = useCallback(() => {
     bump((n) => n + 1);
     void store.refresh();
-  };
+  }, [store]);
   return (
     <section data-testid="s14-board" className="u32">
       <nav className="u32-scope" aria-label="表示範囲">
@@ -661,12 +790,7 @@ export function CaseBoard({
             const list = cards.filter(show),
               done = section === "completed";
             const local = section === "working" ? pendingRows(filter, self, all) : null;
-            const completedSet =
-              done && history
-                ? list.filter(
-                    (c) => Date.parse(c.updated_at) < Date.parse(data.generated_at) - 7 * 86400000,
-                  )
-                : list;
+            const completedSet = done ? completionHistory(list) : list;
             const render = (c: SectionCard) => (
               <div
                 className="u32-slot"
@@ -682,9 +806,15 @@ export function CaseBoard({
                   all={all}
                   actions={actions}
                   store={store}
-                  stale={locked}
+                  stale={locked || !visible}
+                  displayed={visible && (!done || expanded)}
+                  refresh={refresh}
+                  recovery={recovery?.caseId === c.card_key ? recovery : null}
+                  recoveryEvents={recoveryEvents}
                   received={Date.parse(data.generated_at)}
                   onSuccess={() => {
+                    // Legacy job completion has its own authority and notice;
+                    // it cannot cancel a case decision's recovery ownership.
                     say("承認しました（会話に記録）");
                     hide(snapshotOf(c));
                     refresh();
@@ -751,7 +881,21 @@ export function CaseBoard({
         </>
       )}
       <div role="status" className="u32-toast">
-        {toast}
+        {toast && <div>{toast}</div>}
+        {recovery && (
+          <div>
+            {recovered ? (
+              "最新の状態に更新しました"
+            ) : (
+              <>
+                <span>表示は未更新です。</span>
+                <button className="w13-recovery-retry" type="button" onClick={refresh}>
+                  ボードを再取得
+                </button>
+              </>
+            )}
+          </div>
+        )}
       </div>
     </section>
   );
