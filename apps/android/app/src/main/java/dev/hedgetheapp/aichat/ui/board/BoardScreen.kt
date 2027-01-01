@@ -49,10 +49,15 @@ fun BoardScreen(services: AppServices, projectId: String, onAuthExpired: () -> U
         var member by rememberSaveable { mutableStateOf<String?>(null) }
         LaunchedEffect(holder) { holder.refresh() }
         val current = state.columns.find { it.member_id == member }
+        LaunchedEffect(cases, current?.member_id, caseState.busy) {
+            cases.filter(caseState.projectFilter != null, current?.member_id)
+        }
+        val caseRows = caseState.visibleRows
         val visible = if (current == null) state.columns else listOf(current)
         val ids = visible.map { it.member_id }.toSet()
         val lanes = state.lanes.filterKeys { it.member in ids }
-        val busy = lanes.any { (lane, data) -> lane.group != "completed" && (data.cards.isNotEmpty() || data.more) }
+        val busy = caseRows.any { it.section != "completed" } ||
+            lanes.any { (lane, data) -> lane.group != "completed" && (data.cards.isNotEmpty() || data.more) }
         var expanded by rememberSaveable(current?.member_id, busy) { mutableStateOf(!busy) }
         var limit by rememberSaveable(current?.member_id) { mutableIntStateOf(20) }
         val navigation: (String) -> Unit = { id ->
@@ -69,9 +74,16 @@ fun BoardScreen(services: AppServices, projectId: String, onAuthExpired: () -> U
                 Box(Modifier.weight(1f)) {
                     Row(Modifier.fillMaxWidth().horizontalScroll(filters),
                         horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        FilterPill("全員", current == null) { member = null }
+                        FilterPill("全員", current == null) {
+                            if (!caseState.busy) { member = null; cases.filter(caseState.projectFilter != null, null) }
+                        }
                         state.columns.forEach { c ->
-                            FilterPill(c.name, current?.member_id == c.member_id) { member = c.member_id }
+                            FilterPill(c.name, current?.member_id == c.member_id) {
+                                if (!caseState.busy) {
+                                    member = c.member_id
+                                    cases.filter(caseState.projectFilter != null, c.member_id)
+                                }
+                            }
                         }
                     }
                     if (filters.canScrollForward) {
@@ -84,6 +96,15 @@ fun BoardScreen(services: AppServices, projectId: String, onAuthExpired: () -> U
                 IconButton(onClick = { holder.refresh(); cases.refresh() }, enabled = mayRefresh) {
                     Icon(imageVector = LucideIcons.RefreshCw, contentDescription = "ボードを再取得",
                         modifier = Modifier.size(22.dp))
+                }
+            }
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text("案件", style = MaterialTheme.typography.labelMedium)
+                FilterPill("すべて", caseState.projectFilter == null) {
+                    cases.filter(false, current?.member_id)
+                }
+                FilterPill("このPJ", caseState.projectFilter != null) {
+                    cases.filter(true, current?.member_id)
                 }
             }
             if (current != null) {
@@ -110,31 +131,38 @@ fun BoardScreen(services: AppServices, projectId: String, onAuthExpired: () -> U
                 Text(state.boardError.orEmpty(), color = ChatColor.StateFailedForeground)
                 BoardPill("再試行", enabled = mayRefresh, action = holder::refresh)
             }
-            if (state.boardLoading) LinearProgressIndicator(Modifier.fillMaxWidth())
+            if (state.boardLoading || caseState.loading) LinearProgressIndicator(Modifier.fillMaxWidth())
             if (caseState.selected == null) caseState.notice?.let { Text(it) }
-            if (state.loaded && !state.boardLoading && !caseState.stale && caseState.rows.none { current == null || it.member == current.member_id } && lanes.values.none { it.cards.isNotEmpty() || it.more || it.error != null })
+            if (state.loaded && !state.boardLoading && !caseState.stale && caseRows.isEmpty() && lanes.values.none { it.cards.isNotEmpty() || it.more || it.error != null })
                 Text("表示するカードはありません")
             LazyColumn(Modifier.fillMaxWidth().weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                caseState.rows.filter { current == null || it.member == current.member_id }.forEach { row ->
-                    item(key = "factory-case:" + row.id) {
-                        LaunchedEffect(row, caseState.epoch, caseState.stale, caseState.busy) {
-                            if (row.needsDecision) cases.load(row.id)
-                        }
-                        FactoryCaseCard(row, caseState, cases)
-                    }
-                }
                 sections.forEach { (section, groups) ->
                     val targets = groups.flatMap { g -> visible.map { Lane(it.member_id, g) } }
                     val data = targets.mapNotNull { k -> lanes[k]?.let { k to it } }
                     val cards = data.flatMap { it.second.cards }.distinctBy { it.card_key }
+                    val sectionCases = caseRows.filter { row ->
+                        when (row.section) {
+                            "completed" -> section == "完了"
+                            "working" -> section == "実行中"
+                            else -> section == "確認"
+                        }
+                    }
                     val completed = section == "完了"
-                    if (cards.isNotEmpty() || data.any { it.second.more || it.second.error != null }) {
+                    if (cards.isNotEmpty() || sectionCases.isNotEmpty() || data.any { it.second.more || it.second.error != null }) {
                         item(key = "heading:" + section) {
                             if (completed) CompletedHeading(expanded) { expanded = !expanded }
                             else Text(section, modifier = Modifier.semantics { heading() },
                                 style = MaterialTheme.typography.titleMedium, color = ChatColor.Foreground)
                         }
                         if (!completed || expanded) {
+                            sectionCases.forEach { row ->
+                                item(key = "factory-case:" + row.id) {
+                                    LaunchedEffect(row, caseState.epoch, caseState.stale, caseState.busy, caseState.loading) {
+                                        if (row.needsDecision) cases.load(row.id)
+                                    }
+                                    FactoryCaseCard(row, caseState, cases)
+                                }
+                            }
                             val sorted = if (!completed) cards else cards.sortedByDescending {
                                 runCatching { Instant.parse(it.ended_at ?: it.updated_at) }.getOrNull()
                             }
@@ -172,7 +200,7 @@ fun BoardScreen(services: AppServices, projectId: String, onAuthExpired: () -> U
             enter = androidx.compose.animation.slideInHorizontally { it },
             exit = androidx.compose.animation.slideOutHorizontally { it },
         ) {
-            caseState.rows.find { it.id == caseState.selected }?.let { row ->
+            caseState.visibleRows.find { it.id == caseState.selected }?.let { row ->
                 FactoryEvidenceSheet(row, caseState, cases)
             }
         }

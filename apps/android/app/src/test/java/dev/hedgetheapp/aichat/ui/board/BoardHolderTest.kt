@@ -8,67 +8,340 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import dev.hedgetheapp.aichat.core.network.ApiResult
 import dev.hedgetheapp.aichat.core.network.HttpKind
+import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.*
 import org.junit.Assert.*
 import org.junit.Test
 
 class BoardHolderTest {
+    private data class WireCase(val id: String = "case-a", val project: String? = null,
+        val member: String? = null, val revision: Long = 2, val state: String = "awaiting_action",
+        val waiting: String = "self") {
+        val section get() = if (state == "cancelled") "completed" else state
+        fun json() = buildJsonObject {
+            put("card_type", "case"); put("card_key", id); put("title", "Example " + id)
+            put("project_id", project?.let { JsonPrimitive(it) } ?: JsonNull)
+            put("member_id", member?.let { JsonPrimitive(it) } ?: JsonNull)
+            put("status", state); put("status_label", state); put("section", section)
+            put("case_info", buildJsonObject {
+                put("waiting_on", waiting); put("revision", revision)
+                put("condition_kind", "event"); put("condition_text", "Example")
+                put("job_id", JsonNull)
+            })
+        }
+    }
+    private companion object {
+        fun boardDto(rows: List<WireCase>, project: String? = null) = buildJsonObject {
+            put("project", buildJsonObject { put("id", project ?: "@all"); put("name", "Example"); put("status", "active") })
+            put("sections", buildJsonArray {
+                for (key in listOf("awaiting_action", "failed", "stopped", "review", "working", "completed")) {
+                    add(buildJsonObject {
+                        put("section", key)
+                        put("cards", JsonArray(rows.filter { it.section == key && (project == null || it.project == project) }.map { it.json() }))
+                    })
+                }
+            })
+        }
+        fun evidenceDto(case: String = "case-a", id: String = "e", head: Char = 'a', round: Long = 1,
+            verdict: String = "PASS", summary: String = "Example", stamp: String = "2026-01-01T00:00:00Z") =
+            buildJsonObject {
+                put("id", id); put("case_id", case); put("task_id", "task-example"); put("pr_number", JsonNull)
+                put("head_sha", head.toString().repeat(40)); put("round", round)
+                put("verdict", verdict); put("ci_status", "green")
+                put("summary_lines", buildJsonArray { add(JsonPrimitive(summary)) })
+                put("decision_options", buildJsonArray {
+                    for (label in listOf("Approve", "Reject")) add(buildJsonObject {
+                        put("label", label); put("description", "Example")
+                    })
+                })
+                put("evidence_ref", JsonNull); put("created_at", stamp); put("updated_at", stamp)
+            }
+        fun envelope(revision: Long, vararg evidence: JsonObject) = buildJsonObject {
+            put("revision", revision); put("evidences", JsonArray(evidence.toList()))
+        }
+        fun receipt(id: String, decision: Decision, revision: Long) = buildJsonObject {
+            put("id", id); put("state", decision.resultState); put("revision", revision)
+        }
+        fun <T> ok(r: ApiResult<T>): T = (r as ApiResult.Ok<T>).value
+    }
+
     private class CaseFixture {
-        var row = FactoryCase("case-a", "Example", "m", "awaiting_action", "判断待ち", 2, "self")
-        var evidence = Evidence("e", "case-a", "t", null, "a".repeat(40), 1, "PASS", "green",
-            listOf("Example"), null, java.time.Instant.EPOCH)
-        val writes = mutableListOf<Pair<Decision, Long>>()
-        var reads = 0
-        var reply: suspend () -> ApiResult<*> = {
-            row = row.copy(status = "completed", revision = 3)
-            ApiResult.Ok(Unit, 200)
+        var serverRows = listOf(WireCase())
+        val evidence = mutableMapOf<String, JsonElement>("case-a" to envelope(2, evidenceDto()))
+        val writes = mutableListOf<Triple<String, Decision, Long>>()
+        val gets = mutableListOf<String>()
+        var boardFailure: ApiResult.Err? = null
+        var evidenceFailure: ApiResult.Err? = null
+        var reply: suspend (String, Decision, Long) -> ApiResult<JsonElement> = { id, d, rev -> applied(id, d, rev) }
+        fun advance(rev: Long, state: String = "awaiting_action") {
+            serverRows = serverRows.map { if (it.id == "case-a") it.copy(revision = rev, state = state) else it }
+            evidence["case-a"] = envelope(rev, evidenceDto(round = rev, summary = "Version " + rev))
         }
-        private val io = CaseIo(
-            { project -> check(project == "project"); ApiResult.Ok(listOf(row), 200) },
-            { id -> check(id == row.id); reads++; ApiResult.Ok(evidence, 200) },
-            { target, d -> writes.add(d to target.revision); reply() },
+        fun applied(id: String, d: Decision, rev: Long): ApiResult<JsonElement> {
+            serverRows = serverRows.map { if (it.id == id) it.copy(state = d.resultState, revision = rev + 1) else it }
+            val pack = requireNotNull(evidence[id]).jsonObject.getValue("evidences")
+            evidence[id] = buildJsonObject { put("revision", rev + 1); put("evidences", pack) }
+            return ApiResult.Ok(receipt(id, d, rev + 1), 200)
+        }
+        val api = CaseEvidenceApi(
+            get = { path ->
+                gets.add(path)
+                when {
+                    path == "/api/v1/board" -> boardFailure ?: ApiResult.Ok(boardDto(serverRows), 200)
+                    path == "/api/v1/projects/project/board" -> ApiResult.Ok(boardDto(serverRows, "project"), 200)
+                    path.startsWith("/api/v1/cases/") && path.endsWith("/evidences") -> {
+                        val id = path.removePrefix("/api/v1/cases/").removeSuffix("/evidences")
+                        evidenceFailure ?: ApiResult.Ok(requireNotNull(evidence[id]), 200)
+                    }
+                    else -> error("unexpected GET " + path)
+                }
+            },
+            post = { path, body ->
+                check(path.startsWith("/api/v1/cases/") && path.endsWith("/decide"))
+                val id = path.removePrefix("/api/v1/cases/").removeSuffix("/decide")
+                val input = requireNotNull(body).jsonObject
+                check(input.keys == setOf("decision", "revision"))
+                val d = Decision.values().single { it.wire == input.getValue("decision").jsonPrimitive.content }
+                val rev = input.getValue("revision").jsonPrimitive.long
+                writes.add(Triple(id, d, rev)); reply(id, d, rev)
+            },
         )
-        val h = CaseBoardHolder(io, "project", CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)) {
+        val h = CaseBoardHolder(CaseIo(api), "project", CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)) {
             error("unexpected auth")
-        }.also { it.refresh(); it.load(row.id) }
-    }
-    @Test fun caseCardSendsApproveOnceAtDisplayedRevision() {
-        val f = CaseFixture()
-        val started = f.row
-        val response = CompletableDeferred<Unit>()
-        f.reply = { response.await(); f.row = started.copy(status = "completed", revision = 3); ApiResult.Ok(Unit, 200) }
-        f.h.decide(started, Decision.Approve)
-        f.h.decide(started, Decision.Reject)
-        assertTrue(f.h.flow.value.busy)
-        assertEquals(started, f.h.flow.value.rows.single())
-        response.complete(Unit)
-        assertEquals(listOf(Decision.Approve to 2L), f.writes)
-        assertEquals("completed", f.h.flow.value.rows.single().status)
-        assertFalse(f.h.flow.value.ready(started))
-    }
-    @Test fun caseDetailRejectUsesSameDecisionPathAsCard() {
-        val f = CaseFixture()
-        f.h.show(f.row.id)
-        val s = f.h.flow.value
-        f.h.decide(s.rows.single { it.id == s.selected }, Decision.Reject)
-        assertEquals(listOf(Decision.Reject to 2L), f.writes)
-        assertEquals(2, f.reads)
-    }
-    @Test fun caseConflictRereadsRevisionAndEvidenceWithoutResubmission() {
-        val f = CaseFixture()
-        val old = f.row
-        f.reply = {
-            f.row = old.copy(revision = 4)
-            f.evidence = f.evidence.copy(round = 2, lines = listOf("Updated"))
-            ApiResult.Err(HttpKind.CONFLICT, 409, null)
         }
-        f.h.decide(old, Decision.Approve)
-        val s = f.h.flow.value
-        assertEquals(4L, s.rows.single().revision)
-        assertEquals(listOf("Updated"), s.packs[old.id]!!.lines)
-        assertEquals("最新の状態に更新しました", s.notice)
-        assertFalse(s.ready(old)); assertTrue(s.ready(f.row))
-        f.h.decide(old, Decision.Approve)
-        assertEquals(listOf(Decision.Approve to 2L), f.writes)
+        val s get() = h.flow.value
+        val row get() = s.rows.single { it.id == "case-a" }
+        fun start() { h.refresh(); h.load("case-a") }
+        fun decide(d: Decision) { val target = row; h.decide(target, s.confirmed(target), d) }
+    }
+
+    @Test fun factoryCaseAllRouteIncludesUnassignedAndProjectFilterDoesNot() = runBlocking {
+        val f = CaseFixture()
+        f.serverRows += listOf(WireCase("case-p", "project", "m"), WireCase("case-other", "other", "m"))
+        f.evidence["case-p"] = envelope(2, evidenceDto(case = "case-p"))
+        val global = ok(f.api.cases(null))
+        assertEquals(listOf("case-a", "case-p", "case-other"), global.map { it.id })
+        assertNull(global.first().project); assertNull(global.first().member)
+        assertEquals(listOf("case-p"), ok(f.api.cases("project")).map { it.id })
+        assertEquals(listOf("/api/v1/board", "/api/v1/projects/project/board"), f.gets)
+        f.start()
+        assertEquals(global, f.s.visibleRows)
+        f.h.filter(true, null)
+        assertEquals(listOf("case-p"), f.s.visibleRows.map { it.id })
+        f.h.show("case-a"); assertNull(f.s.selected)
+        f.decide(Decision.Approve); assertTrue(f.writes.isEmpty())
+        f.h.filter(false, "m"); assertEquals(listOf("case-p", "case-other"), f.s.visibleRows.map { it.id })
+        f.h.filter(true, "m"); assertEquals(listOf("case-p"), f.s.visibleRows.map { it.id })
+        f.h.filter(false, null)
+        f.h.show("case-a")
+        assertEquals("case-a", f.s.selected); assertTrue(f.s.ready(f.row))
+        f.decide(Decision.Approve)
+        assertEquals(listOf(Triple("case-a", Decision.Approve, 2L)), f.writes)
+        assertEquals("completed", f.row.status)
+    }
+
+    @Test fun caseParserRejectsWrongScopeOrIncompleteGlobalSections() = runBlocking {
+        val global = boardDto(listOf(WireCase(), WireCase("case-other", "other", null)))
+        val individualWithForeignRows = buildJsonObject {
+            put("project", buildJsonObject { put("id", "project") })
+            put("sections", global.getValue("sections"))
+        }
+        val incomplete = buildJsonObject {
+            put("project", global.getValue("project"))
+            put("sections", JsonArray(global.getValue("sections").jsonArray.take(1)))
+        }
+        val wrongScope = CaseEvidenceApi({ ApiResult.Ok(global, 200) }, { _, _ -> error("POST") })
+        assertTrue(wrongScope.cases("project") is ApiResult.Err)
+        val foreignRows = CaseEvidenceApi({ ApiResult.Ok(individualWithForeignRows, 200) }, { _, _ -> error("POST") })
+        assertTrue(foreignRows.cases("project") is ApiResult.Err)
+        val missing = CaseEvidenceApi({ ApiResult.Ok(incomplete, 200) }, { _, _ -> error("POST") })
+        assertTrue(missing.cases(null) is ApiResult.Err)
+    }
+
+    @Test fun caseCardSendsApproveOnceAtDisplayedRevision() {
+        val f = CaseFixture(); f.start()
+        val started = f.row; val shown = f.s.confirmed(started)
+        val response = CompletableDeferred<Unit>()
+        f.reply = { id, d, rev -> response.await(); f.applied(id, d, rev) }
+        f.h.decide(started, shown, Decision.Approve)
+        f.h.decide(started, shown, Decision.Reject)
+        assertTrue(f.s.busy); assertEquals(started, f.row)
+        response.complete(Unit)
+        assertEquals(listOf(Triple("case-a", Decision.Approve, 2L)), f.writes)
+        assertEquals("completed", f.row.status); assertEquals(3L, f.row.revision)
+        assertFalse(f.s.ready(started)); assertFalse(f.s.ready(f.row))
+        assertEquals(3L, f.s.confirmed(f.row)?.revision)
+    }
+
+    @Test fun caseDetailRejectUsesRealStoppedTransition() {
+        val f = CaseFixture(); f.start(); f.h.show(f.row.id)
+        assertEquals("case-a", f.s.selected)
+        f.decide(Decision.Reject)
+        assertEquals(listOf(Triple("case-a", Decision.Reject, 2L)), f.writes)
+        assertEquals("stopped", f.row.status); assertEquals("stopped", f.row.section)
+        assertEquals(3L, f.s.confirmed(f.row)?.revision); assertNotNull(f.s.confirmed(f.row)?.latest)
+        assertFalse(f.s.ready(f.row))
+    }
+
+    @Test fun caseEvidenceRevisionMismatchBothDirectionsFailsClosedThenRecovers() {
+        for ((boardRev, packRev) in listOf(2L to 3L, 3L to 2L)) {
+            val f = CaseFixture(); f.serverRows = listOf(WireCase(revision = boardRev))
+            f.evidence["case-a"] = envelope(packRev, evidenceDto(head = 'b'))
+            f.start()
+            assertFalse(f.s.ready(f.row)); assertNull(f.s.confirmed(f.row))
+            assertEquals(boardRev, f.row.revision) // never copy the evidence revision into the row
+            f.decide(Decision.Approve); assertTrue(f.writes.isEmpty())
+            assertTrue("case-a" in f.s.failed)
+            assertEquals(2, f.gets.count { it.endsWith("/evidences") }) // one bounded mismatch reread
+            f.h.show("case-a")
+            f.advance(minOf(boardRev, packRev))
+            f.h.refresh()
+            assertFalse(f.s.ready(f.row)) // an aligned but regressed pair is still older than an observed version
+            f.evidenceFailure = ApiResult.Err(HttpKind.UNKNOWN, 0, null)
+            f.h.refresh()
+            assertFalse(f.s.ready(f.row))
+            f.evidenceFailure = null
+            f.advance(4)
+            f.h.refresh()
+            assertTrue(f.s.ready(f.row))
+            assertEquals(4L, f.s.confirmed(f.row)?.revision)
+            f.decide(Decision.Approve)
+            assertEquals(listOf(Triple("case-a", Decision.Approve, 4L)), f.writes)
+        }
+    }
+
+    @Test fun caseEvidenceRejectsBareArrayMissingBadRevisionAndOtherCaseRows() = runBlocking {
+        val f = CaseFixture()
+        val row = evidenceDto()
+        val malformed = listOf(
+            JsonArray(listOf(row)),
+            buildJsonObject { put("evidences", JsonArray(listOf(row))) },
+            buildJsonObject { put("revision", "2"); put("evidences", JsonArray(listOf(row))) },
+            buildJsonObject { put("revision", 2.5); put("evidences", JsonArray(listOf(row))) },
+            envelope(0, row), envelope(-1, row), envelope(9_007_199_254_740_992L, row),
+            envelope(2, row, evidenceDto(case = "other")),
+        )
+        for (bad in malformed) {
+            f.evidence["case-a"] = bad
+            assertTrue(f.api.latest("case-a") is ApiResult.Err)
+            f.h.refresh(); f.h.load("case-a")
+            assertNull(f.s.confirmed(f.row))
+            f.decide(Decision.Approve); assertFalse(f.s.ready(f.row))
+        }
+        assertTrue(f.writes.isEmpty())
+        f.evidence["case-a"] = envelope(2, row)
+        f.h.refresh(); f.h.load("case-a")
+        assertTrue(f.s.ready(f.row))
+    }
+
+    @Test fun caseUsesServerFirstRowNotLocalTimestampOrIdSorting() {
+        val combinations = listOf(
+            evidenceDto(id = "z", head = 'b', round = 2, stamp = "2026-01-01T00:00:01Z"),
+            evidenceDto(id = "z", head = 'b', round = 2),
+            evidenceDto(id = "z", head = 'b', round = 1, stamp = "2026-01-01T00:00:01Z"),
+        )
+        for (older in combinations) {
+            val f = CaseFixture()
+            val first = evidenceDto(id = "a", head = 'c', round = 2, verdict = "DESIGN_NG", summary = "Server current")
+            f.evidence["case-a"] = envelope(2, first, older)
+            f.start()
+            val observation = requireNotNull(f.s.confirmed(f.row))
+            val pack = requireNotNull(observation.latest)
+            assertEquals("a", pack.id); assertEquals("c".repeat(40), pack.sha)
+            assertEquals(2L, pack.round); assertEquals("DESIGN_NG", pack.verdict)
+            assertEquals(listOf("Server current"), pack.lines); assertEquals(2L, observation.revision)
+            val wrong = observation.copy(revision = 1)
+            f.h.decide(f.row, wrong, Decision.Approve); assertTrue(f.writes.isEmpty())
+            val wrongHead = observation.copy(latest = pack.copy(sha = "b".repeat(40)))
+            f.h.decide(f.row, wrongHead, Decision.Approve); assertTrue(f.writes.isEmpty())
+            f.h.decide(f.row, observation, Decision.Reject)
+            assertEquals(listOf(Triple("case-a", Decision.Reject, 2L)), f.writes)
+        }
+    }
+
+    @Test fun caseUnknownSameVersionAllowsOnlyFreshExplicitDecisionWithoutAutoPost() {
+        val f = CaseFixture(); f.start()
+        f.reply = { _, _, _ -> ApiResult.Err(HttpKind.UNKNOWN, 0, null) }
+        f.decide(Decision.Approve)
+        assertEquals(CASE_SAME_VERSION, f.s.caseNotices["case-a"])
+        assertTrue(f.s.ready(f.row)); assertEquals(1, f.writes.size)
+        f.h.refresh(); f.h.load("case-a")
+        assertEquals(1, f.writes.size)
+        f.reply = { id, d, rev -> f.applied(id, d, rev) }
+        f.decide(Decision.Reject)
+        assertEquals(listOf(Triple("case-a", Decision.Approve, 2L), Triple("case-a", Decision.Reject, 2L)), f.writes)
+        assertEquals("stopped", f.row.status)
+    }
+
+    @Test fun caseUnknownAfterAppliedWriteDoesNotReapply() {
+        val f = CaseFixture(); f.start()
+        val old = f.row; val observation = f.s.confirmed(old)
+        f.reply = { id, d, rev -> f.applied(id, d, rev); ApiResult.Err(HttpKind.UNKNOWN, 0, null) }
+        f.decide(Decision.Approve)
+        assertEquals("completed", f.row.status); assertEquals(3L, f.row.revision)
+        assertFalse(f.s.ready(f.row)); assertFalse(f.s.ready(old))
+        f.h.decide(old, observation, Decision.Reject)
+        f.decide(Decision.Reject)
+        assertEquals(1, f.writes.size)
+    }
+
+    @Test fun caseUnknownWithoutReadbackStaysHeldUntilExplicitRefreshAndNewTap() {
+        val f = CaseFixture(); f.start(); f.h.show("case-a")
+        f.reply = { _, _, _ ->
+            f.evidenceFailure = ApiResult.Err(HttpKind.UNKNOWN, 0, null)
+            ApiResult.Err(HttpKind.UNKNOWN, 0, null)
+        }
+        f.decide(Decision.Approve)
+        assertTrue("case-a" in f.s.held); assertFalse(f.s.ready(f.row))
+        assertEquals(CASE_UNCONFIRMED, f.s.notice); assertEquals(1, f.writes.size)
+        f.evidenceFailure = null
+        f.h.refresh()
+        assertEquals(CASE_SAME_VERSION, f.s.notice); assertTrue(f.s.ready(f.row))
+        assertEquals(1, f.writes.size)
+        f.reply = { id, d, rev -> f.applied(id, d, rev) }
+        f.decide(Decision.Approve)
+        assertEquals(2, f.writes.size); assertEquals("completed", f.row.status)
+    }
+
+    @Test fun caseConflictOldRowAndFailedOrMismatchedRereadsStayHeldUntilNewAlignedSnapshot() {
+        val f = CaseFixture(); f.start(); f.h.show("case-a")
+        val old = f.row; val shown = f.s.confirmed(old)
+        f.reply = { _, _, _ -> ApiResult.Err(HttpKind.CONFLICT, 409, null) }
+        f.decide(Decision.Approve)
+        assertEquals(CASE_UNCONFIRMED, f.s.notice); assertFalse(f.s.ready(old))
+        assertTrue("case-a" in f.s.held)
+        f.boardFailure = ApiResult.Err(HttpKind.UNKNOWN, 0, null)
+        f.h.refresh(); assertFalse(f.s.ready(old)); assertEquals(CASE_UNCONFIRMED, f.s.notice)
+        f.boardFailure = null
+        f.advance(4)
+        f.evidenceFailure = ApiResult.Err(HttpKind.UNKNOWN, 0, null)
+        f.h.refresh(); assertFalse(f.s.ready(f.row)); assertEquals(CASE_UNCONFIRMED, f.s.notice)
+        f.evidenceFailure = null
+        f.evidence["case-a"] = envelope(3, evidenceDto())
+        f.h.refresh(); assertFalse(f.s.ready(f.row)); assertNull(f.s.confirmed(f.row))
+        assertEquals(CASE_UNCONFIRMED, f.s.notice); assertTrue("case-a" in f.s.held)
+        f.advance(4)
+        f.h.refresh(); assertTrue(f.s.ready(f.row)); assertEquals(CASE_UPDATED, f.s.notice)
+        assertEquals(4L, f.s.confirmed(f.row)?.revision)
+        assertFalse(f.s.ready(old))
+        f.h.decide(old, shown, Decision.Approve)
+        assertEquals(1, f.writes.size)
+        f.reply = { id, d, rev -> f.applied(id, d, rev) }
+        f.decide(Decision.Approve)
+        assertEquals(listOf(Triple("case-a", Decision.Approve, 2L), Triple("case-a", Decision.Approve, 4L)), f.writes)
+    }
+
+    @Test fun caseConflictDisappearanceIsNotUpdateAndOtherWaitingStateCannotDecide() {
+        val f = CaseFixture(); f.start(); f.h.show("case-a")
+        f.reply = { _, _, _ -> f.serverRows = emptyList(); ApiResult.Err(HttpKind.CONFLICT, 409, null) }
+        f.decide(Decision.Approve)
+        assertEquals("対象案件は一覧にありません", f.s.notice); assertNull(f.s.selected)
+        assertEquals(1, f.writes.size)
+        f.serverRows = listOf(WireCase(revision = 3, waiting = "member"))
+        f.evidence["case-a"] = envelope(3, evidenceDto())
+        f.h.refresh(); f.h.show("case-a")
+        assertNotNull(f.s.confirmed(f.row)); assertFalse(f.s.ready(f.row))
+        f.decide(Decision.Approve); assertEquals(1, f.writes.size)
     }
     private fun card(id: String, title: String = id) = Card(
         status = "running", status_label = "実行中", created_at = "2026-01-01T00:00:00Z",

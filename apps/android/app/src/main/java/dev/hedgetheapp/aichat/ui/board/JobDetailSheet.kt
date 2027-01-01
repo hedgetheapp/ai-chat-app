@@ -33,11 +33,12 @@ import java.time.format.DateTimeFormatter
 import java.util.Locale
 
 @Composable private fun DecisionPair(c: FactoryCase, s: CaseView, h: CaseBoardHolder) {
+    val displayed = s.confirmed(c)
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        OutlinedButton({ h.decide(c, Decision.Reject) }, Modifier.weight(1f).height(40.dp),
-            enabled = s.ready(c), contentPadding = PaddingValues(0.dp)) { Text("差し戻す") }
-        Button({ h.decide(c, Decision.Approve) }, Modifier.weight(1f).height(40.dp),
-            enabled = s.ready(c), contentPadding = PaddingValues(0.dp)) {
+        OutlinedButton({ h.decide(c, displayed, Decision.Reject) }, Modifier.weight(1f).height(40.dp),
+            enabled = s.ready(c, displayed), contentPadding = PaddingValues(0.dp)) { Text("差し戻す") }
+        Button({ h.decide(c, displayed, Decision.Approve) }, Modifier.weight(1f).height(40.dp),
+            enabled = s.ready(c, displayed), contentPadding = PaddingValues(0.dp)) {
             Icon(LucideIcons.Check, null, Modifier.size(16.dp))
             Spacer(Modifier.width(4.dp)); Text("承認")
         }
@@ -53,7 +54,8 @@ import java.util.Locale
 }
 
 @Composable internal fun FactoryCaseCard(c: FactoryCase, s: CaseView, h: CaseBoardHolder) {
-    val pack = s.packs[c.id]
+    val observation = s.confirmed(c)
+    val pack = observation?.latest
     Surface(modifier = Modifier.fillMaxWidth().clickable(enabled = !s.busy) { h.show(c.id) },
         shape = RoundedCornerShape(14.dp), color = ChatColor.Surface,
         border = BorderStroke(1.dp, if (c.needsDecision) Color(0xffe7b238) else ChatColor.Border)) {
@@ -68,16 +70,22 @@ import java.util.Locale
             }
             Text(c.title, style = MaterialTheme.typography.titleMedium)
             pack?.lines?.firstOrNull()?.let { Text(it, maxLines = 1, overflow = TextOverflow.Ellipsis) }
-            if (c.needsDecision) DecisionPair(c, s, h)
+            if (c.needsDecision) {
+                DecisionPair(c, s, h)
+                if (s.stale || c.id in s.failed || c.id in s.held) {
+                    TextButton(h::refresh, enabled = !s.busy && !s.loading) { Text("再取得") }
+                }
+            }
         }
     }
 }
 
 @Composable internal fun FactoryEvidenceSheet(c: FactoryCase, s: CaseView, h: CaseBoardHolder) {
-    val pack = s.packs[c.id]
+    val observation = s.confirmed(c)
+    val pack = observation?.latest
     val uri = LocalUriHandler.current
     BackHandler { h.close() }
-    LaunchedEffect(c.id, s.epoch, s.stale, s.busy) { h.load(c.id) }
+    LaunchedEffect(c.id, s.epoch, s.stale, s.busy, s.loading) { h.load(c.id) }
     Surface(modifier = Modifier.fillMaxSize(), color = Color(0xfff6f8fc)) {
         Column(Modifier.fillMaxSize().navigationBarsPadding()) {
             Row(Modifier.fillMaxWidth().background(Color.White).padding(horizontal = 16.dp),
@@ -88,7 +96,7 @@ import java.util.Locale
             }
             Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(16.dp)) {
-                s.notice?.let { Text(it) }
+                (s.caseNotices[c.id] ?: if (s.stale) s.notice else null)?.let { Text(it) }
                 Surface(shape = RoundedCornerShape(14.dp), color = Color.White) {
                     Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text(c.title, style = MaterialTheme.typography.titleMedium)
@@ -101,7 +109,7 @@ import java.util.Locale
                             val ci = when(pack.ci) { "green" -> "緑"; "red" -> "赤"; else -> "待機中" }
                             for ((label, value) in listOf("ID" to pack.taskId,
                                 "PR" to listOfNotNull(pack.pr?.let { "#" + it }, "R" + pack.round).joinToString(" · "),
-                                "SHA" to pack.sha, "判定" to (pack.verdict + " · CI " + ci), "版" to ("rev." + c.revision))) {
+                                "SHA" to pack.sha, "判定" to (pack.verdict + " · CI " + ci), "版" to ("rev." + requireNotNull(observation).revision))) {
                                 Row(Modifier.fillMaxWidth()) {
                                     Text(label, Modifier.width(52.dp), color = ChatColor.MutedForeground)
                                     Text(value, Modifier.weight(1f))
@@ -113,10 +121,11 @@ import java.util.Locale
                         it.scheme == "https" && it.host in setOf("drive.google.com", "docs.google.com") && it.userInfo == null && it.port in setOf(-1, 443)
                     } == true }
                     link?.let { TextButton({ runCatching { uri.openUri(it) } }) { Text("証拠を開く（Drive）") } }
-                } else if (s.stale || c.id in s.failed) {
-                    TextButton({ if (s.stale) h.refresh() else h.load(c.id) }, enabled = !s.busy && !s.loading) { Text("再取得") }
-                } else if (c.id in s.packs) Text("証拠なし")
+                } else if (s.stale || c.id in s.failed || c.id in s.held) {
+                    Text("版未確認")
+                } else if (observation != null) Text("証拠なし")
                 else LinearProgressIndicator(Modifier.fillMaxWidth())
+                TextButton(h::refresh, enabled = !s.busy && !s.loading) { Text("再取得") }
             }
             if (c.needsDecision) Box(Modifier.fillMaxWidth().background(Color.White).padding(16.dp)) {
                 DecisionPair(c, s, h)
