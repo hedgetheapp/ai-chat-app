@@ -85,7 +85,7 @@ import java.util.Locale
     val pack = observation?.latest
     val uri = LocalUriHandler.current
     BackHandler { h.close() }
-    LaunchedEffect(c.id, s.epoch, s.stale, s.busy, s.loading) { h.load(c.id) }
+    LaunchedEffect(c, s.epoch, s.stale, s.busy, s.loading) { h.load(c.id) }
     Surface(modifier = Modifier.fillMaxSize(), color = Color(0xfff6f8fc)) {
         Column(Modifier.fillMaxSize().navigationBarsPadding()) {
             Row(Modifier.fillMaxWidth().background(Color.White).padding(horizontal = 16.dp),

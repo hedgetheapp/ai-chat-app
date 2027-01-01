@@ -7,6 +7,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 internal const val CASE_UPDATED = "最新の状態に更新しました"
 internal const val CASE_UNCONFIRMED = "最新の状態は未確認です"
@@ -22,13 +24,16 @@ internal data class CaseView(
     val rejectedThrough: Map<String, Long> = emptyMap(),
     val observedRevisions: Map<String, Long> = emptyMap(),
     val caseNotices: Map<String, String> = emptyMap(),
+    val autoRetried: Set<String> = emptySet(),
 ) {
     val visibleRows get() = rows.filter {
         (projectFilter == null || it.project == projectFilter) &&
             (memberFilter == null || it.member == memberFilter)
     }
     fun confirmed(c: FactoryCase): EvidenceSnapshot? = packs[c.id]?.takeIf {
-        !stale && !expired && c in visibleRows && it.caseId == c.id && it.revision == c.revision &&
+        !stale && !expired && c in visibleRows && c.id !in failed &&
+            it.caseId == c.id && it.revision == c.revision &&
+            c.revision >= (observedRevisions[c.id] ?: 0L) &&
             (it.latest == null || it.latest.caseId == c.id)
     }
     fun ready(c: FactoryCase, displayed: EvidenceSnapshot? = confirmed(c)) =
@@ -47,6 +52,7 @@ internal class CaseBoardHolder(private val io: CaseIo, private val project: Stri
         get() = mutable.value
         set(value) { mutable.value = value }
     private val pending = mutableSetOf<Pair<Long, String>>()
+    private val autoBoard = Mutex()
     private enum class PackRead { Matched, Mismatch, Failed }
 
     private suspend fun <T> safe(f: suspend () -> ApiResult<T>): ApiResult<T> =
@@ -62,20 +68,31 @@ internal class CaseBoardHolder(private val io: CaseIo, private val project: Stri
         s = s.copy(notice = message, caseNotices = s.caseNotices + (id to message))
     }
 
+    private fun observe(id: String, revision: Long) {
+        s = s.copy(observedRevisions = s.observedRevisions +
+            (id to maxOf(revision, s.observedRevisions[id] ?: 0L)))
+    }
+    private fun clearNote(id: String) {
+        val old = s.caseNotices[id] ?: return
+        val remaining = s.caseNotices - id
+        s = s.copy(caseNotices = remaining,
+            notice = if (s.notice == old) remaining.values.lastOrNull() else s.notice)
+    }
+
     fun filter(thisProject: Boolean, member: String?) {
         if (s.busy || s.expired) return
         s = s.copy(projectFilter = if (thisProject) project else null, memberFilter = member)
         if (s.selected != null && s.visibleRows.none { it.id == s.selected }) s = s.copy(selected = null)
     }
 
-    fun refresh() = refreshFor(null)
-
-    private fun refreshFor(id: String?) {
+    // Only an explicit refresh begins a new automatic-retry cycle. It also
+    // invalidates old work; a local mismatch must not reset this global state.
+    fun refresh() {
         if (s.loading || s.busy || s.expired) return
-        val targets = (s.held.keys + listOfNotNull(s.selected, id)).toList()
+        val targets = (s.held.keys + listOfNotNull(s.selected)).toList()
         val token = s.epoch + 1
         s = s.copy(epoch = token, loading = true, stale = true, notice = null, packs = emptyMap(),
-            failed = emptySet(), caseNotices = s.caseNotices.filterKeys { it in s.held })
+            failed = emptySet(), autoRetried = emptySet(), caseNotices = s.caseNotices.filterKeys { it in s.held })
         scope.launch {
             try {
                 if (readRows(token)) {
@@ -90,19 +107,39 @@ internal class CaseBoardHolder(private val io: CaseIo, private val project: Stri
         }
     }
 
-    private suspend fun readRows(token: Long): Boolean {
+    private suspend fun readRows(token: Long, automaticFor: String? = null): Boolean {
         val r = safe { io.cases(null) }
-        if (expired(r) || s.epoch != token) return false
+        if (s.epoch != token || expired(r)) return false
         if (r !is ApiResult.Ok) {
-            s = s.copy(stale = true, notice = "案件を取得できません")
-            s.held.keys.forEach { note(it, CASE_UNCONFIRMED) }
+            if (automaticFor != null) {
+                // This was a retry for one mismatched case, not an explicit
+                // refresh of every case. Keep previously confirmed other pairs.
+                note(automaticFor, CASE_UNCONFIRMED)
+            } else {
+                s = s.copy(stale = true, notice = "案件を取得できません")
+                s.held.keys.forEach { note(it, CASE_UNCONFIRMED) }
+            }
             return false
         }
         val missing = s.held.keys.filter { id -> r.value.none { it.id == id } }
         val observed = s.observedRevisions + r.value.associate {
             it.id to maxOf(it.revision, s.observedRevisions[it.id] ?: 0L)
         }
-        s = s.copy(rows = r.value, stale = false, held = s.held - missing.toSet(), observedRevisions = observed)
+        val prior = s.rows.associateBy { it.id }
+        val rows = r.value.map { row ->
+            val old = prior[row.id]
+            // An older incidental row from another case's retry is not a
+            // reason to discard that case's still-valid, newer confirmed pair.
+            if (automaticFor != null && row.id != automaticFor && old != null &&
+                old.revision > row.revision && old.revision >= (observed[row.id] ?: 0L) &&
+                s.packs[row.id]?.revision == old.revision) old else row
+        }
+        val byId = rows.associateBy { it.id }
+        val retained = s.packs.filter { (id, pack) ->
+            byId[id]?.revision == pack.revision && pack.revision >= (observed[id] ?: 0L)
+        }
+        s = s.copy(rows = rows, packs = retained, stale = false, held = s.held - missing.toSet(),
+            observedRevisions = observed)
         if (s.selected != null && s.visibleRows.none { it.id == s.selected }) {
             if (r.value.none { it.id == s.selected }) s = s.copy(notice = "対象案件は一覧にありません")
             s = s.copy(selected = null)
@@ -124,28 +161,41 @@ internal class CaseBoardHolder(private val io: CaseIo, private val project: Stri
         val key = s.epoch to id
         if (!pending.add(key)) return
         scope.launch {
-            val result = try { readPack(key.first, id) } finally { pending.remove(key) }
-            // One bounded pair reread on initial disagreement. If it still disagrees,
-            // retain disabled actions and offer explicit refresh; no retry loop.
-            if (result == PackRead.Mismatch && s.epoch == key.first) refreshFor(id)
+            try {
+                val token = key.first
+                if (readPack(token, id) == PackRead.Mismatch && s.epoch == token && id !in s.autoRetried) {
+                    // Spend this case's budget before suspending. Neither another
+                    // case's retry nor a write resets it. The mismatch itself keeps
+                    // actions disabled while its one local pair reread is pending.
+                    s = s.copy(autoRetried = s.autoRetried + id)
+                    autoBoard.withLock {
+                        if (s.epoch == token && !s.expired && !s.busy && !s.loading && !s.stale &&
+                            s.rows.any { it.id == id } && readRows(token, automaticFor = id) &&
+                            s.rows.any { it.id == id }) {
+                            readPack(token, id)
+                        }
+                    }
+                }
+            } finally {
+                pending.remove(key)
+            }
         }
     }
 
     private suspend fun readPack(token: Long, id: String): PackRead {
         val r = safe { io.latest(id) }
-        if (expired(r) || s.epoch != token) return PackRead.Failed
+        if (s.epoch != token || expired(r)) return PackRead.Failed
         val row = s.rows.find { it.id == id }
         if (r is ApiResult.Ok && row != null) {
             val pack = r.value
             if (pack.caseId == id && (pack.latest == null || pack.latest.caseId == id)) {
-                s = s.copy(observedRevisions = s.observedRevisions +
-                    (id to maxOf(pack.revision, s.observedRevisions[id] ?: 0L)))
+                observe(id, pack.revision)
             }
             if (pack.caseId == id && pack.revision == row.revision &&
                 (pack.latest == null || pack.latest.caseId == id) &&
                 row.revision >= (s.observedRevisions[id] ?: 0L)) {
                 s = s.copy(packs = s.packs + (id to pack), failed = s.failed - id)
-                settle(row, pack)
+                if (id in s.held) settle(row, pack) else clearNote(id)
                 return PackRead.Matched
             }
         }
@@ -157,7 +207,8 @@ internal class CaseBoardHolder(private val io: CaseIo, private val project: Stri
     private fun settle(row: FactoryCase, pack: EvidenceSnapshot) {
         val hold = s.held[row.id] ?: return
         // A row alone (or an empty/mismatched pack) is never a completed reconciliation.
-        if (pack.latest == null || row.revision < hold.revision) {
+        if (pack.latest == null || pack.caseId != row.id || pack.revision != row.revision ||
+            row.revision < hold.revision || row.revision < (s.observedRevisions[row.id] ?: 0L)) {
             note(row.id, CASE_UNCONFIRMED)
             return
         }
@@ -183,12 +234,16 @@ internal class CaseBoardHolder(private val io: CaseIo, private val project: Stri
         val token = s.epoch + 1
         s = s.copy(epoch = token, busy = true, stale = true,
             held = s.held + (row.id to CaseHold(row.revision, Disposition.Unknown)),
-            packs = emptyMap(), failed = emptySet(), notice = null, caseNotices = s.caseNotices - row.id)
+            packs = s.packs - row.id, failed = s.failed - row.id, notice = null, caseNotices = s.caseNotices - row.id)
         scope.launch {
             try {
                 val reply = safe { io.decide(row, decision) }
-                if (expired(reply)) return@launch
+                if (s.epoch != token || expired(reply)) return@launch
                 val outcome = disposition(reply)
+                // A valid 409 is itself a version observation, not merely refusal
+                // of the sent revision. The following GETs must meet its floor.
+                val observed = if (reply is ApiResult.Ok) reply.value.revision else reply.caseConflictRevision()
+                if (observed != null) observe(row.id, observed)
                 s = s.copy(held = s.held + (row.id to CaseHold(row.revision, outcome)))
                 if (outcome == Disposition.Conflict || outcome == Disposition.Reconcile) {
                     s = s.copy(rejectedThrough = s.rejectedThrough +

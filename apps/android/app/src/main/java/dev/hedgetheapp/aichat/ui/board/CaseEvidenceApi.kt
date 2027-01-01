@@ -46,6 +46,21 @@ private fun JsonObject.positive(k: String) = requireNotNull(this[k] as? JsonPrim
     requireNotNull(it.longOrNull).also { n -> require(n in 1L..9_007_199_254_740_991L) }
 }
 
+// ApiClient retains the diagnostic body of non-2xx responses. Use the case
+// decide contract only, without guessing a revision from a generic conflict.
+internal fun ApiResult<*>.caseConflictRevision(): Long? {
+    if (this !is ApiResult.Err || kind != HttpKind.CONFLICT || status != 409) return null
+    val body = rawBody ?: return null
+    return try {
+        val obj = Json.parseToJsonElement(body).jsonObject
+        if (obj.string("error") != "revision_conflict") null else obj.positive("current_revision")
+    } catch (_: IllegalArgumentException) {
+        null
+    } catch (_: IllegalStateException) {
+        null
+    }
+}
+
 private val caseSections = setOf("awaiting_action", "failed", "stopped", "review", "working", "completed")
 
 internal class CaseEvidenceApi(
