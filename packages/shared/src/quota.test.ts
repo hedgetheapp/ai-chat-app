@@ -33,16 +33,50 @@ describe("quota summary", () => {
     }
   });
 
-  it("ties the usage rate to a known positive limit", () => {
+  it("binds the usage rate to the exact quotient of used over limit", () => {
+    // No rate exists while the limit is unknown or zero, and the two stay distinct.
+    expect(QuotaTotalSchema.safeParse({ ...total, limit: null, usage_rate: null }).success).toBe(
+      true,
+    );
+    expect(QuotaTotalSchema.safeParse({ ...total, limit: 0, usage_rate: null }).success).toBe(true);
     expect(QuotaTotalSchema.safeParse({ ...total, limit: null, usage_rate: 0 }).success).toBe(
       false,
     );
     expect(QuotaTotalSchema.safeParse({ ...total, limit: 0, usage_rate: 0 }).success).toBe(false);
+    // A known positive limit always carries a rate.
     expect(QuotaTotalSchema.safeParse({ ...total, limit: 10, usage_rate: null }).success).toBe(
       false,
     );
-    expect(QuotaTotalSchema.safeParse({ ...total, limit: 10, usage_rate: 0 }).success).toBe(true);
-    expect(QuotaTotalSchema.safeParse({ ...total, limit: 10, usage_rate: 0.3 }).success).toBe(true);
+    // The rate is the quotient itself: unused, partly used and exceeded all agree.
+    expect(
+      QuotaTotalSchema.safeParse({ ...total, used: 0, limit: 10, usage_rate: 0 }).success,
+    ).toBe(true);
+    expect(
+      QuotaTotalSchema.safeParse({ ...total, used: 3, limit: 10, usage_rate: 0.3 }).success,
+    ).toBe(true);
+    expect(
+      QuotaTotalSchema.safeParse({ ...total, used: 3, limit: 2, usage_rate: 1.5 }).success,
+    ).toBe(true);
+    // A rate that contradicts the counters is rejected, whichever way it errs.
+    expect(
+      QuotaTotalSchema.safeParse({ ...total, used: 3, limit: 10, usage_rate: 0 }).success,
+    ).toBe(false);
+    expect(QuotaTotalSchema.safeParse({ ...total, used: 3, limit: 2, usage_rate: 0 }).success).toBe(
+      false,
+    );
+    expect(
+      QuotaTotalSchema.safeParse({ ...total, used: 3, limit: 2, usage_rate: 0.5 }).success,
+    ).toBe(false);
+    expect(
+      QuotaTotalSchema.safeParse({ ...total, used: 0, limit: 10, usage_rate: 1.5 }).success,
+    ).toBe(false);
+  });
+
+  it("rejects a contradictory rate inside a summary response", () => {
+    const totals = [{ ...total, limit: 10, usage_rate: 0 }];
+    expect(QuotaSummaryResponseSchema.safeParse({ entries: [{ ...entry, totals }] }).success).toBe(
+      false,
+    );
   });
 
   it("rejects negative counters or a window of zero or negative duration", () => {

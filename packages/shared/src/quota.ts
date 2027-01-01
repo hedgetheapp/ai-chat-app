@@ -11,9 +11,12 @@ export const QuotaConnectionStatusSchema = z.enum(["connected", "disconnected", 
 
 /**
  * One usage total per resource and unit. An unknown limit is not a zero allowance.
- * usage_rate is used / limit when the limit is a known positive number
- * (0 means nothing used yet, above 1 means the limit is already exceeded)
- * and null when no rate exists, i.e. the limit is unknown or zero.
+ * usage_rate is exactly used / limit when the limit is a known positive number
+ * (0 means nothing used yet, 1 means the limit is exactly reached, above 1 means
+ * the limit is already exceeded) and null when no rate exists, i.e. the limit is
+ * unknown or zero. The rate is never rounded: a value that differs from the
+ * quotient is rejected, so a parsed total cannot carry a rate that contradicts
+ * its own counters.
  */
 export const QuotaTotalSchema = z
   .object({
@@ -23,10 +26,19 @@ export const QuotaTotalSchema = z
     limit: z.number().nonnegative().nullable(),
     usage_rate: z.number().nonnegative().nullable(),
   })
-  .refine((value) => (value.limit !== null && value.limit > 0) === (value.usage_rate !== null), {
-    path: ["usage_rate"],
-    message: "A usage rate exists exactly when the limit is a known positive number",
-  });
+  .refine(
+    (value) => {
+      if (value.limit === null || value.limit === 0) {
+        return value.usage_rate === null;
+      }
+      return value.usage_rate === value.used / value.limit;
+    },
+    {
+      path: ["usage_rate"],
+      message:
+        "usage_rate must be exactly used / limit when the limit is a known positive number, and null when the limit is unknown or zero",
+    },
+  );
 
 /**
  * Usage for one observed subject over one period. seat_id identifies the seat and
