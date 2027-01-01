@@ -1,4 +1,4 @@
-import { type Subscription, subscriptionGuard } from "./retirement";
+import { type PushOutcome, type Subscription, subscriptionGuard } from "./retirement";
 
 // Worker secrets and trusted deployment configuration. Never accept provider
 // origins, OAuth configuration or VAPID credentials from a request body.
@@ -228,7 +228,7 @@ export async function sendPush(
   userId: string,
   payload: Payload,
   now: number,
-  beforeSend?: () => Promise<boolean>,
+  batch?: { queueId: string; beforeSend: () => Promise<boolean> },
 ) {
   const { results } = await env.APP_DB.prepare(
     "SELECT id, channel, endpoint, p256dh, auth, created_at FROM push_subscriptions WHERE user_id = ?",
@@ -260,7 +260,7 @@ export async function sendPush(
   }
 
   for (const sub of results) {
-    const guard = await subscriptionGuard(env.APP_DB, userId, sub);
+    const guard = await subscriptionGuard(env.APP_DB, userId, sub, batch?.queueId);
     if (guard.retryDelete) {
       recordRetirement(await guard.retire());
       continue;
@@ -289,31 +289,34 @@ export async function sendPush(
     }
     // Reserve before the queue's final generation check. A stale device
     // list cannot bypass another request's retirement, even across workers.
-    if (!(await guard.reserve().catch(() => false))) {
+    if (!(await guard.reserve())) {
       failed++;
       continue;
     }
-    let retiring = false;
+    let outcome: PushOutcome = "unsent";
     try {
-      if (!started && beforeSend && !(await beforeSend())) return null;
+      if (!started && batch && !(await batch.beforeSend())) return null;
       started = true;
+      outcome = "unknown";
       try {
         const response = await send();
-        if (response.ok) sent.push(sub.id);
-        else if (await isExpired(sub, response)) {
+        if (response.ok) {
+          outcome = "accepted";
+          sent.push(sub.id);
+        } else if (await isExpired(sub, response)) {
           expiryObserved++;
-          retiring = true;
+          outcome = "expired";
           recordRetirement(await guard.retire());
-        } else if (response.status >= 400) failed++;
-        else unknown++;
+        } else if (response.status >= 400) {
+          outcome = "rejected";
+          failed++;
+        } else unknown++;
       } catch {
         // A timeout or lost response may hide acceptance. Never log provider errors.
         unknown++;
       }
     } finally {
-      if (!retiring) {
-        await guard.release().catch(() => console.warn("notification_subscription_release_failed"));
-      }
+      if (outcome !== "expired") await guard.release(outcome);
     }
   }
   if (sent.length) {

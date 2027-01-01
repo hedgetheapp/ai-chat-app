@@ -187,11 +187,16 @@ export async function deliverDueNotifications(
             target_path: "/",
           };
 
-    const delivery = await sendPush(env, userId, payload, now, async () => {
-      const sending = `sending:${token}`;
-      if (!(await move(active, sending))) return false;
-      claim = sending;
-      return true;
+    const delivery = await sendPush(env, userId, payload, now, {
+      // One stable row can hold per-device release receipts for the batch.
+      // Its delivery state alone says nothing about any particular device.
+      queueId: first.id,
+      async beforeSend() {
+        const sending = `sending:${token}`;
+        if (!(await move(active, sending))) return false;
+        claim = sending;
+        return true;
+      },
     });
     if (!delivery) {
       if (await refresh()) continue;

@@ -66,9 +66,11 @@ const fetchMock = vi.fn(
 );
 
 const afterPreferenceRead = vi.fn(async () => {});
+const afterReservation = vi.fn(async () => {});
 
 beforeEach(() => {
   afterPreferenceRead.mockReset();
+  afterReservation.mockReset();
   sqlite = new DatabaseSync(":memory:");
   sqlite.exec(migration);
   const db = {
@@ -96,7 +98,15 @@ beforeEach(() => {
               return row;
             },
             async run() {
-              return { meta: stmt.run(...args) };
+              const meta = stmt.run(...args);
+              if (
+                meta.changes &&
+                sql.startsWith("UPDATE push_subscriptions SET created_at") &&
+                String(args[0]).includes("#posting:")
+              ) {
+                await afterReservation();
+              }
+              return { meta };
             },
             async all() {
               return { results: stmt.all(...args) };
@@ -790,6 +800,99 @@ describe("preference generations", () => {
     expect((await deliverDueNotifications(env, owner, end)).status).toBe("empty");
     expect(queue().map((r) => r.deliver_after)).toEqual(["unknown", `accepted:${stamp}`]);
     expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("subscription guard recovery", () => {
+  const later = now + 300_000;
+  const another = { ...event, dedupe_key: "case:1:3" };
+  const guard = () => sqlite.prepare("SELECT created_at FROM push_subscriptions").get()?.created_at;
+
+  function expectReceipt(outcome: "accepted" | "rejected" | "unsent") {
+    const marker = guard();
+    expect(marker).toContain("#posting:");
+    expect(queue()[0]?.created_at).toContain(`${outcome}:${marker}`);
+  }
+
+  function failRelease() {
+    sqlite.exec(`CREATE TRIGGER fail_release BEFORE UPDATE OF created_at ON push_subscriptions
+      WHEN OLD.created_at GLOB '*#posting:*'
+      BEGIN SELECT RAISE(ABORT, 'release unavailable'); END`);
+  }
+
+  beforeEach(async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    await configureWebPush();
+  });
+
+  it("sends only a new event after a 201 and a failed release", async () => {
+    failRelease();
+    expect((await dispatchOwnerNotification(env, owner, event, now)).status).toBe("sent");
+    expectReceipt("accepted");
+    expect(queue()).toMatchObject([{ sent_at: stamp }]);
+    sqlite.exec("DROP TRIGGER fail_release");
+    expect((await deliverDueNotifications(env, owner, later)).status).toBe("empty");
+    expect(await dispatchOwnerNotification(env, owner, another, later)).toMatchObject({
+      status: "sent",
+      notifications: 1,
+    });
+    expect(queue().map((row) => row.sent_at)).toEqual([stamp, new Date(later).toISOString()]);
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([web.endpoint, web.endpoint]);
+    expect(guard()).toBe(stamp);
+  });
+
+  it("retries the same event after backoff following a 503 and a failed release", async () => {
+    failRelease();
+    fetchMock.mockResolvedValueOnce(new Response(null, { status: 503 }));
+    expect((await dispatchOwnerNotification(env, owner, event, now)).status).toBe("failed");
+    expect(queue()[0]?.deliver_after).toBe(`retry:${new Date(later).toISOString()}`);
+    expectReceipt("rejected");
+    sqlite.exec("DROP TRIGGER fail_release");
+    expect((await deliverDueNotifications(env, owner, later - 1)).status).toBe("empty");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    // Same generation and queue row, different reservation. The first
+    // rejection must not authorize another POST while the retry is in flight.
+    let competing: unknown;
+    fetchMock.mockImplementationOnce(async () => {
+      competing = await (await request("test", "POST")).json();
+      return new Response(null, { status: 201 });
+    });
+    expect((await deliverDueNotifications(env, owner, later)).status).toBe("sent");
+    expect(competing).toMatchObject({ status: "failed", sent: 0, failed: 1 });
+    expect(queue()).toMatchObject([
+      { dedupe_key: event.dedupe_key, sent_at: new Date(later).toISOString() },
+    ]);
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([web.endpoint, web.endpoint]);
+  });
+
+  it("recovers a committed reservation whose response was lost before POST", async () => {
+    afterReservation.mockRejectedValueOnce(new Error("lost reservation response"));
+    expect((await dispatchOwnerNotification(env, owner, event, now)).status).toBe("failed");
+    expect(afterReservation).toHaveBeenCalledOnce();
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(queue()[0]?.deliver_after).toBe(`unsent:${new Date(later).toISOString()}`);
+    expect(guard()).toBe(stamp);
+    expect((await dispatchOwnerNotification(env, owner, another, now + 1)).status).toBe("sent");
+    expect((await deliverDueNotifications(env, owner, later)).status).toBe("sent");
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("recovers a failed release after a generation mismatch at the new quiet end", async () => {
+    await request("preferences", "PUT", prefs);
+    await dispatchOwnerNotification(env, owner, event, now);
+    const extended = end + 3_600_000;
+    afterReservation.mockImplementationOnce(async () => {
+      await request("preferences", "PUT", { ...prefs, quiet_end_hhmm: "08:00" });
+    });
+    failRelease();
+    expect((await deliverDueNotifications(env, owner, end)).status).toBe("quiet");
+    expectReceipt("unsent");
+    expect(queue()[0]?.deliver_after).toBe(`quiet:${new Date(extended).toISOString()}`);
+    sqlite.exec("DROP TRIGGER fail_release");
+    expect((await deliverDueNotifications(env, owner, extended - 1)).status).toBe("quiet");
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect((await deliverDueNotifications(env, owner, extended)).status).toBe("sent");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 });
 
