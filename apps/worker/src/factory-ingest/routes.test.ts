@@ -149,7 +149,21 @@ describe("factory cards and owner decisions", () => {
   async function register(task_id: string, change: object = {}) {
     const response = await submit({ task_id, ...change });
     expect(response.status).toBe(201);
-    return (await response.json()) as { id: string; case_id: string };
+    const receipt = (await response.json()) as { id: string; case_id: string };
+    expect(receipt).toEqual({
+      registered: true,
+      id: expect.any(String),
+      case_id: expect.any(String),
+    });
+    return receipt;
+  }
+
+  function snapshot() {
+    return {
+      cards: sqlite.prepare("SELECT * FROM board_cases").all(),
+      packs: sqlite.prepare("SELECT * FROM board_case_evidences").all(),
+      audits: sqlite.prepare("SELECT * FROM audit_logs").all(),
+    };
   }
 
   it("mounts the endpoint and fails closed without the dedicated credential", async () => {
@@ -200,13 +214,22 @@ describe("factory cards and owner decisions", () => {
   });
 
   it("skips FIX_IMPL and rejects invalid evidence before writing", async () => {
-    const response = await submit({ verdict: "FIX_IMPL" });
+    const response = await submit({ verdict: "FIX_IMPL", round: undefined });
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({ registered: false, reason: "FIX_IMPL" });
     for (const change of [
+      { task_id: undefined },
+      { pr_number: 0 },
+      { verdict: undefined },
       { verdict: "OTHER" },
+      { ci_status: undefined },
       { ci_status: "other" },
+      { round: undefined },
+      { round: null },
+      { round: "1" },
+      { round: 1.5 },
       { round: 0 },
+      { head_sha: undefined },
       { head_sha: "bad" },
       { summary_lines: Array(6).fill("Example") },
       { summary_lines: ["a\nb"] },
@@ -219,12 +242,121 @@ describe("factory cards and owner decisions", () => {
     }
   });
 
+  it("rejects an omitted round even when round 1 exists", async () => {
+    await register(sample.task_id);
+    const before = snapshot();
+    const response = await submit({ round: undefined });
+    expect(response.status).toBe(400);
+    expect(await response.json()).toEqual({ error: "validation_error", field: "round" });
+    expect(snapshot()).toEqual(before);
+  });
+
+  it("returns the original receipt on an explicit round 1 retry", async () => {
+    const first = await register(sample.task_id);
+    const before = snapshot();
+    const retry = await submit({ round: 1 });
+    expect(retry.status).toBe(200);
+    expect(await retry.json()).toEqual(first);
+    expect(snapshot()).toEqual(before);
+  });
+
+  it("stores explicit round 2 as new evidence and advances the revision", async () => {
+    const first = await register(sample.task_id);
+    const next = await register(sample.task_id, { round: 2 });
+    expect(next.id).not.toBe(first.id);
+    expect(next.case_id).toBe(first.case_id);
+    expect(await (await request(first.case_id)).json()).toMatchObject({
+      revision: 2,
+      evidences: [
+        { id: next.id, round: 2 },
+        { id: first.id, round: 1 },
+      ],
+    });
+  });
+
+  it("normalizes whitespace, SHA case and option object keys on retry", async () => {
+    const first = await register(sample.task_id);
+    // Equivalent stored JSON can have different spacing and property order.
+    const options = sample.decision_options.map(({ label, description }) => ({
+      description,
+      label,
+    }));
+    sqlite
+      .prepare("UPDATE board_case_evidences SET decision_options_json=? WHERE id=?")
+      .run(JSON.stringify(options, null, 2), first.id);
+    const before = snapshot();
+    const retry = await submit({
+      task_id: ` ${sample.task_id} `,
+      head_sha: sample.head_sha.toUpperCase(),
+      summary_lines: [" Example "],
+      decision_options: sample.decision_options.map((option) => ({
+        ...option,
+        label: ` ${option.label} `,
+      })),
+      evidence_ref: ` ${sample.evidence_ref} `,
+    });
+    expect(retry.status).toBe(200);
+    expect(await retry.json()).toEqual(first);
+    expect(snapshot()).toEqual(before);
+  });
+
+  it("treats omitted nullable fields and null as the same content", async () => {
+    const first = await register(sample.task_id, {
+      pr_number: undefined,
+      decision_options: null,
+      evidence_ref: undefined,
+    });
+    const retry = await submit({
+      pr_number: null,
+      decision_options: undefined,
+      evidence_ref: null,
+    });
+    expect(retry.status).toBe(200);
+    expect(await retry.json()).toEqual(first);
+  });
+
+  it.each([
+    ["ci_status", { ci_status: "green" }],
+    ["verdict", { verdict: "DESIGN_NG" }],
+    ["pr_number", { pr_number: 43 }],
+    ["summary_lines", { summary_lines: ["A", "C"] }],
+    ["summary order", { summary_lines: ["B", "A"] }],
+    ["decision_options", { decision_options: null }],
+    [
+      "option description",
+      { decision_options: [sample.decision_options[0], { label: "B", description: "Changed" }] },
+    ],
+    ["option order", { decision_options: [...sample.decision_options].reverse() }],
+    ["evidence_ref", { evidence_ref: "https://example.invalid/other" }],
+  ] as const)("preserves the original on conflicting %s", async (_, change) => {
+    const initial = { ci_status: "pending", summary_lines: ["A", "B"] };
+    await register(sample.task_id, initial);
+    const before = snapshot();
+    const response = await submit({ ...initial, ...change });
+    expect(response.status).toBe(409);
+    expect(await response.json()).toEqual({ error: "fingerprint_mismatch" });
+    expect(snapshot()).toEqual(before);
+  });
+
+  it("preserves a decided card on both identical and conflicting retries", async () => {
+    const first = await register(sample.task_id);
+    const decision = await request(first.case_id, { revision: 1, decision: "approve" });
+    expect(decision.status).toBe(200);
+    const before = snapshot();
+    expect(before.cards).toMatchObject([{ state: "completed", revision: 2 }]);
+    const retry = await submit({ round: 1 });
+    expect(retry.status).toBe(200);
+    expect(await retry.json()).toEqual(first);
+    expect(snapshot()).toEqual(before);
+    const conflict = await submit({ verdict: "ESCALATED" });
+    expect(conflict.status).toBe(409);
+    expect(await conflict.json()).toEqual({ error: "fingerprint_mismatch" });
+    expect(snapshot()).toEqual(before);
+  });
+
   it("serializes concurrent first deliveries, deduplicates retries and orders rounds", async () => {
     const task_id = "example-rounds";
-    const responses = await Promise.all([
-      submit({ task_id }),
-      submit({ task_id, round: undefined }),
-    ]);
+    const responses = await Promise.all([submit({ task_id }), submit({ task_id, round: 1 })]);
     expect(responses.map((r) => r.status).sort()).toEqual([200, 201]);
     const [first, second] = await Promise.all(responses.map((r) => r.json()));
     expect(first).toEqual(second);

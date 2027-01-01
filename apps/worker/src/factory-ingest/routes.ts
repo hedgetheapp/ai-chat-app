@@ -6,6 +6,30 @@ import { newId } from "../settings/members";
 
 type FactoryBindings = WorkerEnv & { FACTORY_INGEST_TOKEN?: string };
 
+// The factory must supply the round. Only the server assigns the case.
+const registrationSchema = FactoryEvidenceInputSchema.omit({ case_id: true })
+  .extend({ round: FactoryEvidenceInputSchema.shape.round.unwrap() })
+  // Give incoming and stored packs the same property order and nulls.
+  // The order of lines and choices is significant.
+  .transform((pack) => ({
+    task_id: pack.task_id,
+    head_sha: pack.head_sha.toLowerCase(),
+    round: pack.round,
+    pr_number: pack.pr_number ?? null,
+    verdict: pack.verdict,
+    ci_status: pack.ci_status,
+    summary_lines: pack.summary_lines,
+    decision_options: pack.decision_options ?? null,
+    evidence_ref: pack.evidence_ref ?? null,
+  }));
+
+type EvidenceRow = {
+  id: string;
+  case_id: string;
+  summary_lines_json: string;
+  decision_options_json: string | null;
+};
+
 export function registerFactoryIngestRoutes(app: Hono<AppEnv>): void {
   const factory = new Hono<AppEnv>();
   factory.post("/api/v1/factory/board-cards", async (c) => {
@@ -26,10 +50,7 @@ export function registerFactoryIngestRoutes(app: Hono<AppEnv>): void {
       return c.json({ registered: false, reason: "FIX_IMPL" });
     }
 
-    // Only the server assigns a case. A caller cannot target a manually created card.
-    const now = Date.now();
-    const candidate = newId(now);
-    const parsed = FactoryEvidenceInputSchema.safeParse({ ...body, case_id: candidate });
+    const parsed = registrationSchema.safeParse(body);
     if (!parsed.success) {
       return c.json({ error: "validation_error", field: parsed.error.issues[0]?.path[0] }, 400);
     }
@@ -43,13 +64,14 @@ export function registerFactoryIngestRoutes(app: Hono<AppEnv>): void {
     }
 
     const db = c.env.APP_DB;
+    const now = Date.now();
+    const candidate = newId(now);
     const stamp = new Date(now).toISOString();
     const id = newId(now);
-    const sha = input.head_sha.toLowerCase();
     const condition = `${input.verdict} · CI ${input.ci_status} · round ${input.round}`;
     // 0037 has no task_id column. Resolve the mapping through 0039 inside the
     // same D1 batch as both inserts, including concurrent first deliveries.
-    const results = await db.batch([
+    const results = await db.batch<EvidenceRow>([
       db
         .prepare(
           `INSERT INTO board_cases
@@ -72,14 +94,14 @@ export function registerFactoryIngestRoutes(app: Hono<AppEnv>): void {
           task,
           candidate,
           task,
-          input.pr_number ?? null,
-          sha,
+          input.pr_number,
+          input.head_sha,
           input.round,
           input.verdict,
           input.ci_status,
           JSON.stringify(input.summary_lines),
           input.decision_options ? JSON.stringify(input.decision_options) : null,
-          input.evidence_ref ?? null,
+          input.evidence_ref,
           stamp,
           stamp,
         ),
@@ -95,13 +117,26 @@ export function registerFactoryIngestRoutes(app: Hono<AppEnv>): void {
         .bind(condition, stamp, id, candidate, task, input.round),
       db
         .prepare(
-          "SELECT id,case_id FROM board_case_evidences WHERE task_id=? AND head_sha=? AND round=?",
+          `SELECT id,case_id,task_id,head_sha,round,pr_number,verdict,ci_status,
+                  summary_lines_json,decision_options_json,evidence_ref
+           FROM board_case_evidences WHERE task_id=? AND head_sha=? AND round=?`,
         )
-        .bind(task, sha, input.round),
+        .bind(task, input.head_sha, input.round),
     ]);
-    const receipt = results[3]?.results[0];
-    if (!receipt) throw new Error("Missing evidence receipt");
-    return c.json({ registered: true, ...receipt }, results[1]?.meta.changes === 1 ? 201 : 200);
+    const row = results[3]?.results[0];
+    if (!row) throw new Error("Missing evidence receipt");
+    const inserted = results[1]?.meta.changes === 1;
+    if (!inserted) {
+      const stored = registrationSchema.safeParse({
+        ...row,
+        summary_lines: JSON.parse(row.summary_lines_json),
+        decision_options: row.decision_options_json ? JSON.parse(row.decision_options_json) : null,
+      });
+      if (!stored.success || JSON.stringify(stored.data) !== JSON.stringify(input)) {
+        return c.json({ error: "fingerprint_mismatch" }, 409);
+      }
+    }
+    return c.json({ registered: true, id: row.id, case_id: row.case_id }, inserted ? 201 : 200);
   });
 
   // The mount point follows the UI session gate. Insert only this exact POST
