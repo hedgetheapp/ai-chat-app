@@ -493,9 +493,9 @@ test("transient detail GET failures allow a fresh read on the same card before a
       fireEvent.click(await screen.findByRole("button", { name: "承認" }));
       await waitFor(() => {
         expect(m.detail).toHaveBeenCalledTimes(attempts);
-        expect(
-          (screen.getByRole("button", { name: "承認" }) as HTMLButtonElement).disabled,
-        ).toBe(false);
+        expect((screen.getByRole("button", { name: "承認" }) as HTMLButtonElement).disabled).toBe(
+          false,
+        );
       });
       expect(screen.queryByRole("button", { name: "承認を確定" })).toBeNull();
       expect(m.approve).not.toHaveBeenCalled();
