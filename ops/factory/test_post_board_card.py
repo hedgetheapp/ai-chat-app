@@ -1,0 +1,320 @@
+"""Exercise the CLI and HTTP framing with a local stub or in-memory sockets."""
+
+from contextlib import redirect_stderr, redirect_stdout
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from io import BytesIO, StringIO
+import json
+import os
+from pathlib import Path
+import secrets
+import tempfile
+import threading
+import unittest
+from unittest.mock import Mock, patch
+
+if __package__:
+    from . import post_board_card as cli
+else:
+    import post_board_card as cli
+
+
+RECEIPT = {"registered": True, "id": "evidence-1", "case_id": "case-1"}
+MINIMAL = {
+    "task_id": "W1-3-20270102",
+    "head_sha": "ab" * 20,
+    "round": 1,
+    "verdict": "PASS",
+    "ci_status": "green",
+    "summary_lines": ["最終レビュー通過"],
+}
+
+
+class Stub(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers["Content-Length"]))
+        self.server.requests.append((self.path, self.headers, body))
+        status, result = self.server.responses.pop(0) if self.server.responses else (418, {})
+        if status is None:  # Drop the connection after receiving the request.
+            return
+        data = json.dumps(result).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        if status == 302:
+            self.send_header("Location", "/other")
+        self.end_headers()
+        self.wfile.write(data)
+
+
+def memory_socket(server):
+    """Pass http.client's exact request bytes to the same HTTP handler."""
+    request, response = BytesIO(), BytesIO()
+    client = Mock()
+    client.sendall.side_effect = request.write
+
+    def receive(mode):
+        request.seek(0)
+        peer = Mock()
+        peer.makefile.return_value = request
+        peer.sendall.side_effect = response.write
+        Stub(peer, ("127.0.0.1", 0), server)
+        response.seek(0)
+        return response
+
+    client.makefile.side_effect = receive
+    return client
+
+
+class PostBoardCardTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        try:
+            cls.server = HTTPServer(("127.0.0.1", 0), Stub)
+        except PermissionError:
+            cls.server = Mock()
+            cls.url = "http://127.0.0.1:8080"
+            sockets = patch("socket.create_connection", side_effect=lambda *a: memory_socket(cls.server))
+            sockets.start()
+            cls.addClassCleanup(sockets.stop)
+        else:
+            cls.url = f"http://127.0.0.1:{cls.server.server_port}"
+            thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+            thread.start()
+            cls.addClassCleanup(cls.server.server_close)
+            cls.addClassCleanup(thread.join)
+            cls.addClassCleanup(cls.server.shutdown)
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(dir=Path(__file__).parent)
+        self.addCleanup(tmp.cleanup)
+        self.file = Path(tmp.name) / "pack.json"
+        self.env_file = Path(tmp.name) / "test.env"
+        self.token = secrets.token_urlsafe()
+        self.file_token = secrets.token_urlsafe()
+        environment = patch.dict(os.environ, {cli.TOKEN_KEY: self.token, "HOME": tmp.name}, clear=True)
+        environment.start()
+        self.addCleanup(environment.stop)
+        self.server.requests = []
+        self.server.responses = []
+        self.pack = MINIMAL.copy()
+
+    def invoke(self, *args):
+        self.file.write_text(json.dumps(self.pack), encoding="utf-8")
+        stdout, stderr = StringIO(), StringIO()
+        with redirect_stdout(stdout), redirect_stderr(stderr), patch("time.sleep") as sleep:
+            self.code = cli.main([str(self.file), "--base-url", self.url,
+                                  "--env-file", str(self.env_file), *args])
+        self.out, self.err = stdout.getvalue(), stderr.getvalue()
+        self.delays = [call.args[0] for call in sleep.call_args_list]
+        for secret in (self.token, self.file_token):
+            self.assertFalse(secret in self.out + self.err, "credential leaked to output")
+
+    def assert_no_post(self, code):
+        self.assertEqual(self.code, code)
+        self.assertFalse(self.server.requests)
+        self.assertEqual(self.delays, [])
+
+    def test_section_four_input_and_created_receipt(self):
+        self.pack.update(
+            title="タイトル", case_id="ignored", extra="ignored", head_sha="AB" * 20,
+            pr_number=225, evidence_ref="https://example.invalid/pack",
+            decision_options=[{"id": "approve", "label": "承認して次へ"},
+                              {"id": "reject", "label": "差し戻す"}],
+        )
+        self.server.responses = [(201, {**RECEIPT, "debug": self.token})]
+        self.invoke()
+        self.assertEqual(self.code, 0)
+        self.assertEqual(json.loads(self.out), RECEIPT)
+        self.assertEqual(self.err, "")
+        self.assertEqual(len(self.server.requests), 1)
+        path, headers, body = self.server.requests[0]
+        self.assertEqual(path, "/api/v1/factory/board-cards")
+        self.assertTrue(headers.get_all("Authorization") == ["Bearer " + self.token])
+        self.assertEqual(headers["Content-Type"], "application/json")
+        self.assertFalse(self.token.encode() in body)
+        self.assertEqual(json.loads(body), {
+            **MINIMAL, "pr_number": 225, "evidence_ref": "https://example.invalid/pack",
+            "decision_options": [{"label": "承認して次へ", "description": "approve"},
+                                 {"label": "差し戻す", "description": "reject"}],
+        })
+
+    def test_replay_allowed_verdicts_and_nullable_defaults(self):
+        for verdict, ci in (("PASS", "green"), ("DESIGN_NG", "red"), ("ESCALATED", "pending")):
+            with self.subTest(verdict=verdict):
+                self.pack.update(verdict=verdict, ci_status=ci, head_sha="a" * 64)
+                self.server.responses = [(200, RECEIPT)]
+                self.invoke()
+                self.assertEqual(self.code, 0)
+                self.assertEqual(json.loads(self.out), RECEIPT)
+                self.assertEqual(json.loads(self.server.requests[-1][2]), {
+                    **self.pack, "pr_number": None, "decision_options": None, "evidence_ref": None,
+                })
+
+    def test_dry_run_normalizes_without_credentials(self):
+        del os.environ[cli.TOKEN_KEY]
+        self.pack.update(title="ignored", task_id="  Task  ", pr_number=None, evidence_ref=None,
+                         summary_lines=[" テスト "] * 5, decision_options=[
+                             {"label": " A ", "description": " First ", "id": "ignored"},
+                             {"label": "B", "description": "Second"},
+                         ])
+        self.invoke("--dry-run")
+        self.assert_no_post(0)
+        actual = json.loads(self.out)
+        self.assertNotIn("title", actual)
+        self.assertEqual(actual["task_id"], "Task")
+        self.assertEqual(actual["summary_lines"], ["テスト"] * 5)
+        self.assertEqual(actual["decision_options"][0], {"label": "A", "description": "First"})
+
+    def test_verdict_gate_before_http(self):
+        for verdict in ("FIX_IMPL", "OTHER", "pass", None, []):
+            with self.subTest(verdict=verdict):
+                self.pack["verdict"] = verdict
+                self.invoke()
+                self.assert_no_post(2)
+                self.assertIn("verdict", self.err)
+
+    def test_schema_rejections_before_http(self):
+        for field, value in [
+            ("task_id", "x\ty"), ("task_id", "😀" * 121), ("task_id", " "), ("task_id", "\ufeff"),
+            ("round", 0), ("round", True), ("round", 1.5), ("round", "1"),
+            ("pr_number", -1), ("pr_number", 2**53), ("head_sha", "abc1234def..."),
+            ("head_sha", "g" * 40), ("ci_status", "unknown"), ("evidence_ref", " "),
+            ("summary_lines", ["x"] * 6), ("summary_lines", ["x\ny"]), ("summary_lines", [" "]),
+            ("decision_options", []), ("decision_options", [{"label": "X"}] * 2),
+            ("decision_options", [{"label": "X", "description": " "}] * 2),
+        ]:
+            with self.subTest(field=field, value=value):
+                self.pack = {**MINIMAL, field: value}
+                self.invoke()
+                self.assert_no_post(2)
+                self.assertIn(field, self.err)
+        for field in MINIMAL:
+            self.pack = MINIMAL.copy()
+            del self.pack[field]
+            self.invoke()
+            self.assert_no_post(2)
+            self.assertIn(field, self.err)
+
+    def test_env_file_and_process_precedence(self):
+        self.env_file.write_text(f'OTHER=ignored\nexport FACTORY_INGEST_TOKEN="{self.file_token}" # ok\n')
+        self.server.responses = [(201, RECEIPT), (200, RECEIPT)]
+        self.invoke()
+        self.assertEqual(self.code, 0)
+        self.assertTrue(self.server.requests[-1][1]["Authorization"] == "Bearer " + self.token)
+        del os.environ[cli.TOKEN_KEY]
+        self.invoke()
+        self.assertEqual(self.code, 0)
+        self.assertTrue(self.server.requests[-1][1]["Authorization"] == "Bearer " + self.file_token)
+
+    def test_fail_closed_missing_empty_and_invalid_credentials(self):
+        del os.environ[cli.TOKEN_KEY]
+        self.invoke()
+        self.assert_no_post(3)
+        self.assertIn(cli.TOKEN_KEY, self.err)
+        for value in ("", "   ", "''", '"unterminated'):
+            self.env_file.write_text(f"FACTORY_INGEST_TOKEN={value}\n")
+            self.invoke()
+            self.assert_no_post(3)
+        self.env_file.write_text(f"FACTORY_INGEST_TOKEN={self.file_token}\n")
+        for value in ("", " ", self.token + "\r\nInjected"):
+            os.environ[cli.TOKEN_KEY] = value
+            self.invoke()
+            self.assert_no_post(3)
+
+    def test_4xx_never_retried(self):
+        for status, error, code in [(400, "validation_error", 4), (401, "unauthorized", 5),
+                                    (409, "fingerprint_mismatch", 6)]:
+            with self.subTest(status=status):
+                self.server.requests.clear()
+                self.server.responses = [(status, {"error": error, "field": "round", "debug": self.token})]
+                self.invoke()
+                self.assertEqual(self.code, code)
+                self.assertIn(error, self.err)
+                self.assertIn(str(status), self.err)
+                if status == 400:
+                    self.assertIn("field=round", self.err)
+                self.assertEqual(self.out, "")
+                self.assertEqual(self.delays, [])
+                self.assertEqual(len(self.server.requests), 1)
+
+    def test_drop_then_503_then_idempotent_receipt(self):
+        self.server.responses = [(None, None), (503, {}), (200, RECEIPT)]
+        self.invoke()
+        self.assertEqual(self.code, 0)
+        self.assertEqual(json.loads(self.out), RECEIPT)
+        self.assertEqual(self.delays, [1, 2])
+        self.assertEqual(len(self.server.requests), 3)
+        self.assertEqual(len({r[2] for r in self.server.requests}), 1)
+
+    def test_retry_bound(self):
+        self.server.responses = [(500, {"error": self.token})] * 3 + [(200, RECEIPT)]
+        self.invoke()
+        self.assertEqual(self.code, 7)
+        self.assertIn("500", self.err)
+        self.assertEqual(self.delays, [1, 2])
+        self.assertEqual(len(self.server.requests), 3)
+
+    def test_transport_exception_is_not_printed(self):
+        with patch.object(cli, "post", side_effect=TimeoutError(self.token)) as post:
+            self.invoke()
+        self.assertEqual(self.code, 7)
+        self.assertEqual(post.call_count, 3)
+        self.assertIn("network", self.err)
+
+    def test_bad_receipts_and_redirect_do_not_succeed(self):
+        for status, data in [(200, {"registered": False, "reason": "FIX_IMPL"}),
+                             (201, {"registered": True}), (302, {}), (429, {}),
+                             (200, {**RECEIPT, "case_id": self.token})]:
+            self.server.responses = [(status, data)]
+            self.invoke()
+            self.assertEqual(self.code, 8)
+            self.assertEqual(self.delays, [])
+            self.assertEqual(self.out, "")
+
+    def test_credential_echo_in_field_and_input_is_suppressed(self):
+        self.server.responses = [(400, {"field": self.token})]
+        self.invoke()
+        self.assertEqual(self.code, 4)
+        self.server.requests.clear()
+        self.pack["summary_lines"] = [self.token]
+        self.invoke("--dry-run")
+        self.assert_no_post(2)
+        self.invoke()
+        self.assert_no_post(2)
+
+    def test_invalid_json_is_not_echoed(self):
+        self.file.write_text('{"bad": "' + self.token, encoding="utf-8")
+        stdout, stderr = StringIO(), StringIO()
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            self.code = cli.main([str(self.file), "--base-url", self.url])
+        self.assertEqual(self.code, 2)
+        self.assertFalse(self.token in stdout.getvalue() + stderr.getvalue())
+        self.assertFalse(self.server.requests)
+
+    def test_reject_unsafe_base_before_connecting(self):
+        for base in ("http://example.invalid", "https://user@example.invalid", "https://x.invalid/?q"):
+            with patch.object(cli, "post") as post:
+                self.invoke("--base-url", base)
+                self.assert_no_post(2)
+                post.assert_not_called()
+
+    def test_default_and_staging_origins_without_network(self):
+        self.file.write_text(json.dumps(self.pack), encoding="utf-8")
+        for args, expected in [([], "chat.hedgetheapp.dev"),
+                               (["--base-url", "https://stg.hedgetheapp.dev/"], "stg.hedgetheapp.dev")]:
+            with patch.object(cli.http.client, "HTTPSConnection") as https:
+                response = https.return_value.getresponse.return_value.__enter__.return_value
+                response.status = 201
+                response.read.return_value = json.dumps(RECEIPT).encode()
+                with redirect_stdout(StringIO()) as stdout, redirect_stderr(StringIO()) as stderr:
+                    code = cli.main([str(self.file), *args])
+                self.assertFalse(self.token in stdout.getvalue() + stderr.getvalue())
+                self.assertEqual(code, 0)
+                https.assert_called_once_with(expected, None, timeout=10)
+
+
+if __name__ == "__main__":
+    unittest.main()
