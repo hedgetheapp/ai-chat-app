@@ -123,7 +123,7 @@ export function registerCaseRoutes(app: Hono<AppEnv>, now: () => number) {
     }
     const t = now(),
       stamp = new Date(t).toISOString(),
-      id = editing ? pathId! : newId(t);
+      id = editing && pathId !== null ? pathId : newId(t);
     const keys = Object.keys(values),
       binds = Object.values(values);
     const rev = editing ? Number(expected) + 1 : 1,
