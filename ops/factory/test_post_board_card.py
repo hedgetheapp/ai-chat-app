@@ -1,14 +1,12 @@
-"""Exercise the CLI and HTTP framing with a local stub or in-memory sockets."""
+"""Exercise the CLI and HTTP framing with an in-memory HTTP stub."""
 
 from contextlib import redirect_stderr, redirect_stdout
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler
 from io import BytesIO, StringIO
 import json
 import os
 from pathlib import Path
 import secrets
-import tempfile
-import threading
 import unittest
 from unittest.mock import Mock, patch
 
@@ -69,48 +67,45 @@ def memory_socket(server):
 
 
 class PostBoardCardTest(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        try:
-            cls.server = HTTPServer(("127.0.0.1", 0), Stub)
-        except PermissionError:
-            cls.server = Mock()
-            cls.url = "http://127.0.0.1:8080"
-            sockets = patch("socket.create_connection", side_effect=lambda *a: memory_socket(cls.server))
-            sockets.start()
-            cls.addClassCleanup(sockets.stop)
-        else:
-            cls.url = f"http://127.0.0.1:{cls.server.server_port}"
-            thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
-            thread.start()
-            cls.addClassCleanup(cls.server.server_close)
-            cls.addClassCleanup(thread.join)
-            cls.addClassCleanup(cls.server.shutdown)
-
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory(dir=Path(__file__).parent)
-        self.addCleanup(tmp.cleanup)
-        self.file = Path(tmp.name) / "pack.json"
-        self.env_file = Path(tmp.name) / "test.env"
+        self.server = Mock(requests=[], responses=[])
+        self.url = "http://127.0.0.1:8080"
+        sockets = patch("socket.create_connection", side_effect=lambda *a: memory_socket(self.server))
+        sockets.start()
+        self.addCleanup(sockets.stop)
+        self.env_text = None
         self.token = secrets.token_urlsafe()
+        self.operational_token = secrets.token_urlsafe()
         self.file_token = secrets.token_urlsafe()
-        environment = patch.dict(os.environ, {cli.TOKEN_KEY: self.token, "HOME": tmp.name}, clear=True)
+        environment = patch.dict(os.environ, {
+            "FACTORY_INGEST_TOKEN_TEST": self.token,
+            "FACTORY_INGEST_TOKEN": self.operational_token,
+            "HOME": str(Path(__file__).parent),
+        }, clear=True)
         environment.start()
         self.addCleanup(environment.stop)
-        self.server.requests = []
-        self.server.responses = []
         self.pack = MINIMAL.copy()
 
-    def invoke(self, *args, stub=True):
-        self.file.write_text(json.dumps(self.pack), encoding="utf-8")
+    def invoke(self, *args, stub=True, raw_payload=None):
+        payload = json.dumps(self.pack) if raw_payload is None else raw_payload
         stdout, stderr = StringIO(), StringIO()
         target = ["--base-url", self.url, "--allow-loopback"] if stub else []
-        with redirect_stdout(stdout), redirect_stderr(stderr), patch("time.sleep") as sleep:
-            self.code = cli.main([str(self.file), *target, "--env-file", str(self.env_file), *args])
+        with redirect_stdout(stdout), redirect_stderr(stderr), patch("time.sleep") as sleep, \
+                patch.object(Path, "read_text", return_value=payload), \
+                patch.object(Path, "open", autospec=True) as self.open_env, \
+                patch.object(cli, "read_token", wraps=cli.read_token) as self.read_operational:
+            if self.env_text is None:
+                self.open_env.side_effect = FileNotFoundError
+            else:
+                self.open_env.return_value = StringIO(self.env_text)
+            self.code = cli.main(["pack.json", *target, *args])
         self.out, self.err = stdout.getvalue(), stderr.getvalue()
         self.delays = [call.args[0] for call in sleep.call_args_list]
-        for secret in (self.token, self.file_token):
+        for secret in (self.token, self.operational_token, self.file_token):
             self.assertFalse(secret in self.out + self.err, "credential leaked to output")
+        if stub or "--allow-loopback" in args:
+            self.read_operational.assert_not_called()
+            self.open_env.assert_not_called()
 
     def assert_no_post(self, code):
         self.assertEqual(self.code, code)
@@ -155,6 +150,7 @@ class PostBoardCardTest(unittest.TestCase):
 
     def test_dry_run_normalizes_without_credentials(self):
         del os.environ[cli.TOKEN_KEY]
+        del os.environ[cli.TEST_TOKEN_KEY]
         self.pack.update(title="ignored", task_id="  Task  ", pr_number=None, evidence_ref=None,
                          summary_lines=[" テスト "] * 5, decision_options=[
                              {"label": "B", "description": "Second", "id": "reject"},
@@ -243,30 +239,102 @@ class PostBoardCardTest(unittest.TestCase):
             self.assertIn(field, self.err)
 
     def test_env_file_and_process_precedence(self):
-        self.env_file.write_text(f'OTHER=ignored\nexport FACTORY_INGEST_TOKEN="{self.file_token}" # ok\n')
-        self.server.responses = [(201, RECEIPT), (200, RECEIPT)]
-        self.invoke()
-        self.assertEqual(self.code, 0)
-        self.assertTrue(self.server.requests[-1][1]["Authorization"] == "Bearer " + self.token)
-        del os.environ[cli.TOKEN_KEY]
-        self.invoke()
-        self.assertEqual(self.code, 0)
-        self.assertTrue(self.server.requests[-1][1]["Authorization"] == "Bearer " + self.file_token)
+        self.env_text = f'OTHER=ignored\nexport FACTORY_INGEST_TOKEN="{self.file_token}" # ok\n'
+        with patch.object(cli, "post", return_value=(201, json.dumps(RECEIPT).encode())) as post:
+            self.invoke("--env-file", "test.env", stub=False)
+            self.assertEqual(self.code, 0)
+            self.open_env.assert_not_called()
+            self.assertTrue(post.call_args.args[2] == self.operational_token)
+            del os.environ[cli.TOKEN_KEY]
+            self.invoke("--env-file", "test.env", stub=False)
+            self.assertEqual(self.code, 0)
+            self.open_env.assert_called_once_with(Path("test.env"), encoding="utf-8")
+            self.assertTrue(post.call_args.args[2] == self.file_token)
 
-    def test_fail_closed_missing_empty_and_invalid_credentials(self):
-        del os.environ[cli.TOKEN_KEY]
+    @patch.object(cli, "deliver")
+    def test_loopback_rejects_missing_empty_and_invalid_test_token(self, deliver):
+        del os.environ[cli.TEST_TOKEN_KEY]
         self.invoke()
         self.assert_no_post(3)
+        self.assertIn(cli.TEST_TOKEN_KEY, self.err)
+        del os.environ[cli.TOKEN_KEY]
+        self.env_text = f"FACTORY_INGEST_TOKEN={self.file_token}\n"
+        self.invoke("--env-file", "test.env")
+        self.assert_no_post(3)
+        for value in ("", " ", self.token + "\r\n"):
+            os.environ[cli.TEST_TOKEN_KEY] = value
+            self.invoke("--env-file", "test.env")
+            self.assert_no_post(3)
+        deliver.assert_not_called()
+
+    def test_loopback_uses_only_test_token(self):
+        self.env_text = f"FACTORY_INGEST_TOKEN={self.file_token}\n"
+        self.server.responses = [(201, RECEIPT), (200, RECEIPT)]
+        self.invoke("--env-file", "test.env")
+        self.assertEqual(self.code, 0)
+        del os.environ[cli.TOKEN_KEY]
+        self.invoke()
+        self.assertEqual(self.code, 0)
+        self.assertEqual(len(self.server.requests), 2)
+        for _, headers, _ in self.server.requests:
+            self.assertTrue(headers.get_all("Authorization") == ["Bearer " + self.token])
+
+    @patch.object(cli, "deliver")
+    def test_loopback_flag_rejects_operational_origins_before_token_access(self, deliver):
+        targets = [()] + [("--base-url", origin + suffix)
+                          for origin in cli.ALLOWED_ORIGINS for suffix in ("", "/", ":443", ":443/")]
+        for args in targets:
+            for flags in ((), ("--dry-run",)):
+                with self.subTest(args=args, flags=flags), patch.object(cli, "os") as cli_os:
+                    self.invoke("--allow-loopback", *args, *flags, stub=False)
+                    self.assert_no_post(2)
+                    self.assertEqual(cli_os.environ.mock_calls, [])
+        deliver.assert_not_called()
+
+    @patch.object(cli, "deliver")
+    def test_operational_origins_reject_test_token_alone(self, deliver):
+        del os.environ[cli.TOKEN_KEY]
+        for origin in cli.ALLOWED_ORIGINS:
+            with self.subTest(origin=origin):
+                self.invoke("--base-url", origin, stub=False)
+                self.assert_no_post(3)
+                self.open_env.assert_called_once_with(Path("~/factory/.env").expanduser(), encoding="utf-8")
+        deliver.assert_not_called()
+
+    def test_dry_run_checks_only_the_selected_token_source(self):
+        self.pack["summary_lines"] = [self.token]
+        self.invoke("--dry-run", "--env-file", "test.env")
+        self.assert_no_post(2)
+        self.pack["summary_lines"] = [self.operational_token]
+        self.invoke("--dry-run", stub=False)
+        self.assert_no_post(2)
+        del os.environ[cli.TOKEN_KEY]
+        self.env_text = f"FACTORY_INGEST_TOKEN={self.file_token}\n"
+        self.pack["summary_lines"] = [self.file_token]
+        self.invoke("--dry-run", stub=False)
+        self.assert_no_post(2)
+        self.env_text = None
+        self.pack = MINIMAL.copy()
+        self.invoke("--dry-run", stub=False)
+        self.assert_no_post(0)
+
+    @patch.object(cli, "post")
+    def test_fail_closed_missing_empty_and_invalid_credentials(self, post):
+        del os.environ[cli.TOKEN_KEY]
+        self.invoke(stub=False)
+        self.assert_no_post(3)
         self.assertIn(cli.TOKEN_KEY, self.err)
-        for value in ("", "   ", "''", '"unterminated'):
-            self.env_file.write_text(f"FACTORY_INGEST_TOKEN={value}\n")
-            self.invoke()
+        for value in ("", "   ", "''", '"' + self.file_token):
+            self.env_text = f"FACTORY_INGEST_TOKEN={value}\n"
+            self.invoke(stub=False)
             self.assert_no_post(3)
-        self.env_file.write_text(f"FACTORY_INGEST_TOKEN={self.file_token}\n")
-        for value in ("", " ", self.token + "\r\nInjected"):
+        self.env_text = f"FACTORY_INGEST_TOKEN={self.file_token}\n"
+        for value in ("", " ", self.operational_token + "\r\n"):
             os.environ[cli.TOKEN_KEY] = value
-            self.invoke()
+            self.invoke(stub=False)
             self.assert_no_post(3)
+            self.open_env.assert_not_called()
+        post.assert_not_called()
 
     def test_4xx_never_retried(self):
         for status, error, code in [(400, "validation_error", 4), (401, "unauthorized", 5),
@@ -371,14 +439,9 @@ class PostBoardCardTest(unittest.TestCase):
         self.assert_no_post(2)
 
     def test_invalid_json_is_not_echoed(self):
-        self.file.write_text('{"bad": "' + self.token, encoding="utf-8")
-        stdout, stderr = StringIO(), StringIO()
-        with redirect_stdout(stdout), redirect_stderr(stderr):
-            self.code = cli.main([str(self.file), "--base-url", self.url, "--allow-loopback"])
-        self.assertEqual(self.code, 2)
-        self.assertIn("JSON", stderr.getvalue())
-        self.assertFalse(self.token in stdout.getvalue() + stderr.getvalue())
-        self.assertFalse(self.server.requests)
+        self.invoke(raw_payload='{"bad": "' + self.token)
+        self.assert_no_post(2)
+        self.assertIn("JSON", self.err)
 
     def test_reject_unsafe_base_before_connecting(self):
         for base in (
@@ -426,6 +489,8 @@ class PostBoardCardTest(unittest.TestCase):
                 self.invoke(*args, stub=False)
                 self.assertEqual(self.code, 0)
                 https.assert_called_once_with(expected, port, timeout=10)
+                headers = https.return_value.request.call_args.args[3]
+                self.assertTrue(headers["Authorization"] == "Bearer " + self.operational_token)
 
 
 if __name__ == "__main__":

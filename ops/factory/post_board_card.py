@@ -18,6 +18,7 @@ ALLOWED_ORIGINS = (DEFAULT_BASE, "https://stg.hedgetheapp.dev")
 DECISION_ORDER = ("approve", "reject")
 ENDPOINT = "/api/v1/factory/board-cards"
 TOKEN_KEY = "FACTORY_INGEST_TOKEN"
+TEST_TOKEN_KEY = "FACTORY_INGEST_TOKEN_TEST"
 RETRY_DELAYS = (1, 2)  # Seconds after failures 1 and 2, at most 3 attempts.
 TIMEOUT = 10
 # Same whitespace as JavaScript String.trim() in the shared schema.
@@ -127,10 +128,11 @@ def read_token(env_file):
 
 def parse_base(url, allow_loopback=False):
     # Check the raw input before urlsplit can discard controls or empty ?/#.
-    for origin in ALLOWED_ORIGINS:
-        if url in (origin, origin + "/", origin + ":443", origin + ":443/"):
-            return urlsplit(url)
-    if allow_loopback and re.fullmatch(
+    if not allow_loopback:
+        for origin in ALLOWED_ORIGINS:
+            if url in (origin, origin + "/", origin + ":443", origin + ":443/"):
+                return urlsplit(url)
+    elif re.fullmatch(
         r"https?://(?:127\.0\.0\.1|\[::1\]|localhost)(?::[0-9]+)?/?", url
     ):
         base = urlsplit(url)
@@ -176,7 +178,7 @@ def handle_response(status, data, token, fields):
     if status == 409:
         return fail(CONFLICT, "HTTP 409 fingerprint_mismatch: manual review required")
     if status == 401:
-        return fail(UNAUTHORIZED, "HTTP 401 unauthorized: check FACTORY_INGEST_TOKEN")
+        return fail(UNAUTHORIZED, "HTTP 401 unauthorized: check credentials")
     try:
         result = json.loads(data)
     except (ValueError, RecursionError):
@@ -217,14 +219,17 @@ def main(argv=None):
     parser.add_argument("payload", type=Path, help="one UTF-8 JSON file")
     parser.add_argument("--base-url", default=DEFAULT_BASE, help="worker origin (default: %(default)s)")
     parser.add_argument("--allow-loopback", action="store_true",
-                        help="allow loopback test servers with dummy credentials only")
-    parser.add_argument("--env-file", type=Path, default="~/factory/.env", help="default: %(default)s")
+                        help=f"require a loopback --base-url and use only {TEST_TOKEN_KEY}")
+    parser.add_argument("--env-file", type=Path, default="~/factory/.env",
+                        help="production or staging only (default: %(default)s)")
     parser.add_argument("--dry-run", action="store_true", help="print the validated payload without POST")
     args = parser.parse_args(argv)
 
     try:
         base = parse_base(args.base_url, args.allow_loopback)
     except ValueError:
+        if args.allow_loopback:
+            return fail(INVALID_INPUT, "--allow-loopback requires a loopback --base-url")
         return fail(INVALID_INPUT, "invalid --base-url: use production, staging or --allow-loopback for tests")
     try:
         payload = registration(json.loads(args.payload.read_text(encoding="utf-8")))
@@ -234,12 +239,16 @@ def main(argv=None):
         return fail(INVALID_INPUT, f"invalid or ineligible field={error}")
     except (OSError, ValueError, RecursionError):
         return fail(INVALID_INPUT, "cannot read a valid UTF-8 JSON payload")
-    try:
-        token = read_token(args.env_file)
-    except (OSError, ValueError, RuntimeError):
-        token = ""
+    if args.allow_loopback:
+        token = os.environ.get(TEST_TOKEN_KEY, "")
+    else:
+        try:
+            token = read_token(args.env_file)
+        except (OSError, ValueError, RuntimeError):
+            token = ""
     if not args.dry_run and not re.fullmatch(r"[A-Za-z0-9._~+/-]+=*", token):
-        return fail(TOKEN_ERROR, "FACTORY_INGEST_TOKEN missing, empty or invalid in environment or env file")
+        key = TEST_TOKEN_KEY if args.allow_loopback else TOKEN_KEY
+        return fail(TOKEN_ERROR, f"{key} missing, empty or invalid")
     if token and token in body:
         return fail(INVALID_INPUT, "credential found in payload")
     if args.dry_run:
