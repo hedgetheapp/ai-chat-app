@@ -152,6 +152,16 @@ internal sealed interface JobCancelOutcome {
 
     /** 取消 POST 自体が失敗した（成否不明を含む）。 */
     data class Failed(val error: ApiResult.Err) : JobCancelOutcome {
+        /**
+         * 取消 POST の成否が不明：応答自体が届かなかった（通信失敗）
+         * か、サーバーエラーのため処理されたか判断できない。サーバー
+         * が不変更だったとは言えないので、「状態変化なし」には倒さ
+         * ない（ラウンド3追加必須）。4xx 等の確定的な拒否は含まない。
+         */
+        val outcomeUnknown: Boolean
+            get() = !statusChangedOnPost &&
+                (error.kind == HttpKind.UNKNOWN || error.kind == HttpKind.SERVER_ERROR)
+
         // A POST rejection is not the preflight/no-send case.
         val statusChangedOnPost: Boolean get() {
             if (error.status != 409) return false

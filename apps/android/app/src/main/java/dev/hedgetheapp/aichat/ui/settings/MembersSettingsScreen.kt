@@ -227,6 +227,8 @@ internal class ArchiveVerificationTracker {
             outcome is JobCancelOutcome.StatusChanged ||
                 (outcome is JobCancelOutcome.Failed && outcome.statusChangedOnPost) ->
                 onJobStatusChanged()
+            outcome is JobCancelOutcome.Failed && outcome.outcomeUnknown ->
+                onCancelOutcomeUnknown()
             else -> {
                 cancellingJobIds = cancellingJobIds - jobId
                 return
@@ -305,6 +307,19 @@ internal class ArchiveVerificationTracker {
 
     /** 本体取得に失敗した。取り直しはまだ必要（再取得で継続できる）。 */
     fun onMemberFailed() {
+        needsMemberRefresh = true
+    }
+
+    /**
+     * 取消 POST の成否が不明（ラウンド3追加必須）：停止がサーバーで
+     * 進んでいる可能性を排除できないため、確認済みの保護一覧・本体
+     * 版は失効させ、現所有者の再確認が完了するまで確定できない状態
+     * に戻す。受付済みではないので [pendingStopJobIds] へは推測で
+     * 入れない。再取得は現所有者の recheck 経由でのみ始まり、旧
+     * 所有者は開始しない。停止の自動再送もしない。
+     */
+    fun onCancelOutcomeUnknown() {
+        invalidateReads()
         needsMemberRefresh = true
     }
 }
