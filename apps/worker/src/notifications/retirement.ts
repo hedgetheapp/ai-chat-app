@@ -3,10 +3,9 @@ import type { PushSubscriptionInput } from "@ai-chat-app/shared";
 export type Subscription = PushSubscriptionInput & { id: string; created_at: string };
 export type PushOutcome = "unsent" | "accepted" | "rejected" | "unknown" | "expired";
 
-// Only on release failure, use a private JSON suffix on the queue creation
-// timestamp. It survives claim, backoff and preference changes. Keep at most
-// one receipt per generation on this row, even across repeated rejections.
-const receipts = `CASE WHEN instr(created_at, '#') > 0
+// The private suffix survives claim, backoff and preference changes. Device
+// generations and the dispatch recovery record use separate JSON keys.
+export const receipts = `CASE WHEN instr(created_at, '#') > 0
   THEN substr(created_at, instr(created_at, '#') + 1) ELSE '{}' END`;
 
 // 0039 has no subscription status column. Append a private guard to created_at
@@ -34,7 +33,8 @@ export async function subscriptionGuard(
   const [created = sub.created_at] = sub.created_at.split("#");
   const retiring = `${created}#retiring:${generation}`;
   const prefix = `${created}#posting:${generation}:`;
-  const posting = `${prefix}${crypto.randomUUID()}:${queueId ?? ""}`;
+  const receiptId = queueId ?? `manual:${generation}`;
+  const posting = `${prefix}${crypto.randomUUID()}:${receiptId}`;
   const receiptPath = `$."${generation}"`;
   const retryDelete = sub.created_at === retiring;
 
@@ -50,7 +50,7 @@ export async function subscriptionGuard(
     const prior = sub.created_at;
     if (!prior.startsWith(prefix)) return false;
     const separator = prior.indexOf(":", prefix.length);
-    // Legacy reservations and standalone checks have no queue receipt.
+    // A legacy reservation without a receipt address stays closed.
     if (separator < 0 || separator === prior.length - 1) return true;
     try {
       const proof = await db
@@ -99,11 +99,37 @@ export async function subscriptionGuard(
         console.warn("notification_subscription_receipt_write_failed");
       }
     }
-    // A standalone test or unavailable receipt store has only the owner's
-    // local evidence. Retry that exact CAS while we still have it.
-    await change(posting, created).catch(() =>
+    const released = await change(posting, created).catch(() =>
       console.warn("notification_subscription_release_failed"),
     );
+    if (queueId || released) return;
+
+    // A manual test has no event to enqueue. Only if both exact releases
+    // failed, persist one non-deliverable receipt row per generation. 0039
+    // requires a kind even for this inert row. Never store the test payload.
+    try {
+      await db
+        .prepare(`INSERT INTO notification_queue
+          (id, user_id, kind, title, body, target_path, dedupe_key, deliver_after, created_at)
+          SELECT ?, ?, 'approval_waiting', '', '', '/', ?, 'manual',
+            strftime('%Y-%m-%dT%H:%M:%fZ', 'now') || '#' || json_object(?, ?)
+          FROM push_subscriptions WHERE ${matches} AND created_at = ?
+          ON CONFLICT(id) DO UPDATE SET created_at = excluded.created_at
+          WHERE notification_queue.user_id = excluded.user_id
+            AND notification_queue.deliver_after = 'manual'`)
+        .bind(
+          receiptId,
+          userId,
+          crypto.randomUUID(),
+          generation,
+          `${outcome}:${posting}`,
+          ...identity,
+          posting,
+        )
+        .run();
+    } catch {
+      console.warn("notification_subscription_receipt_write_failed");
+    }
   }
 
   async function reserve() {

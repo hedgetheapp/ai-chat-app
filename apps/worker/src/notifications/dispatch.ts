@@ -6,6 +6,7 @@ import type {
 import type { CaseRow } from "../board/cases";
 import { getPreferenceSnapshot, getPreferences, quietUntil } from "./preferences";
 import { type NotificationEnv, type Payload, sendPush } from "./providers";
+import { receipts } from "./retirement";
 
 type Kind = ReturnType<typeof NotificationKindSchema.parse>;
 export type OwnerNotification = Payload & { dedupe_key: string } & (
@@ -73,10 +74,16 @@ const currentPreferences = `EXISTS (
   SELECT 1 FROM notification_preferences WHERE user_id = ? AND updated_at = ?
 )`;
 
+// An earlier attempt's proof must become inert as soon as the claim changes.
+// Keep it separate from per-device receipts, which may still be needed.
+const ownsRecovery = `json_extract(${receipts}, '$.recovery.owner') = json_array(id, deliver_after)`;
+const recoveryDue = `json_extract(${receipts}, '$.recovery.due')`;
+const recoveryOutcome = `json_extract(${receipts}, '$.recovery.outcome')`;
+
 // 0039 stores queue state in deliver_after (TEXT). Plain ISO dates are due
 // times, including legacy rows. Only quiet holds follow preference changes.
 // A lease can expire during preparation, never after the first push starts.
-// A stranded sending token means the outcome is unknown: no automatic replay.
+// A sending token without an exact recovery record never expires.
 export async function deliverDueNotifications(
   env: NotificationEnv,
   userId: string,
@@ -114,6 +121,47 @@ export async function deliverDueNotifications(
     return result.meta.changes === rows.length;
   }
 
+  // Only the live owner knows that beforeSend aborted before POST, or that
+  // the batch was explicitly rejected. A lost beforeSend reply can leave
+  // either the lease or its generation-checked sending token in storage.
+  async function recordRecovery(rows: DueRow[], sending: string, outcome: "unsent" | "rejected") {
+    const due = outcome === "unsent" ? stamp : deadline;
+    const ids = JSON.stringify(rows.map((row) => row.id));
+    const owned = outcome === "unsent" ? [lease, sending] : [sending];
+    const target = `user_id = ? AND sent_at IS NULL AND id IN (SELECT value FROM json_each(?))`;
+    try {
+      const result = await db
+        .prepare(`UPDATE notification_queue
+          SET created_at = substr(created_at, 1, instr(created_at || '#', '#') - 1)
+            || '#' || json_set(${receipts}, '$.recovery',
+              json_object('owner', json_array(id, deliver_after), 'outcome', ?, 'due', ?))
+          WHERE ${target} AND deliver_after IN (SELECT value FROM json_each(?))`)
+        .bind(outcome, due, userId, ids, JSON.stringify(owned))
+        .run();
+      if (result.meta.changes === rows.length) return "failed";
+    } catch {
+      // The receipt itself might have committed. Check the exact outcome.
+    }
+    try {
+      const { results } = await db
+        .prepare(`SELECT deliver_after,
+            (${ownsRecovery} AND ${recoveryOutcome} = ? AND ${recoveryDue} = ?) AS recorded
+          FROM notification_queue WHERE ${target}`)
+        .bind(outcome, due, userId, ids)
+        .all<{ deliver_after: string; recorded: number | null }>();
+      if (results.length !== rows.length) return "claim_lost";
+      for (const row of results) {
+        // A retry move may itself have succeeded before its reply was lost.
+        if (outcome === "rejected" && row.deliver_after === `retry:${due}`) continue;
+        if (!owned.includes(row.deliver_after)) return "claim_lost";
+        if (!row.recorded) return "record_failed";
+      }
+      return "failed";
+    } catch {
+      return "record_failed";
+    }
+  }
+
   // A stale read can also wrongly return quiet or empty. Validate those
   // exits, and retry only while a different generation is actually present.
   async function refresh() {
@@ -141,6 +189,9 @@ export async function deliverDueNotifications(
              OR deliver_after BETWEEN 'unsent:' AND ?
              OR deliver_after BETWEEN 'retry:' AND ?
              OR deliver_after BETWEEN 'lease:' AND ?
+             OR ((deliver_after GLOB 'sending:*' OR deliver_after GLOB 'lease:*')
+               AND ${ownsRecovery} AND ${recoveryOutcome} IN ('unsent', 'rejected')
+               AND ${recoveryDue} <= ?)
            ) AND ${currentPreferences}
            RETURNING id, kind, title, body, target_path`,
         )
@@ -151,6 +202,7 @@ export async function deliverDueNotifications(
           `unsent:${stamp}`,
           `retry:${stamp}`,
           `lease:${stamp}:~`,
+          stamp,
           userId,
           generation,
         )
@@ -187,20 +239,28 @@ export async function deliverDueNotifications(
             target_path: "/",
           };
 
+    const sending = `sending:${token}:${generation}`;
+    let lostStartResponse = false;
     const delivery = await sendPush(env, userId, payload, now, {
       // One stable row can hold per-device release receipts for the batch.
       // Its delivery state alone says nothing about any particular device.
       queueId: first.id,
       async beforeSend() {
-        const sending = `sending:${token}`;
-        if (!(await move(active, sending))) return false;
+        try {
+          if (!(await move(active, sending))) return false;
+        } catch {
+          lostStartResponse = true;
+          return false;
+        }
         claim = sending;
         return true;
       },
     });
     if (!delivery) {
-      if (await refresh()) continue;
-      return { status: "claim_lost" } as const;
+      // A generation mismatch can be retried under the existing lease. On
+      // an exception we must first account for a possibly committed move.
+      if (!lostStartResponse && (await refresh())) continue;
+      return { status: await recordRecovery(active, sending, "unsent") } as const;
     }
     const {
       sent,
@@ -242,13 +302,27 @@ export async function deliverDueNotifications(
     let next = expired ? "expired" : "noop";
     if (unknown) next = "unknown";
     else if (failed) next = `${claim === lease ? "unsent" : "retry"}:${deadline}`;
+    // Only a started batch with no acceptance, ambiguity or retirement
+    // can use rejection as the reason to recover a failed retry move.
+    const rejected =
+      claim === sending &&
+      failed > 0 &&
+      !unknown &&
+      !expiryObserved &&
+      !expired &&
+      !retirementPending;
     try {
       if (await move(active, next)) return { status, ...counts } as const;
     } catch (error) {
       // If both retirement and queue storage fail, the pre-POST guards
       // remain authoritative. Do not infer an empty destination list.
-      if (!retirementPending) throw error;
-      return { status: "record_failed", ...counts } as const;
+      if (!rejected) {
+        if (!retirementPending) throw error;
+        return { status: "record_failed", ...counts } as const;
+      }
+    }
+    if (rejected) {
+      return { status: await recordRecovery(active, sending, "rejected"), ...counts } as const;
     }
     if (claim === lease && (await refresh())) continue;
     return { status: "claim_lost", ...counts } as const;

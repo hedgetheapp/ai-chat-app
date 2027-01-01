@@ -67,10 +67,12 @@ const fetchMock = vi.fn(
 
 const afterPreferenceRead = vi.fn(async () => {});
 const afterReservation = vi.fn(async () => {});
+const afterQueueWrite = vi.fn(async () => {});
 
 beforeEach(() => {
   afterPreferenceRead.mockReset();
   afterReservation.mockReset();
+  afterQueueWrite.mockReset();
   sqlite = new DatabaseSync(":memory:");
   sqlite.exec(migration);
   const db = {
@@ -105,6 +107,9 @@ beforeEach(() => {
                 String(args[0]).includes("#posting:")
               ) {
                 await afterReservation();
+              }
+              if (meta.changes && sql.startsWith("UPDATE notification_queue")) {
+                await afterQueueWrite();
               }
               return { meta };
             },
@@ -825,6 +830,76 @@ describe("subscription guard recovery", () => {
     await configureWebPush();
   });
 
+  it("delivers a new queued event after a manual 201 with both releases down", async () => {
+    failRelease();
+    expect(await (await request("test", "POST")).json()).toMatchObject({ status: "sent", sent: 1 });
+    expectReceipt("accepted");
+    sqlite.exec("DROP TRIGGER fail_release");
+    expect((await deliverDueNotifications(env, owner, later)).status).toBe("empty");
+    expect(await dispatchOwnerNotification(env, owner, event, later)).toMatchObject({
+      status: "sent",
+      notifications: 1,
+    });
+    expect(queue().find((row) => row.dedupe_key === event.dedupe_key)?.sent_at).toBe(
+      new Date(later).toISOString(),
+    );
+    expect((await deliverDueNotifications(env, owner, end)).status).toBe("empty");
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([web.endpoint, web.endpoint]);
+    expect(guard()).toBe(stamp);
+  });
+
+  it("allows a fresh manual check after a manual 503 with both releases down", async () => {
+    failRelease();
+    fetchMock.mockResolvedValueOnce(new Response(null, { status: 503 }));
+    expect(await (await request("test", "POST")).json()).toMatchObject({ status: "failed" });
+    expectReceipt("rejected");
+    sqlite.exec("DROP TRIGGER fail_release");
+    let competing: unknown;
+    fetchMock.mockImplementationOnce(async () => {
+      competing = await (await request("test", "POST")).json();
+      return new Response(null, { status: 201 });
+    });
+    expect(await (await request("test", "POST")).json()).toMatchObject({ status: "sent" });
+    expect(competing).toMatchObject({ status: "failed", sent: 0 });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(guard()).toBe(stamp);
+  });
+
+  it("recovers a manual reservation lost before POST but keeps an unproven legacy guard", async () => {
+    failRelease();
+    afterReservation.mockRejectedValueOnce(new Error("lost"));
+    expect(await (await request("test", "POST")).json()).toMatchObject({ status: "failed" });
+    expect(fetchMock).not.toHaveBeenCalled();
+    const marker = String(guard());
+    expectReceipt("unsent");
+    sqlite.exec("DROP TRIGGER fail_release");
+    const replace = sqlite.prepare("UPDATE push_subscriptions SET created_at = ?");
+    replace.run(marker.replace(/(#posting:[^:]+:[^:]+:).*$/, "$1"));
+    expect(await (await request("test", "POST")).json()).toMatchObject({ status: "failed" });
+    expect(fetchMock).not.toHaveBeenCalled();
+    replace.run(marker);
+    expect(await (await request("test", "POST")).json()).toMatchObject({ status: "sent" });
+    expect(fetchMock).toHaveBeenCalledOnce();
+  });
+
+  it("keeps a later unknown manual POST blocked despite a previous acceptance", async () => {
+    failRelease();
+    await request("test", "POST");
+    sqlite.exec("DROP TRIGGER fail_release");
+    fetchMock.mockImplementationOnce(async () => {
+      failRelease();
+      throw new Error("lost");
+    });
+    expect(await (await request("test", "POST")).json()).toMatchObject({ status: "failed" });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    sqlite.exec("DROP TRIGGER fail_release");
+    expect(await dispatchOwnerNotification(env, owner, event, end)).toMatchObject({
+      status: "failed",
+      blocked: 1,
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
   it("sends only a new event after a 201 and a failed release", async () => {
     failRelease();
     expect((await dispatchOwnerNotification(env, owner, event, now)).status).toBe("sent");
@@ -893,6 +968,164 @@ describe("subscription guard recovery", () => {
     expect(fetchMock).not.toHaveBeenCalled();
     expect((await deliverDueNotifications(env, owner, extended)).status).toBe("sent");
     expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("queue transition recovery", () => {
+  const later = now + 300_000;
+  const guard = () => sqlite.prepare("SELECT created_at FROM push_subscriptions").get()?.created_at;
+
+  beforeEach(async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    await configureWebPush();
+  });
+
+  function failRetry() {
+    sqlite.exec(`CREATE TRIGGER fail_retry BEFORE UPDATE OF deliver_after ON notification_queue
+      WHEN NEW.deliver_after GLOB 'retry:*'
+      BEGIN SELECT RAISE(ABORT, 'retry unavailable'); END`);
+  }
+
+  it.each(["unapplied", "committed", "ignored"])(
+    "rechecks quiet after a sending write error (%s)",
+    async (mode) => {
+      if (mode === "committed") {
+        afterQueueWrite.mockRejectedValueOnce(new Error("lost sending response"));
+      } else {
+        sqlite.exec(`CREATE TRIGGER fail_sending BEFORE UPDATE OF deliver_after ON notification_queue
+        WHEN NEW.deliver_after GLOB 'sending:*'
+        BEGIN SELECT RAISE(${mode === "ignored" ? "IGNORE" : "ABORT, 'sending unavailable'"}); END`);
+      }
+      const result = await dispatchOwnerNotification(env, owner, event, now).catch(() => null);
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(guard()).toBe(stamp);
+      expect(queue()[0]?.deliver_after).toMatch(mode === "committed" ? /^sending:/ : /^lease:/);
+      sqlite.exec("DROP TRIGGER IF EXISTS fail_sending");
+      await request("preferences", "PUT", prefs);
+      expect((await deliverDueNotifications(env, owner, now + 1)).status).toBe("quiet");
+      expect(fetchMock).not.toHaveBeenCalled();
+      await request("preferences", "PUT", { ...prefs, quiet_hours_enabled: false });
+      expect((await deliverDueNotifications(env, owner, now + 2)).status).toBe("sent");
+      expect((await deliverDueNotifications(env, owner, end)).status).toBe("empty");
+      expect(fetchMock).toHaveBeenCalledOnce();
+      expect(result).toMatchObject({ status: "failed" });
+    },
+  );
+
+  it("reads back a lost recovery receipt and ignores another owner's sending row", async () => {
+    afterQueueWrite
+      .mockImplementationOnce(async () => {
+        sqlite.exec(`INSERT INTO notification_queue
+        SELECT 'other', user_id, kind, title, body, target_path, 'other', 'sending:other',
+          NULL, created_at FROM notification_queue`);
+        await request("preferences", "PUT", prefs);
+        throw new Error("lost sending response");
+      })
+      .mockRejectedValueOnce(new Error("lost receipt response"));
+    expect(await dispatchOwnerNotification(env, owner, event, now)).toMatchObject({
+      status: "failed",
+    });
+    expect(afterQueueWrite).toHaveBeenCalledTimes(2);
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect((await deliverDueNotifications(env, owner, later)).status).toBe("quiet");
+    expect(await deliverDueNotifications(env, owner, end)).toMatchObject({
+      status: "sent",
+      notifications: 1,
+    });
+    expect(queue()[1]).toMatchObject({
+      deliver_after: "sending:other",
+      created_at: stamp,
+      sent_at: null,
+    });
+    expect(fetchMock).toHaveBeenCalledOnce();
+  });
+
+  it("does not recover a replaced sending token or an unwritten receipt", async () => {
+    afterQueueWrite.mockImplementationOnce(async () => {
+      sqlite.exec("UPDATE notification_queue SET deliver_after = 'sending:other'");
+      throw new Error("lost sending response");
+    });
+    expect((await dispatchOwnerNotification(env, owner, event, now)).status).toBe("claim_lost");
+    afterQueueWrite.mockImplementationOnce(async () => {
+      sqlite.exec(`CREATE TRIGGER no_receipt BEFORE UPDATE OF created_at ON notification_queue
+        BEGIN SELECT RAISE(ABORT, 'storage unavailable'); END`);
+      throw new Error("lost sending response");
+    });
+    expect(
+      (await dispatchOwnerNotification(env, owner, { ...event, dedupe_key: "next" }, now)).status,
+    ).toBe("record_failed");
+    sqlite.exec("DROP TRIGGER no_receipt");
+    expect((await deliverDueNotifications(env, owner, end)).status).toBe("empty");
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("retries a 503 only after backoff when the retry move fails", async () => {
+    failRetry();
+    fetchMock.mockResolvedValueOnce(new Response(null, { status: 503 }));
+    const result = await dispatchOwnerNotification(env, owner, event, now).catch(() => null);
+    expect(guard()).toBe(stamp);
+    expect(queue()[0]?.deliver_after).toMatch(/^sending:/);
+    sqlite.exec("DROP TRIGGER fail_retry");
+    await request("preferences", "PUT", prefs);
+    await request("preferences", "PUT", { ...prefs, quiet_hours_enabled: false });
+    expect((await deliverDueNotifications(env, owner, later - 1)).status).toBe("empty");
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect((await deliverDueNotifications(env, owner, later)).status).toBe("sent");
+    expect(queue()).toMatchObject([
+      { dedupe_key: event.dedupe_key, sent_at: new Date(later).toISOString() },
+    ]);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(result).toMatchObject({ status: "failed" });
+  });
+
+  it("preserves both receipts when a 503 retry changes zero rows and release fails", async () => {
+    sqlite.exec(`CREATE TRIGGER ignore_retry BEFORE UPDATE OF deliver_after ON notification_queue
+      WHEN NEW.deliver_after GLOB 'retry:*'
+      BEGIN SELECT RAISE(IGNORE); END;
+      CREATE TRIGGER no_release BEFORE UPDATE OF created_at ON push_subscriptions
+      WHEN OLD.created_at GLOB '*#posting:*'
+      BEGIN SELECT RAISE(ABORT, 'release unavailable'); END`);
+    fetchMock.mockResolvedValueOnce(new Response(null, { status: 503 }));
+    expect((await dispatchOwnerNotification(env, owner, event, now)).status).toBe("failed");
+    expect(queue()[0]?.created_at).toContain(`rejected:${guard()}`);
+    sqlite.exec("DROP TRIGGER no_release; DROP TRIGGER ignore_retry");
+    expect((await deliverDueNotifications(env, owner, later - 1)).status).toBe("empty");
+    expect((await deliverDueNotifications(env, owner, later)).status).toBe("sent");
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(guard()).toBe(stamp);
+  });
+
+  it("binds a 503 receipt to its row and claim through a later unknown POST", async () => {
+    failRetry();
+    fetchMock.mockResolvedValueOnce(new Response(null, { status: 503 }));
+    expect((await dispatchOwnerNotification(env, owner, event, now)).status).toBe("failed");
+    sqlite.exec(`DROP TRIGGER fail_retry;
+      INSERT INTO notification_queue
+        SELECT 'copy', user_id, kind, title, body, target_path, 'copy', deliver_after,
+          NULL, created_at FROM notification_queue`);
+    fetchMock.mockImplementationOnce(async () => {
+      sqlite.exec(`CREATE TRIGGER no_result BEFORE UPDATE ON notification_queue
+        BEGIN SELECT RAISE(ABORT, 'storage unavailable'); END`);
+      throw new Error("lost POST response");
+    });
+    await deliverDueNotifications(env, owner, later).catch(() => null);
+    sqlite.exec("DROP TRIGGER no_result");
+    expect(queue()[0]?.deliver_after).toMatch(/^sending:/);
+    expect(queue()[1]?.deliver_after).not.toBe(queue()[0]?.deliver_after);
+    expect((await deliverDueNotifications(env, owner, end)).status).toBe("empty");
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("recognizes an applied retry after response loss", async () => {
+    afterQueueWrite
+      .mockImplementationOnce(async () => {})
+      .mockRejectedValueOnce(new Error("lost retry response"));
+    fetchMock.mockResolvedValueOnce(new Response(null, { status: 503 }));
+    expect((await dispatchOwnerNotification(env, owner, event, now)).status).toBe("failed");
+    expect(queue()[0]?.deliver_after).toBe(`retry:${new Date(later).toISOString()}`);
+    expect((await deliverDueNotifications(env, owner, later - 1)).status).toBe("empty");
+    expect((await deliverDueNotifications(env, owner, later)).status).toBe("sent");
+    expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 });
 
