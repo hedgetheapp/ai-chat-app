@@ -164,17 +164,25 @@ class TasksHolderRound7Test {
     // ---- Required 21: a reverted change is not restored ----
 
     @Test
-    fun changeRevertedToBaselineAfterConflictIsNotRestored() {
+    fun changeRevertedToBaselineAfterConflictIsNotRestored() = withdrawConflictEdits(false)
+
+    @Test
+    fun withdrawingAllEditsAfterConflictLeavesNoDraftOnReopen() = withdrawConflictEdits(true)
+
+    private fun withdrawConflictEdits(all: Boolean) {
         val day = today
+        val writes = AtomicInteger(0)
         MockWebServer().use { server ->
             server.dispatcher = object : Dispatcher() {
                 override fun dispatch(request: RecordedRequest): MockResponse {
                     val path = request.path ?: ""
                     return when {
-                        path.startsWith("/api/v1/tasks/") && request.method == "PATCH" ->
+                        path.startsWith("/api/v1/tasks/") && request.method == "PATCH" -> {
+                            writes.incrementAndGet()
                             MockResponse().setResponseCode(409).setBody(
                                 """{"error":"stale_state","current":${taskJson("task-a", "サーバー側タイトル", day.toString(), 5)}}"""
                             )
+                        }
                         path == "/api/v1/tasks/dates/$day" -> json(
                             datedJson(day.toString(), listOf(taskJson("task-a", "サーバー側タイトル", day.toString(), 5)))
                         )
@@ -197,6 +205,20 @@ class TasksHolderRound7Test {
                 )
                 // The user REVERTS the title to the latest baseline
                 // value and only appends to the description.
+                if (all) {
+                    holder.updateEditDraft { it.copy(title = "サーバー側タイトル") }
+                    holder.closeEditor()
+                    assertNull(holder.flow.value.editReapply)
+                    holder.openEditor(task("task-a", "サーバー側タイトル", day, 5))
+                    val reopened = holder.flow.value
+                    assertNull(reopened.editReapply)
+                    assertEquals("サーバー側タイトル", reopened.visibleDraft(reopened.editing!!).title)
+                    holder.saveCurrentEdit()
+                    awaitTrue { !holder.flow.value.savingEdit }
+                    assertNull(holder.flow.value.editing)
+                    assertEquals(1, writes.get()) // No second PATCH after withdrawal.
+                    return
+                }
                 holder.updateEditDraft(TaskEdit("サーバー側タイトル", "追記した説明", null, day, false))
                 holder.closeEditor()
                 val reapply = holder.flow.value.editReapply
@@ -364,9 +386,16 @@ class TasksHolderRound7Test {
     // ---- Required 30: the SECOND sheet report after reopen is not an edit ----
 
     @Test
-    fun secondSheetReportAfterReopenDoesNotInventEdits() {
+    fun renderingReopenedSheetTwiceDoesNotInventEdits() = reopenWhileFetching(false)
+
+    @Test
+    fun titleEditedDuringStaleReopenDoesNotRestoreDescriptionOrDate() = reopenWhileFetching(true)
+
+    private fun reopenWhileFetching(typeTitle: Boolean) {
         val d0 = today.plusDays(7)
         val d1 = d0.plusDays(1)
+        val patches = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val moves = AtomicInteger(0)
         val datedD1Calls = AtomicInteger(0)
         val reopenFetchEntered = CountDownLatch(1)
         val reopenFetchRelease = CountDownLatch(1)
@@ -375,10 +404,17 @@ class TasksHolderRound7Test {
                 override fun dispatch(request: RecordedRequest): MockResponse {
                     val path = request.path ?: ""
                     return when {
-                        path.startsWith("/api/v1/tasks/") && request.method == "PATCH" ->
-                            MockResponse().setResponseCode(409).setBody(
+                        path.contains("/move-date") -> {
+                            moves.incrementAndGet()
+                            MockResponse().setResponseCode(500)
+                        }
+                        path.startsWith("/api/v1/tasks/") && request.method == "PATCH" -> {
+                            patches.add(request.body.readUtf8())
+                            if (patches.size > 1) json("""{"task":${taskJson("task-a", "追加入力", d1.toString(), 7, "最新説明")}}""")
+                            else MockResponse().setResponseCode(409).setBody(
                                 """{"error":"stale_state","current":${taskJson("task-a", "日報", d1.toString(), 5, "新版")}}"""
                             )
+                        }
                         path == "/api/v1/tasks/dates/$d1" -> {
                             if (datedD1Calls.incrementAndGet() >= 2) {
                                 reopenFetchEntered.countDown()
@@ -387,7 +423,8 @@ class TasksHolderRound7Test {
                             json(
                                 datedJson(
                                     d1.toString(),
-                                    listOf(taskJson("task-a", "日報", d1.toString(), 5, "新版"))
+                                    listOf(if (datedD1Calls.get() == 1) taskJson("task-a", "日報", d1.toString(), 5, "新版")
+                                    else taskJson("task-a", "日報", d1.toString(), 6, "最新説明"))
                                 )
                             )
                         }
@@ -422,33 +459,136 @@ class TasksHolderRound7Test {
                     setOf(TaskEditField.TITLE),
                     holder.flow.value.editReapply?.dirtyFields,
                 )
-                // The sheet re-reports the reapply applied over the
-                // latest values (its normal post-recovery report), then
-                // the sheet closes.
-                holder.updateEditDraft(TaskEdit("Android案", "新版", null, d1, false))
+                val recovered = holder.flow.value
+                assertEquals("Android案", recovered.visibleDraft(recovered.editing!!).title)
                 holder.closeEditor()
                 assertEquals(
                     setOf(TaskEditField.TITLE),
                     holder.flow.value.editReapply?.dirtyFields,
                 )
-                // Reopen from the STALE row. Before the reload lands,
-                // the sheet reports TWICE: first the row's own values,
-                // then those values with the stored reapply applied.
                 holder.openEditor(stale)
                 assertTrue(reopenFetchEntered.await(10, TimeUnit.SECONDS))
-                holder.updateEditDraft(TaskEdit("日報", "旧版", null, d0, false))
-                holder.updateEditDraft(TaskEdit("Android案", "旧版", null, d0, false))
+                repeat(2) {
+                    val opening = holder.flow.value
+                    val rendered = opening.visibleDraft(opening.editing!!)
+                    assertEquals(TaskEdit("Android案", "新版", null, d1, false), rendered)
+                    assertNull(opening.editDraft)
+                }
+                if (typeTitle) holder.updateEditDraft { it.copy(title = "追加入力") }
                 reopenFetchRelease.countDown()
-                awaitTrue { holder.flow.value.editing?.revision == 5L }
-                Thread.sleep(300)
-                // Neither report is a user edit: only TITLE survives.
-                // (The buggy merge marked DAY and DESCRIPTION dirty
-                // from the second report's stale values.)
-                val reapply = holder.flow.value.editReapply
-                assertEquals(setOf(TaskEditField.TITLE), reapply?.dirtyFields)
-                assertEquals("Android案", reapply?.edit?.title)
+                awaitTrue { holder.flow.value.editing?.revision == 6L }
+                val fetched = holder.flow.value
+                val title = if (typeTitle) "追加入力" else "Android案"
+                assertEquals(setOf(TaskEditField.TITLE), fetched.editReapply?.dirtyFields)
+                assertEquals(TaskEdit(title, "最新説明", null, d1, false), fetched.visibleDraft(fetched.editing!!))
+                if (typeTitle) {
+                    holder.saveCurrentEdit()
+                    awaitTrue { !holder.flow.value.savingEdit }
+                    assertEquals(2, patches.size)
+                    assertTrue(patches.last().contains("追加入力"))
+                    assertTrue(!patches.last().contains("description_md"))
+                    assertEquals(0, moves.get())
+                }
             } finally {
                 reopenFetchRelease.countDown()
+                scope.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun closedDeleteSessionCannotInstallLateConflictLocation() {
+        val day = today
+        val moved = day.plusDays(1)
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val hintReads = AtomicInteger(0)
+        MockWebServer().use { server ->
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse = when {
+                    request.method == "PATCH" -> {
+                        entered.countDown()
+                        release.await(10, TimeUnit.SECONDS)
+                        MockResponse().setResponseCode(409).setBody(
+                            """{"current":${taskJson("task-a", "Web", moved.toString(), 5)}}"""
+                        )
+                    }
+                    request.path == "/api/v1/tasks/dates/$moved" -> {
+                        hintReads.incrementAndGet()
+                        json(datedJson(moved.toString(), emptyList()))
+                    }
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+            server.start()
+            val scope = newScope()
+            try {
+                val holder = newHolder(server, scope)
+                val row = task("task-a", "元", day, 1)
+                holder.openEditor(row)
+                holder.deleteEditing()
+                assertTrue(entered.await(5, TimeUnit.SECONDS))
+                holder.closeEditor()
+                assertNull(holder.flow.value.editing)
+                release.countDown()
+                awaitTrue { !holder.flow.value.writing }
+                assertEquals(0, hintReads.get())
+                holder.openEditor(row)
+                assertTrue(!holder.flow.value.editRecoveredDayKnown)
+                holder.updateEditDraft { it.copy(title = "取り消す") }
+                holder.closeEditor()
+                holder.openEditor(row)
+                val reopened = holder.flow.value
+                assertNull(reopened.editReapply)
+                assertEquals("元", reopened.visibleDraft(reopened.editing!!).title)
+            } finally {
+                release.countDown()
+                scope.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun newerListRevisionReplacesRetainedLocationForAutoAndManualReload() {
+        val old = today.plusDays(1)
+        val recovered = old.plusDays(1)
+        val newest = recovered.plusDays(1)
+        val oldReads = AtomicInteger(0)
+        val newReads = AtomicInteger(0)
+        MockWebServer().use { server ->
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse = when {
+                    request.method == "PATCH" -> MockResponse().setResponseCode(409).setBody(
+                        """{"current":${taskJson("task-a", "Web", recovered.toString(), 5)}}"""
+                    )
+                    request.path == "/api/v1/tasks/dates/$recovered" -> {
+                        oldReads.incrementAndGet()
+                        json(datedJson(recovered.toString(), listOf(taskJson("task-a", "Web", recovered.toString(), 5))))
+                    }
+                    request.path == "/api/v1/tasks/dates/$newest" -> {
+                        val revision = 6L + newReads.incrementAndGet()
+                        json(datedJson(newest.toString(), listOf(taskJson("task-a", "Web", newest.toString(), revision))))
+                    }
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+            server.start()
+            val scope = newScope()
+            try {
+                val holder = newHolder(server, scope)
+                holder.openEditor(task("task-a", "元", old, 1))
+                holder.saveEdit(TaskEdit("本人の案", "", null, old, false))
+                awaitTrue { !holder.flow.value.savingEdit && holder.flow.value.editing?.revision == 5L }
+                holder.closeEditor()
+                holder.openEditor(task("task-a", "Web", newest, 6))
+                awaitTrue { holder.flow.value.editing?.revision == 7L }
+                holder.reloadEditorLatest()
+                awaitTrue { holder.flow.value.editing?.revision == 8L }
+                assertEquals(1, oldReads.get())
+                assertEquals(2, newReads.get())
+                val state = holder.flow.value
+                assertEquals(TaskEdit("本人の案", "", null, newest, false), state.visibleDraft(state.editing!!))
+            } finally {
                 scope.cancel()
             }
         }

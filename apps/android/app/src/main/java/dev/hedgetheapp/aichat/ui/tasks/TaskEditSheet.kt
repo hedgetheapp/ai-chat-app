@@ -37,50 +37,21 @@ internal fun TaskEditSheet(
     projects: List<ProjectSummary>,
     saving: Boolean,
     error: String?,
-    reapply: PendingEditReapply? = null,
+    draft: TaskEdit,
     onDismiss: () -> Unit,
-    onSave: (TaskEdit) -> Unit,
+    onSave: () -> Unit,
     onDelete: () -> Unit,
     // Required 18: reload the latest values from inside the sheet after
     // a conflict, without closing it (closing used to lose the edits).
     onReloadLatest: (() -> Unit)? = null,
-    // Required 21: report the current input on every change, so a reload
-    // started after a conflict carries the edits made SINCE the failed
-    // save (and any made while the reload is in flight), not only the
-    // snapshot taken when save was pressed.
-    onDraftChange: ((TaskEdit) -> Unit)? = null,
+    onDraftChange: ((TaskEdit) -> TaskEdit) -> Unit,
 ) {
-    // Fields are keyed by revision as well as id: when the baseline task is
-    // replaced (409 reread, or a committed date move), the inputs restart
-    // from the LATEST values instead of keeping stale ones that a re-save
-    // would send back over newer server data.
-    var title by remember(task.id, task.revision) { mutableStateOf(task.title) }
-    var description by remember(task.id, task.revision) { mutableStateOf(task.description_md) }
-    var projectId by remember(task.id, task.revision) { mutableStateOf(task.project_id) }
-    var day by remember(task.id, task.revision) {
-        mutableStateOf(task.scheduled_date?.let { runCatching { LocalDate.parse(it) }.getOrNull() })
-    }
-    var deferred by remember(task.id, task.revision) { mutableStateOf(task.status == "deferred") }
+    // Rendering a server baseline or reapply is not user input. Report only
+    // the field changed by an actual UI action, against the holder's live draft.
+    val (title, description, projectId, day, deferred) = draft
     var calendarOpen by remember(task.id) { mutableStateOf(false) }
     var projectMenuOpen by remember(task.id) { mutableStateOf(false) }
     var confirmDelete by remember(task.id) { mutableStateOf(false) }
-
-    // Required 21: keep the holder's live draft in sync with the inputs.
-    LaunchedEffect(title, description, projectId, day, deferred) {
-        onDraftChange?.invoke(TaskEdit(title, description, projectId, day, deferred))
-    }
-
-    // After a conflict, re-apply ONLY the fields the user actually edited
-    // on top of the latest values shown above.
-    LaunchedEffect(task.id, task.revision, reapply) {
-        val pending = reapply ?: return@LaunchedEffect
-        if (pending.taskId != task.id) return@LaunchedEffect
-        if (TaskEditField.TITLE in pending.dirtyFields) title = pending.edit.title
-        if (TaskEditField.DESCRIPTION in pending.dirtyFields) description = pending.edit.descriptionMd
-        if (TaskEditField.PROJECT in pending.dirtyFields) projectId = pending.edit.projectId
-        if (TaskEditField.DAY in pending.dirtyFields) day = pending.edit.day
-        if (TaskEditField.DEFERRED in pending.dirtyFields) deferred = pending.edit.deferred
-    }
 
     val sheet = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     ModalBottomSheet(
@@ -116,7 +87,7 @@ internal fun TaskEditSheet(
             ) {
                 OutlinedTextField(
                     value = title,
-                    onValueChange = { title = it },
+                    onValueChange = { value -> onDraftChange { it.copy(title = value) } },
                     label = { Text("タイトル") },
                     singleLine = true,
                     enabled = !saving,
@@ -124,7 +95,7 @@ internal fun TaskEditSheet(
                 )
                 OutlinedTextField(
                     value = description,
-                    onValueChange = { description = it },
+                    onValueChange = { value -> onDraftChange { it.copy(descriptionMd = value) } },
                     label = { Text("説明") },
                     minLines = 3,
                     enabled = !saving,
@@ -135,7 +106,7 @@ internal fun TaskEditSheet(
                         style = MaterialTheme.typography.bodyLarge, color = ChatColor.Foreground)
                     Switch(
                         checked = deferred,
-                        onCheckedChange = { deferred = it },
+                        onCheckedChange = { value -> onDraftChange { it.copy(deferred = value) } },
                         enabled = !saving && task.status != "done",
                     )
                 }
@@ -152,14 +123,14 @@ internal fun TaskEditSheet(
                 if (calendarOpen) {
                     MonthCalendar(
                         initial = day,
-                        onSelect = {
-                            day = it
+                        onSelect = { value ->
+                            onDraftChange { it.copy(day = value) }
                             calendarOpen = false
                         },
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         SecondaryPillButton("日付を外す", enabled = !saving, onClick = {
-                            day = null
+                            onDraftChange { it.copy(day = null) }
                             calendarOpen = false
                         })
                         SecondaryPillButton("閉じる", enabled = !saving, onClick = { calendarOpen = false })
@@ -182,7 +153,7 @@ internal fun TaskEditSheet(
                         DropdownMenuItem(
                             text = { Text("未所属") },
                             onClick = {
-                                projectId = null
+                                onDraftChange { it.copy(projectId = null) }
                                 projectMenuOpen = false
                             },
                         )
@@ -190,7 +161,7 @@ internal fun TaskEditSheet(
                             DropdownMenuItem(
                                 text = { Text(project.name) },
                                 onClick = {
-                                    projectId = project.id
+                                    onDraftChange { it.copy(projectId = project.id) }
                                     projectMenuOpen = false
                                 },
                             )
@@ -217,9 +188,7 @@ internal fun TaskEditSheet(
                 Spacer(Modifier.weight(1f))
                 SecondaryPillButton("キャンセル", enabled = !saving, onClick = { onDismiss() })
                 Spacer(Modifier.width(8.dp))
-                PrimaryPillButton("保存", enabled = !saving && title.isNotBlank(), onClick = {
-                    onSave(TaskEdit(title.trim(), description, projectId, day, deferred))
-                })
+                PrimaryPillButton("保存", enabled = !saving && title.isNotBlank(), onClick = onSave)
             }
         }
     }

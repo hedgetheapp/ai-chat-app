@@ -243,12 +243,14 @@ class TasksHolderRound6Test {
                     setOf(TaskEditField.TITLE, TaskEditField.DAY),
                     holder.flow.value.editReapply?.dirtyFields,
                 )
-                // Reopen from the STALE list row. The sheet initialises
-                // from that row and reports its values as the draft
-                // BEFORE the reload response arrives.
+                // A reopen from the stale row renders the retained baseline
+                // and delta, without generating a user edit.
                 holder.openEditor(stale)
                 assertTrue(reopenFetchEntered.await(10, TimeUnit.SECONDS))
-                holder.updateEditDraft(editOfTask(stale))
+                val opened = holder.flow.value
+                assertEquals("Androidで変更", opened.visibleDraft(opened.editing!!).title)
+                assertEquals(d0, opened.visibleDraft(opened.editing!!).day)
+                assertNull(opened.editDraft)
                 reopenFetchRelease.countDown()
                 awaitTrue { holder.flow.value.editing?.revision == 5L }
                 Thread.sleep(300)

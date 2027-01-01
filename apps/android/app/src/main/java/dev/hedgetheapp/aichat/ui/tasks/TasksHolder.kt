@@ -51,7 +51,7 @@ internal data class TasksState(
     // After an edit conflict, the fields the user actually changed, to be
     // re-applied on top of the latest server values in the sheet.
     val editReapply: PendingEditReapply? = null,
-    // The sheet's CURRENT input, reported on every change (required 21):
+    // User input only, never written by rendering a baseline (required 21):
     // a reload started after a conflict must carry the edits made since
     // the failed save, not just the snapshot taken at save time.
     val editDraft: TaskEdit? = null,
@@ -112,6 +112,27 @@ internal fun editOfTask(task: TaskDto): TaskEdit = TaskEdit(
     deferred = task.status == "deferred",
 )
 
+internal fun reappliedDraft(baseline: TaskDto, reapply: PendingEditReapply?): TaskEdit {
+    val base = editOfTask(baseline)
+    val pending = reapply?.takeIf { it.taskId == baseline.id } ?: return base
+    return TaskEdit(
+        title = if (TaskEditField.TITLE in pending.dirtyFields) pending.edit.title else base.title,
+        descriptionMd = if (TaskEditField.DESCRIPTION in pending.dirtyFields) {
+            pending.edit.descriptionMd
+        } else base.descriptionMd,
+        projectId = if (TaskEditField.PROJECT in pending.dirtyFields) {
+            pending.edit.projectId
+        } else base.projectId,
+        day = if (TaskEditField.DAY in pending.dirtyFields) pending.edit.day else base.day,
+        deferred = if (TaskEditField.DEFERRED in pending.dirtyFields) {
+            pending.edit.deferred
+        } else base.deferred,
+    )
+}
+
+internal fun TasksState.visibleDraft(task: TaskDto): TaskEdit =
+    editDraft ?: reappliedDraft(task, editReapply)
+
 internal class TasksHolder(
     private val io: TasksIo,
     private val scope: CoroutineScope,
@@ -149,6 +170,7 @@ internal class TasksHolder(
     // stale). A null VALUE means "known to be undated"; containsKey is
     // what distinguishes known from unknown.
     private val committedMoveDays = mutableMapOf<String, String?>()
+    private val recoveredLocationRevisions = mutableMapOf<String, Long>()
     private val recoveredCurrentDays = mutableMapOf<String, String?>()
     // Required 21 (round 6): the SERVER baseline a stored reapply was
     // computed against (the latest task fetched after a conflict). It
@@ -170,9 +192,11 @@ internal class TasksHolder(
     private fun noteCommittedLocation(taskId: String, day: String?) {
         committedMoveDays[taskId] = day
         recoveredCurrentDays.remove(taskId)
+        recoveredLocationRevisions.remove(taskId)
     }
 
-    private fun noteRecoveredLocation(taskId: String, day: String?) {
+    private fun noteRecoveredLocation(taskId: String, day: String?, revision: Long) {
+        recoveredLocationRevisions[taskId] = revision
         recoveredCurrentDays[taskId] = day
         committedMoveDays.remove(taskId)
     }
@@ -180,44 +204,10 @@ internal class TasksHolder(
     private fun clearRecoveryKnowledge(taskId: String) {
         committedMoveDays.remove(taskId)
         recoveredCurrentDays.remove(taskId)
+        recoveredLocationRevisions.remove(taskId)
         reapplyBaselines.remove(taskId)
     }
 
-    // Required 21/30 (round 7): drafts the SHEET itself reports as a
-    // result of (re-)initialisation — the baseline's own values when
-    // the sheet opens or its baseline is replaced, and those values
-    // with the stored reapply applied on top. Such a report is NOT a
-    // user edit: the holder must neither recompute the dirty set from
-    // it (the stale list row's untouched fields would become "edits"
-    // against the latest server baseline — required 30) nor drop
-    // fields from it. A draft that matches neither expected report is
-    // a genuine user edit, and its dirty set is recomputed FROM
-    // SCRATCH against the latest baseline, so a field the user
-    // reverted to the baseline value leaves the recovery set
-    // (required 21) instead of being merged back in monotonically.
-    private var sheetGeneratedDrafts: Set<TaskEdit> = emptySet()
-
-    private fun reappliedDraft(baseline: TaskDto, reapply: PendingEditReapply?): TaskEdit {
-        val base = editOfTask(baseline)
-        val pending = reapply?.takeIf { it.taskId == baseline.id } ?: return base
-        return TaskEdit(
-            title = if (TaskEditField.TITLE in pending.dirtyFields) pending.edit.title else base.title,
-            descriptionMd = if (TaskEditField.DESCRIPTION in pending.dirtyFields) {
-                pending.edit.descriptionMd
-            } else base.descriptionMd,
-            projectId = if (TaskEditField.PROJECT in pending.dirtyFields) {
-                pending.edit.projectId
-            } else base.projectId,
-            day = if (TaskEditField.DAY in pending.dirtyFields) pending.edit.day else base.day,
-            deferred = if (TaskEditField.DEFERRED in pending.dirtyFields) {
-                pending.edit.deferred
-            } else base.deferred,
-        )
-    }
-
-    private fun noteSheetSync(baseline: TaskDto, reapply: PendingEditReapply?) {
-        sheetGeneratedDrafts = setOf(editOfTask(baseline), reappliedDraft(baseline, reapply))
-    }
     // Required 25: at most one coalesced quick-add list refresh is
     // scheduled at a time (see scheduleQuickAddListRefresh).
     private val quickAddRefreshScheduled = java.util.concurrent.atomic.AtomicBoolean(false)
@@ -506,74 +496,15 @@ internal class TasksHolder(
         }
     }
 
-    /**
-     * After a 409, reload the list and point the editor at the latest task.
-     * Only the fields the user actually edited ([reapply]) are carried over;
-     * untouched fields take the latest server values, so a re-save cannot
-     * overwrite changes made elsewhere. If the latest task cannot be found
-     * in the reloaded list, the sheet is NOT claimed to be up to date.
-     */
-    /**
-     * The reapply to keep when a reload finishes NOW (required 21): the
-     * sheet's live draft may have moved on since the reload started
-     * (the user kept typing after the conflict, or even during the
-     * fetch). Recompute the dirty fields from the CURRENT draft against
-     * [baseline] — the task the sheet was showing — so post-conflict
-     * edits survive the reload. Falls back to [captured] when the sheet
-     * has not reported a draft.
-     */
-    private fun liveReapply(
-        taskId: String,
-        baseline: TaskDto,
-        captured: PendingEditReapply?,
-    ): PendingEditReapply? {
-        val draft = now.editDraft ?: return captured
-        val dirty = dirtyEditFields(baseline, draft)
-        return if (dirty.isEmpty()) null else PendingEditReapply(taskId, draft, dirty)
-    }
-
-    /**
-     * Required 21 (round 6): the reapply to keep when a reload finishes,
-     * WITHOUT losing a stored post-conflict reapply on reopen. When a
-     * stored [captured] reapply exists, its dirty set is PRESERVED: the
-     * sheet's first draft report after reopening is just the stale list
-     * row's own values (the sheet initialises from the row it was
-     * opened with), so recomputing dirty fields from that draft against
-     * the stale row would erase fields the user changed after the
-     * conflict (e.g. a DAY change back to the row's date). Genuine new
-     * typing after reopen (draft differs from the row's own values) is
-     * folded in, computed against the stored conflict baseline.
-     */
+    // Only a user action sets editDraft. On a rebase the UI renders the
+    // captured delta over the new baseline without producing an input event.
     private fun effectiveReapply(
         taskId: String,
         rowBaseline: TaskDto,
         captured: PendingEditReapply?,
     ): PendingEditReapply? {
-        if (captured == null) {
-            return liveReapply(taskId, reapplyBaselines[taskId] ?: rowBaseline, null)
-        }
         val draft = now.editDraft ?: return captured
-        // Required 21/30 (round 7): a sheet-generated report (the
-        // sheet initialising from its baseline, or re-applying the
-        // stored reapply on top of it — including the SECOND report
-        // after a reopen) is not a user edit. Keep [captured] exactly;
-        // recomputing from it would mark the baseline's untouched
-        // fields as edits against the latest server values.
-        if (draft in sheetGeneratedDrafts) return captured
-        // Legacy guard (sheets that report before [noteSheetSync] ran):
-        // the stale row's own values on reopen are not a user edit.
-        val baseline = reapplyBaselines[taskId]
-        if (baseline != null && baseline != rowBaseline && draft == editOfTask(rowBaseline)) {
-            return captured
-        }
-        // A genuine user edit: recompute the dirty set FROM SCRATCH
-        // against the latest baseline. A field the user reverted to
-        // the baseline value is NOT dirty any more (required 21) —
-        // the round-6 merge (`captured.dirtyFields + newDirty`) only
-        // ever grew the set, so a withdrawn change came back.
-        val newDirty = dirtyEditFields(baseline ?: rowBaseline, draft)
-        if (newDirty.isEmpty()) return null
-        return PendingEditReapply(taskId, draft, newDirty)
+        return editReapplyAfterMove(taskId, rowBaseline, draft)
     }
 
     private suspend fun rereadForEdit(
@@ -598,7 +529,7 @@ internal class TasksHolder(
             // knowledge than any earlier committed move — recording it
             // clears the committed destination, and the session flags
             // follow, so no later reload can prefer the stale move.
-            noteRecoveredLocation(taskId, currentDateHint.date)
+            noteRecoveredLocation(taskId, currentDateHint.date, currentDateHint.revision ?: fallback.revision)
             change {
                 it.copy(
                     editRecoveredDay = currentDateHint.date,
@@ -625,9 +556,9 @@ internal class TasksHolder(
                 is ApiResult.Err -> null
             }
             if (latest == null) {
-                noteSheetSync(fallback, effective)
                 change {
                     it.copy(
+                        editDraft = null,
                         editing = fallback,
                         editReapply = effective,
                         editError = "他の変更と競合しました。最新の内容を取得できなかったため、表示は更新されていません。未保存の変更は保持されています。シート内の「最新の内容を再取得」でもう一度取得してください",
@@ -638,9 +569,9 @@ internal class TasksHolder(
             // Required 21 (round 6): this fetched task is the baseline
             // the preserved reapply was computed against.
             reapplyBaselines[taskId] = latest
-            noteSheetSync(latest, effective)
             change {
                 it.copy(
+                    editDraft = null,
                     editing = latest,
                     editReapply = effective,
                     // Required 28: when the recovered date IS the
@@ -680,9 +611,9 @@ internal class TasksHolder(
         // value; on failure the previously held list is stale.
         val latest = if (refreshed) now.tasks.find { it.id == taskId } else null
         if (latest == null) {
-            noteSheetSync(fallback, effective)
             change {
                 it.copy(
+                    editDraft = null,
                     editing = fallback,
                     editReapply = effective,
                     // Required 18: do NOT send the user to close/reopen —
@@ -695,9 +626,9 @@ internal class TasksHolder(
             return
         }
         reapplyBaselines[taskId] = latest
-        noteSheetSync(latest, effective)
         change {
             it.copy(
+                editDraft = null,
                 editing = latest,
                 editReapply = effective,
                 editError = "他の変更と競合しました。最新の内容に更新し、変更した項目だけを残しました。内容を確認して保存し直してください",
@@ -879,10 +810,22 @@ internal class TasksHolder(
         now.editReapply?.takeIf { it.taskId != task.id }?.let {
             clearRecoveryKnowledge(it.taskId)
         }
-        noteSheetSync(task, keep)
+        val known = reapplyBaselines[task.id]
+        val baseline = known?.takeIf { keep != null && it.revision > task.revision } ?: task
+        if (keep != null) {
+            // A strictly newer list row is stronger evidence than either the
+            // last fetched baseline or the location carried by a 409.
+            val locationRevision = recoveredLocationRevisions[task.id] ?: Long.MIN_VALUE
+            if (task.revision > maxOf(known?.revision ?: Long.MIN_VALUE, locationRevision)) {
+                committedMoveDays.remove(task.id)
+                recoveredCurrentDays.remove(task.id)
+                recoveredLocationRevisions.remove(task.id)
+            }
+            reapplyBaselines[task.id] = baseline
+        }
         change {
             it.copy(
-                editing = task,
+                editing = baseline,
                 editError = if (keep != null) it.editError else null,
                 editReapply = keep,
                 editDraft = null,
@@ -937,10 +880,11 @@ internal class TasksHolder(
         // No reapply survives this close -> the task's recovery
         // knowledge (baseline, current day, committed move) ends here
         // too, whatever path led here.
-        if (editing != null && refreshedReapply == null) {
-            clearRecoveryKnowledge(editing.id)
+        if (editing != null) {
+            if (refreshedReapply == null) clearRecoveryKnowledge(editing.id)
+            else reapplyBaselines[editing.id] = editing
         }
-        sheetGeneratedDrafts = emptySet()
+
         // editReapply is deliberately kept (see openEditor): it is only
         // dropped by a successful save/delete, or when a different task
         // is opened.
@@ -957,9 +901,20 @@ internal class TasksHolder(
      * so a reload can carry edits made after a conflict (and during the
      * reload itself) instead of the save-time snapshot.
      */
-    fun updateEditDraft(edit: TaskEdit) {
-        if (now.editing == null) return
-        change { it.copy(editDraft = edit) }
+    fun updateEditDraft(edit: TaskEdit) = updateEditDraft { edit }
+
+    fun updateEditDraft(transform: (TaskEdit) -> TaskEdit) {
+        change { state ->
+            val task = state.editing
+            if (task == null || state.savingEdit) state
+            else state.copy(editDraft = transform(state.visibleDraft(task)))
+        }
+    }
+
+    fun saveCurrentEdit() {
+        val state = now
+        val draft = state.visibleDraft(state.editing ?: return)
+        saveEdit(draft.copy(title = draft.title.trim()))
     }
 
     /**
@@ -971,13 +926,11 @@ internal class TasksHolder(
      */
     fun reloadEditorLatest() {
         val current = now.editing ?: return
-        if (now.savingEdit || authExpired) return
+        if (now.writing || authExpired) return
         // Required 21: capture the sheet's CURRENT input first — edits
         // made after the conflict (title tweaks, added description) are
         // part of the unsaved set, not just the save-time snapshot.
-        // Round 6: on REOPEN the sheet's first draft report is the stale
-        // row's own values; effectiveReapply keeps the stored reapply
-        // for that case instead of recomputing it away.
+        // Rendering a retained delta on reopen does not produce an input event.
         val captured = effectiveReapply(
             current.id,
             current,
@@ -999,7 +952,11 @@ internal class TasksHolder(
         val session = editSession
         val sequence = ++editReloadSequence
         if (targetDate == now.day?.toString()) {
-            scope.launch { rereadForEdit(current.id, current, reapply) }
+            scope.launch {
+                if (session == editSession && sequence == editReloadSequence) {
+                    rereadForEdit(current.id, current, reapply)
+                }
+            }
             return
         }
         scope.launch {
@@ -1025,9 +982,9 @@ internal class TasksHolder(
                 is ApiResult.Err -> null
             }
             if (latest == null) {
-                noteSheetSync(current, effective)
                 change {
                     it.copy(
+                        editDraft = null,
                         editReapply = effective,
                         editError = "最新の内容を取得できませんでした。未保存の変更は保持されています。もう一度「最新の内容を再取得」を押してください",
                     )
@@ -1035,9 +992,9 @@ internal class TasksHolder(
                 return@launch
             }
             reapplyBaselines[current.id] = latest
-            noteSheetSync(latest, effective)
             change {
                 it.copy(
+                    editDraft = null,
                     editing = latest,
                     editReapply = effective,
                     editError = "最新の内容に更新し、変更した項目だけを残しました。内容を確認して保存し直してください",
@@ -1052,6 +1009,7 @@ internal class TasksHolder(
         // Fields the user actually changed relative to the current baseline.
         // On a conflict only these are re-applied over the latest values.
         val dirty = dirtyEditFields(original, edit)
+        editReloadSequence++ // An older reload cannot replace this save's baseline.
         change {
             it.copy(
                 savingEdit = true, writing = true, editError = null, editReapply = null,
@@ -1092,9 +1050,9 @@ internal class TasksHolder(
                         val r = call { io.tasks.dated(fromDate) }
                         if (auth(r)) return@launch
                         if (r !is ApiResult.Ok) {
-                            noteSheetSync(original, failedReapply)
                             change {
                                 it.copy(
+                                    editDraft = null,
                                     editReapply = failedReapply,
                                     editError = "保存に失敗しました。もう一度お試しください",
                                 )
@@ -1110,9 +1068,9 @@ internal class TasksHolder(
                         val r = call { io.tasks.dated(toDate) }
                         if (auth(r)) return@launch
                         if (r !is ApiResult.Ok) {
-                            noteSheetSync(original, failedReapply)
                             change {
                                 it.copy(
+                                    editDraft = null,
                                     editReapply = failedReapply,
                                     editError = "保存に失敗しました。もう一度お試しください",
                                 )
@@ -1155,9 +1113,9 @@ internal class TasksHolder(
                             // reapply the typed title/description would be
                             // lost before the PATCH below runs.
                             val remaining = editReapplyAfterMove(original.id, base, edit)
-                            noteSheetSync(base, remaining)
                             change {
                                 it.copy(
+                                    editDraft = null,
                                     editing = base,
                                     editReapply = remaining,
                                     // Required 18: record the COMMITTED
@@ -1192,9 +1150,9 @@ internal class TasksHolder(
                                 // restores them, like a PATCH failure.
                                 val failedReapply =
                                     PendingEditReapply(original.id, edit, dirty)
-                                noteSheetSync(original, failedReapply)
                                 change {
                                     it.copy(
+                                        editDraft = null,
                                         editReapply = failedReapply,
                                         editError = "保存に失敗しました。もう一度お試しください",
                                     )
@@ -1245,9 +1203,9 @@ internal class TasksHolder(
                                 )
                             } else {
                                 val keptReapply = editReapplyAfterMove(original.id, base, edit)
-                                noteSheetSync(base, keptReapply)
                                 change {
                                     it.copy(
+                                        editDraft = null,
                                         // Keep the unsaved fields as a reapply
                                         // against the current baseline so the
                                         // sheet keeps showing them and a
@@ -1273,7 +1231,7 @@ internal class TasksHolder(
                 // the baseline), so it must not redirect a future,
                 // unrelated edit of this task.
                 clearRecoveryKnowledge(original.id)
-                sheetGeneratedDrafts = emptySet()
+
                 change { it.copy(editing = null, editError = null, editReapply = null, editDraft = null, editMoveCommitted = false, editCommittedDay = null, editRecoveredDay = null, editRecoveredDayKnown = false) }
                 readCurrent()
             } finally {
@@ -1287,15 +1245,21 @@ internal class TasksHolder(
     fun deleteEditing() {
         val task = now.editing ?: return
         if (now.writing || authExpired) return
+        val session = editSession
+        editReloadSequence++
         change { it.copy(writing = true, editError = null) }
         scope.launch {
             try {
                 val r = call { io.tasks.patch(task.id, task.revision, status = "cancelled") }
                 if (auth(r)) return@launch
+                if (session != editSession || now.editing?.id != task.id) {
+                    if (r is ApiResult.Ok) readCurrent()
+                    return@launch
+                }
                 when (r) {
                     is ApiResult.Ok -> {
                         clearRecoveryKnowledge(task.id)
-                        sheetGeneratedDrafts = emptySet()
+
                         change { it.copy(editing = null, editError = null, editReapply = null, editDraft = null, editMoveCommitted = false, editCommittedDay = null, editRecoveredDay = null, editRecoveredDayKnown = false) }
                         readCurrent()
                     }
@@ -1468,7 +1432,7 @@ internal fun editorReloadDate(
  * non-null result means the current task is UNDATED; a null result
  * means the response carried no usable `current` at all.
  */
-internal data class ConflictCurrentDay(val date: String?)
+internal data class ConflictCurrentDay(val date: String?, val revision: Long? = null)
 
 internal fun parseConflictCurrentDay(rawBody: String?): ConflictCurrentDay? {
     if (rawBody.isNullOrBlank()) return null
@@ -1485,11 +1449,12 @@ internal fun parseConflictCurrentDay(rawBody: String?): ConflictCurrentDay? {
     // hint. Only an explicit JSON null or a string counts as knowledge.
     val taskObject = (current["task"] as? kotlinx.serialization.json.JsonObject) ?: current
     if ("scheduled_date" !in taskObject) return null
+    val revision = (taskObject["revision"] as? kotlinx.serialization.json.JsonPrimitive)?.content?.toLongOrNull()
     val element = taskObject["scheduled_date"]
-    if (element is kotlinx.serialization.json.JsonNull) return ConflictCurrentDay(null)
+    if (element is kotlinx.serialization.json.JsonNull) return ConflictCurrentDay(null, revision)
     val date = (element as? kotlinx.serialization.json.JsonPrimitive)
         ?.takeIf { it.isString }?.content ?: return null
-    return ConflictCurrentDay(date)
+    return ConflictCurrentDay(date, revision)
 }
 
 /**
