@@ -406,7 +406,11 @@ export function CaseEvidenceCard({
             revision: gateFor(id).revision,
             epoch: gateFor(id).epoch + 1,
           };
-          if (!ctrl.signal.aborted) recoveryEvents.pending(conflict);
+          // The POST is not owned by this Row's read controller. A normal
+          // same-scope revision replacement may abort the old Row before the
+          // 409 arrives. Let the parent's operation token decide ownership;
+          // the aborted controller still prevents old reads and local state.
+          recoveryEvents.pending(conflict);
           message = "";
         } else {
           // A malformed 200 receipt is not proof of a decision result either.

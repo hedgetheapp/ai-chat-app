@@ -625,13 +625,6 @@ export function CaseBoard({
     setRecovery(null);
     setProof(null);
   }, []);
-  const announce = useCallback(
-    (message: string) => {
-      clearRecovery();
-      say(message);
-    },
-    [clearRecovery],
-  );
   const beginRecovery = useCallback((operation: symbol) => {
     currentOperation.current = operation;
     setRecovery(null);
@@ -651,9 +644,11 @@ export function CaseBoard({
   }, []);
   const finishRecovery = useCallback(
     (operation: symbol, message: string) => {
-      if (currentOperation.current === operation) announce(message);
+      if (currentOperation.current !== operation) return;
+      clearRecovery();
+      say(message);
     },
-    [announce],
+    [clearRecovery],
   );
   const recoveryEvents = {
     begin: beginRecovery,
@@ -818,7 +813,9 @@ export function CaseBoard({
                   recoveryEvents={recoveryEvents}
                   received={Date.parse(data.generated_at)}
                   onSuccess={() => {
-                    announce("承認しました（会話に記録）");
+                    // Legacy job completion has its own authority and notice;
+                    // it cannot cancel a case decision's recovery ownership.
+                    say("承認しました（会話に記録）");
                     hide(snapshotOf(c));
                     refresh();
                   }}
@@ -884,19 +881,20 @@ export function CaseBoard({
         </>
       )}
       <div role="status" className="u32-toast">
-        {recovery ? (
-          recovered ? (
-            "最新の状態に更新しました"
-          ) : (
-            <>
-              <span>表示は未更新です。</span>
-              <button className="w13-recovery-retry" type="button" onClick={refresh}>
-                ボードを再取得
-              </button>
-            </>
-          )
-        ) : (
-          toast
+        {toast && <div>{toast}</div>}
+        {recovery && (
+          <div>
+            {recovered ? (
+              "最新の状態に更新しました"
+            ) : (
+              <>
+                <span>表示は未更新です。</span>
+                <button className="w13-recovery-retry" type="button" onClick={refresh}>
+                  ボードを再取得
+                </button>
+              </>
+            )}
+          </div>
         )}
       </div>
     </section>
