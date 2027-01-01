@@ -22,6 +22,9 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.yield
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -82,7 +85,7 @@ class NotificationSettingsTest {
     }
 
     private suspend fun CoroutineScope.open() {
-        holder = NotificationSettingsHolder(api, session(), this)
+        holder = NotificationSettingsHolder(api, session(), this, mutableSetOf())
         respond(original)
         holder.load().join()
         request("GET", "/preferences")
@@ -118,7 +121,7 @@ class NotificationSettingsTest {
         assertFalse(state.busy)
     }
 
-    @Test fun failedPutUsesNewServerValuesInsteadOfDraftOrOldReceipt() = runBlocking {
+    @Test fun ambiguousPutShowsNewServerValuesReadOnlyEvenAfterSuccessfulGet() = runBlocking {
         open()
         holder.edit { it.copy(quietStartHhmm = "23:30") }
         respond(503)
@@ -128,9 +131,13 @@ class NotificationSettingsTest {
         request("GET", "/preferences")
         val state = holder.flow.value
         assertEquals("20:00", state.draft?.quietStartHhmm)
-        assertEquals(state.saved?.preferences, state.draft)
+        assertNull(state.saved)
         assertFalse(state.canSave)
         assertNotNull(state.message)
+        holder.edit { it.copy(quietStartHhmm = "01:00") }
+        holder.save().join()
+        assertEquals(state, holder.flow.value)
+        assertEquals(3, requests.size)
     }
 
     @Test fun invalidPutReceiptAndFailedRefreshBlockResendUntilReload() = runBlocking {
@@ -159,7 +166,8 @@ class NotificationSettingsTest {
         holder.save().join()
         request("PUT", "/preferences")
         request("GET", "/preferences")
-        assertEquals(false, holder.flow.value.saved?.preferences?.quietHoursEnabled)
+        assertNull(holder.flow.value.saved)
+        assertEquals(false, holder.flow.value.draft?.quietHoursEnabled)
         assertEquals("05:45", holder.flow.value.draft?.quietEndHhmm)
     }
 
@@ -227,7 +235,7 @@ class NotificationSettingsTest {
             first.edit { it.copy(quietStartHhmm = "23:45") }
             val put = CompletableDeferred<Unit>()
             pause = put
-            respond(503)
+            respond(400) // Definitive rejection. A 5xx cannot authorize a subsequent PUT.
             val screen = launch(start = CoroutineStart.UNDISPATCHED) { first.save().join() }
             screen.cancel()
             val next = enter()
@@ -289,9 +297,9 @@ class NotificationSettingsTest {
     }
 
     @Test fun oldPutCannotRefreshOrExpireSameUserAfterRelogin() = runBlocking {
-        val store = NotificationSettingsStore()
         try {
             for (status in listOf(503, 401)) {
+                val store = NotificationSettingsStore()
                 val old = checkNotNull(store.bind(session(), this, api))
                 respond(original)
                 old.load().join()
@@ -305,14 +313,118 @@ class NotificationSettingsTest {
                 assertNotSame(old, fresh)
                 respond(original.replace("22:00", "20:30"))
                 fresh.load().join()
+                assertNull(fresh.flow.value.saved)
+                assertFalse(fresh.flow.value.canSave)
                 val before = requests.size
                 gate.complete(Unit)
                 pending.join()
                 old.load().join()
                 assertEquals(before, requests.size)
                 assertFalse(expired)
-                assertEquals("20:30", fresh.flow.value.saved?.preferences?.quietStartHhmm)
+                assertNull(fresh.flow.value.saved)
+                respond(original.replace("22:00", "20:30"))
+                fresh.load().join()
+                assertEquals(status == 401, fresh.flow.value.saved != null)
+                assertEquals("20:30", fresh.flow.value.draft?.quietStartHhmm)
             }
+        } finally {
+            sessions.value = SessionState.SignedOut()
+        }
+    }
+
+    @Test fun sameUserReloginRequiresReadStartedAfterOldPutSettles() = runBlocking {
+        for (delayRead in listOf(false, true)) {
+            val store = NotificationSettingsStore()
+            val applyOld = CompletableDeferred<Unit>()
+            val finishRead = CompletableDeferred<Unit>()
+            var row = Json.parseToJsonElement(original).jsonObject
+            var puts = 0
+            var reads = 0
+            val server = SettingsApi(SettingsJsonClient(
+                getJson = {
+                    val snapshot = row
+                    if (++reads == 2 && delayRead) finishRead.await()
+                    ApiResult.Ok(snapshot, 200)
+                },
+                putJson = { _, body ->
+                    if (++puts == 1) applyOld.await()
+                    row = JsonObject(row + checkNotNull(body).jsonObject)
+                    ApiResult.Ok(row, 200)
+                },
+                postJson = { _, _ -> error("Unexpected POST") },
+                patchJson = { _, _ -> error("Unexpected PATCH") },
+                deleteJson = { error("Unexpected DELETE") },
+            ))
+            try {
+                sessions.value = login()
+                val old = checkNotNull(store.bind(session(), this, server))
+                old.load().join()
+                old.edit { it.copy(quietStartHhmm = "23:45") }
+                val pending = old.save()
+                sessions.value = SessionState.SignedOut()
+                sessions.value = login()
+                val fresh = checkNotNull(store.bind(session(), this, server))
+                val read = fresh.load()
+                fresh.edit { it.copy(quietStartHhmm = "01:00") }
+                fresh.save().join()
+                assertEquals(1, puts)
+                assertNull(fresh.flow.value.saved)
+                assertEquals("22:00", row.getValue("quiet_start_hhmm").jsonPrimitive.content)
+
+                applyOld.complete(Unit)
+                pending.join()
+                finishRead.complete(Unit)
+                read.join()
+                assertEquals(2, reads)
+                assertEquals("22:00", fresh.flow.value.draft?.quietStartHhmm)
+                assertNull(fresh.flow.value.saved)
+                fresh.edit { it.copy(quietStartHhmm = "01:00") }
+                fresh.save().join()
+                assertEquals(1, puts)
+
+                fresh.load().join()
+                assertEquals("23:45", fresh.flow.value.saved?.preferences?.quietStartHhmm)
+                fresh.edit { it.copy(quietStartHhmm = "01:00") }
+                fresh.save().join()
+                assertEquals(2, puts)
+                assertEquals("01:00", row.getValue("quiet_start_hhmm").jsonPrimitive.content)
+                assertEquals("01:00", fresh.flow.value.saved?.preferences?.quietStartHhmm)
+            } finally {
+                applyOld.complete(Unit)
+                finishRead.complete(Unit)
+                sessions.value = SessionState.SignedOut()
+            }
+        }
+    }
+
+    @Test fun lostPutBlocksOnlyItsAppUserAcrossLogins() = runBlocking {
+        val store = NotificationSettingsStore()
+        try {
+            val old = checkNotNull(store.bind(session(), this, api))
+            respond(original)
+            old.load().join()
+            old.edit { it.copy(quietStartHhmm = "23:45") }
+            respond(-1)
+            respond(original)
+            old.save().join()
+            sessions.value = login()
+            val other = checkNotNull(store.bind(session(), this, api))
+            val otherRow = original.replace("user-1", "user-2")
+            respond(otherRow)
+            other.load().join()
+            other.edit { it.copy(quietStartHhmm = "01:00") }
+            respond(otherRow.replace("22:00", "01:00"))
+            other.save().join()
+            assertEquals("01:00", other.flow.value.saved?.preferences?.quietStartHhmm)
+
+            sessions.value = login()
+            val fresh = checkNotNull(store.bind(session(), this, api))
+            respond(original.replace("22:00", "23:45"))
+            fresh.load().join()
+            assertNull(fresh.flow.value.saved)
+            fresh.edit { it.copy(quietStartHhmm = "01:00") }
+            fresh.save().join()
+            assertEquals(2, requests.count { it.method == "PUT" })
         } finally {
             sessions.value = SessionState.SignedOut()
         }
@@ -369,16 +481,17 @@ class NotificationSettingsTest {
         assertEquals(PushRegistration.Failed, registrar.state.value)
         respond("""{"id":"device-2"}""")
         registrar.registerAndObserve()
-        assertEquals(PushRegistration.Unknown, registrar.state.value)
+        assertEquals("device-1", (registrar.state.value as PushRegistration.Unknown).lastConfirmed?.id)
         assertEquals(listOf("POST", "POST", "POST"), requests.map { it.method })
         respond(receipt.replace("device-1", "device-2"))
         respond(204)
         registrar.registerAndObserve()
         assertEquals("$path/subscriptions/device-1", requests.last().path)
         assertEquals("DELETE", requests.last().method)
+        assertTrue(registrar.state.value is PushRegistration.Registered)
     }
 
-    @Test fun unconfirmedDeleteIsVisibleAndRetriedWith404AsAlreadyAbsent() = runBlocking {
+    @Test fun rejectedDeleteCanBeRetriedWith404AsAlreadyAbsent() = runBlocking {
         var token = "dummy-a"
         val registrar = PushRegistrar(api, PushTokenProvider { flowOf(token) }, session())
         respond(receipt)
@@ -386,7 +499,7 @@ class NotificationSettingsTest {
         token = "dummy-b"
         val second = receipt.replace("device-1", "device-2")
         respond(second)
-        respond(503)
+        respond(403)
         registrar.registerAndObserve()
         assertEquals("device-2", (registrar.state.value as PushRegistration.CleanupUnknown).receipt.id)
         respond(second)
@@ -404,11 +517,153 @@ class NotificationSettingsTest {
         respond(receipt.replace("device-1", "device-2"))
         respond(503)
         respond(receipt)
+        registrar.registerAndObserve()
+        val state = registrar.state.value as PushRegistration.CleanupUnknown
+        assertEquals("device-1", state.receipt.id)
+        assertTrue(state.currentAtRisk)
+        assertEquals(listOf("device-1"),
+            requests.filter { it.method == "DELETE" }.map { it.path.substringAfterLast('/') })
+    }
+
+    @Test fun definitivelyRejectedDeleteAllowsSafeReactivation() = runBlocking {
+        val provider = PushTokenProvider { flowOf("dummy-a", "dummy-b", "dummy-a") }
+        val registrar = PushRegistrar(api, provider, session())
+        respond(receipt)
+        respond(receipt.replace("device-1", "device-2"))
+        respond(403)
+        respond(receipt)
         respond(204)
         registrar.registerAndObserve()
         assertEquals("device-1", (registrar.state.value as PushRegistration.Registered).receipt.id)
         assertEquals(listOf("device-1", "device-2"),
             requests.filter { it.method == "DELETE" }.map { it.path.substringAfterLast('/') })
+    }
+
+    /** Same endpoint upserts the same row. A lost reply and a delayed mutation are independent. */
+    private inner class SubscriptionServer {
+        val rows = mutableMapOf<String, String>()
+        val deletes = mutableListOf<String>()
+        var losePostReply = false
+        var delayDelete = false
+        private var delayedId: String? = null
+        private var sequence = 0
+        private var token = ""
+        private val client = SettingsApi(SettingsJsonClient(
+            getJson = { error("No subscription lookup") },
+            putJson = { _, _ -> error("Unexpected PUT") },
+            patchJson = { _, _ -> error("Unexpected PATCH") },
+            postJson = { _, body ->
+                val endpoint = checkNotNull(body).jsonObject.getValue("endpoint").jsonPrimitive.content
+                val status = if (endpoint in rows) 200 else 201
+                val id = rows.getOrPut(endpoint) { "device-${++sequence}" }
+                if (losePostReply) ApiResult.Err(HttpKind.UNKNOWN, -1, null)
+                else ApiResult.Ok(Json.parseToJsonElement(receipt.replace("device-1", id)), status)
+            },
+            deleteJson = { path ->
+                val id = path.substringAfterLast('/')
+                deletes.add(id)
+                if (delayDelete) {
+                    check(delayedId == null)
+                    delayedId = id
+                    ApiResult.Err(HttpKind.UNKNOWN, -1, null)
+                } else {
+                    check(rows.values.remove(id))
+                    ApiResult.Err(HttpKind.UNKNOWN, 204, "")
+                }
+            },
+        ))
+        private val registrar = PushRegistrar(client, PushTokenProvider { flowOf(token) }, session())
+        val state get() = registrar.state.value
+
+        suspend fun register(endpoint: String) {
+            token = endpoint
+            registrar.registerAndObserve()
+        }
+
+        fun applyDelayedDelete() {
+            check(rows.values.remove(checkNotNull(delayedId)))
+            delayedId = null
+        }
+    }
+
+    @Test fun lostPostSurvivesAnotherSuccessUntilSameEndpointReturnsItsReceipt() = runBlocking {
+        val server = SubscriptionServer()
+        server.register("dummy-a")
+        server.losePostReply = true
+        server.register("dummy-b")
+        assertEquals(setOf("dummy-a", "dummy-b"), server.rows.keys)
+        assertTrue(server.deletes.isEmpty())
+        val lostId = server.rows.getValue("dummy-b")
+        server.losePostReply = false
+        server.register("dummy-c")
+        val state = server.state as PushRegistration.Unknown
+        assertEquals(server.rows.getValue("dummy-c"), state.lastConfirmed?.id)
+        assertEquals(1, state.unresolvedCount)
+        assertFalse(state.cleanupUnknown)
+        assertFalse(state.toString().contains("dummy-"))
+        assertEquals(setOf("dummy-b", "dummy-c"), server.rows.keys)
+        server.register("dummy-b")
+        assertEquals(lostId, (server.state as PushRegistration.Registered).receipt.id)
+        assertEquals(mapOf("dummy-b" to lostId), server.rows)
+    }
+
+    @Test fun rejectedReEmissionDoesNotClearAnyEarlierUnknownPost() = runBlocking {
+        var token = "dummy-b"
+        val registrar = PushRegistrar(api, PushTokenProvider { flowOf(token) }, session())
+        for ((endpoint, status) in listOf("dummy-b" to -1, "dummy-c" to 503, "dummy-b" to 409)) {
+            token = endpoint
+            respond(status)
+            registrar.registerAndObserve()
+        }
+        assertEquals(2, (registrar.state.value as PushRegistration.Unknown).unresolvedCount)
+        respond(receipt)
+        registrar.registerAndObserve()
+        assertEquals(1, (registrar.state.value as PushRegistration.Unknown).unresolvedCount)
+        assertTrue(requests.none { it.method == "DELETE" })
+    }
+
+    @Test fun recoveringLostPostDoesNotClearAnUnrelatedDelayedDelete() = runBlocking {
+        val server = SubscriptionServer()
+        server.register("dummy-a")
+        val firstId = server.rows.getValue("dummy-a")
+        server.losePostReply = true
+        server.register("dummy-b")
+        server.losePostReply = false
+        server.delayDelete = true
+        server.register("dummy-c")
+        val both = server.state as PushRegistration.Unknown
+        assertTrue(both.cleanupUnknown)
+        assertEquals(1, both.unresolvedCount)
+        assertEquals(listOf(firstId), server.deletes)
+        server.delayDelete = false
+        val thirdId = server.rows.getValue("dummy-c")
+        server.register("dummy-b")
+        val cleanup = server.state as PushRegistration.CleanupUnknown
+        assertFalse(cleanup.currentAtRisk)
+        assertEquals(server.rows.getValue("dummy-b"), cleanup.receipt.id)
+        assertEquals(listOf(firstId, thirdId), server.deletes)
+    }
+
+    @Test fun lateDeleteCanRemoveReactivatedEndpointWithoutFalseConfirmationOrRetry() = runBlocking {
+        val server = SubscriptionServer()
+        server.register("dummy-a")
+        val firstId = server.rows.getValue("dummy-a")
+        server.delayDelete = true
+        server.register("dummy-b")
+        assertFalse((server.state as PushRegistration.CleanupUnknown).currentAtRisk)
+        server.delayDelete = false
+        server.register("dummy-b")
+        assertEquals(listOf(firstId), server.deletes)
+        server.register("dummy-a")
+        val state = server.state as PushRegistration.CleanupUnknown
+        assertTrue(state.currentAtRisk)
+        assertEquals(firstId, state.receipt.id)
+        server.applyDelayedDelete()
+        assertEquals(setOf("dummy-b"), server.rows.keys)
+        assertEquals(state, server.state)
+        server.register("dummy-b")
+        assertTrue(server.state is PushRegistration.CleanupUnknown)
+        assertEquals(listOf(firstId), server.deletes)
     }
 
     @Test fun loginChangeDuringRotationPreventsOldDeleteAndFurtherPosts() = runBlocking {

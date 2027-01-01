@@ -576,6 +576,13 @@ private fun roleEchoes(role: RoleDto, body: JsonObject): Boolean {
 }
 
 private const val notificationsPath = "/api/v1/notifications"
+// Only explicit rejections rule out a late write. A timeout, 5xx or malformed
+// success response is inconclusive even when a subsequent GET succeeds.
+internal fun ApiResult.Err.isNotificationRejection(): Boolean = when (status) {
+    400, 401, 403, 404, 409, 422, 429 -> true
+    else -> false
+}
+
 private val hhmm = Regex("""(?:[01][0-9]|2[0-3]):[0-5][0-9]""")
 
 internal fun isQuietTime(value: String) = hhmm.matches(value)

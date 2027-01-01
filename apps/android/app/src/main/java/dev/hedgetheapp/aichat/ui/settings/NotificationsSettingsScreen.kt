@@ -52,11 +52,14 @@ internal data class NotificationSettingsState(
 /** Main-confined. Keep the in-flight write and its verification together across screen changes. */
 internal class NotificationSettingsStore {
     private var current: NotificationSettingsHolder? = null
+    // Process-local, keyed by the server's app user, independent of login/holder lifetime.
+    // Keep no credentials or draft here. An inconclusive PUT has no lookup API.
+    private val pendingWrites = mutableSetOf<String>()
 
     fun bind(session: NotificationSession, scope: CoroutineScope, api: SettingsApi): NotificationSettingsHolder? {
         if (!session.active) return null
         current?.takeIf { it.session.owner === session.owner }?.let { return it }
-        val holder = NotificationSettingsHolder(api, session, scope)
+        val holder = NotificationSettingsHolder(api, session, scope, pendingWrites)
         current = holder
         scope.launch {
             session.awaitEnd()
@@ -72,6 +75,7 @@ internal class NotificationSettingsHolder(
     private val api: SettingsApi,
     val session: NotificationSession,
     private val scope: CoroutineScope,
+    private val pendingWrites: MutableSet<String>,
 ) {
     // Preferences use the app user ID, which can differ from the authentication subject.
     private var appUserId: String? = null
@@ -81,7 +85,9 @@ internal class NotificationSettingsHolder(
     fun edit(change: (NotificationPreferencesDto) -> NotificationPreferencesDto) {
         val current = state.value
         val draft = current.draft ?: return
-        if (session.active && !current.busy) state.value = current.copy(draft = change(draft), message = null)
+        if (session.active && !current.busy && current.saved != null) {
+            state.value = current.copy(draft = change(draft), message = null)
+        }
     }
 
     fun load() = scope.launch(start = CoroutineStart.UNDISPATCHED) {
@@ -92,11 +98,20 @@ internal class NotificationSettingsHolder(
     private suspend fun fetch(notice: String? = null) {
         // After an uncertain PUT neither the old receipt nor the edit is authoritative.
         state.value = NotificationSettingsState(busy = true)
+        // The first GET identifies the app user. It may have read a stale row even
+        // if the previous login's PUT finishes before this GET returns.
+        val pendingAtStart = pendingWrites.toSet()
         val result = api.notificationPreferences()
         if (!session.active) return
         if (result is ApiResult.Ok && (appUserId == null || result.value.userId == appUserId)) {
-            appUserId = result.value.userId
-            state.value = NotificationSettingsState(
+            val userId = result.value.userId
+            appUserId = userId
+            state.value = if (userId in pendingAtStart || userId in pendingWrites) {
+                NotificationSettingsState(
+                    draft = result.value.preferences,
+                    message = "前回の保存結果が未確認のため、編集できません",
+                )
+            } else NotificationSettingsState(
                 saved = result.value, draft = result.value.preferences, message = notice,
             )
         } else {
@@ -108,20 +123,27 @@ internal class NotificationSettingsHolder(
     fun save() = scope.launch(start = CoroutineStart.UNDISPATCHED) {
         val current = state.value
         val draft = current.draft ?: return@launch
-        if (!session.active || !current.canSave) return@launch
+        val userId = current.saved?.userId ?: return@launch
+        if (!session.active || !current.canSave || !pendingWrites.add(userId)) return@launch
         state.value = current.copy(busy = true, message = null)
         val result = api.putNotificationPreferences(draft)
+        // Only settle our own write across login changes. A new holder must read
+        // again under its own credentials before using the row as a save base.
+        val confirmed = result is ApiResult.Ok && result.status == 200 &&
+            result.value.userId == userId && result.value.preferences == draft
+        if (confirmed || result is ApiResult.Err && result.isNotificationRejection()) {
+            pendingWrites.remove(userId)
+        }
         if (!session.active) return@launch
         when {
             isSessionExpiredError(result) -> {
                 state.value = NotificationSettingsState()
                 session.onAuthExpired()
             }
-            result is ApiResult.Ok && result.value.userId == current.saved?.userId &&
-                result.value.preferences == draft -> state.value = NotificationSettingsState(
-                    saved = result.value, draft = result.value.preferences, message = "保存しました",
-                )
-            else -> fetch("保存結果を確認できないため、最新の設定を表示しています")
+            result is ApiResult.Ok && confirmed -> state.value = NotificationSettingsState(
+                saved = result.value, draft = result.value.preferences, message = "保存しました",
+            )
+            else -> fetch("保存できなかったため、最新の設定を表示しています")
         }
     }
 
@@ -171,18 +193,21 @@ internal fun NotificationsSettingsScreen(
         ) {
             val draft = state.draft
             if (draft != null) {
-                val enabled = !state.busy
+                val enabled = !state.busy && state.saved != null
                 SettingsBlock {
                     BlockTitle("プッシュ通知")
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                         Text("この端末", Modifier.weight(1f))
-                        val status = when (registrar?.takeIf { it.belongsTo(owner) }?.state?.collectAsState()?.value) {
+                        val registration = registrar?.takeIf { it.belongsTo(owner) }?.state?.collectAsState()?.value
+                        val status = when (registration) {
                             null -> "未設定"
                             PushRegistration.Pending -> "登録中"
                             is PushRegistration.Registered -> "登録済み"
-                            is PushRegistration.CleanupUnknown -> "登録済み（旧登録の解除未確認）"
+                            is PushRegistration.CleanupUnknown ->
+                                if (registration.currentAtRisk) "現行登録の解除未確認" else "旧登録の解除未確認"
                             PushRegistration.Failed -> "登録失敗"
-                            PushRegistration.Unknown -> "登録結果不明"
+                            is PushRegistration.Unknown ->
+                                if (registration.cleanupUnknown) "登録・解除未確認" else "登録未確認（${registration.unresolvedCount}件）"
                         }
                         Text(status, color = ChatColor.MutedForeground)
                     }
@@ -216,7 +241,7 @@ internal fun NotificationsSettingsScreen(
                 }
             }
             if (state.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
-            if (draft == null && !state.busy && state.message != null) {
+            if (state.saved == null && !state.busy && state.message != null) {
                 SecondaryPillButton("再取得", { holder.load() },
                     Modifier.fillMaxWidth(), height = 40.dp)
             }
