@@ -5,6 +5,7 @@ import {
   type QuotaSummaryResponse,
   QuotaSummaryResponseSchema,
   type QuotaTotal,
+  UtcIsoStringSchema,
 } from "@ai-chat-app/shared";
 
 const resources = [
@@ -72,25 +73,34 @@ const usageSql = `
   ORDER BY p.provider_key, s.seat_id, CASE w.period_kind WHEN 'day' THEN 1 WHEN 'week' THEN 2 ELSE 3 END
 `;
 
-function connectionStatus(health: unknown): QuotaConnectionStatus {
-  if (!health || typeof health !== "object") return "unknown";
+// Allow one default Runner report interval (60 s) from the provider observation.
+// Heartbeats can replay the same snapshot after a network failure or timeout.
+const PROVIDER_OBSERVATION_MAX_AGE_MS = 60_000;
+
+function connectionStatus(health: unknown, nowMs: number): QuotaConnectionStatus {
+  if (!health || typeof health !== "object" || !("observed_at" in health)) return "unknown";
+  const observedAt = UtcIsoStringSchema.safeParse(health.observed_at);
+  if (!observedAt.success) return "unknown";
+  const ageMs = nowMs - Date.parse(observedAt.data);
+  if (ageMs < 0 || ageMs > PROVIDER_OBSERVATION_MAX_AGE_MS) return "unknown";
+
+  // A stopped_intervention reason (e.g. pricing or model changes) only
+  // explains why execution stopped. Require independent evidence of reachability.
+  if ("available" in health && typeof health.available === "boolean") {
+    return health.available ? "connected" : "disconnected";
+  }
   if ("state" in health) {
     switch (health.state) {
       case "active":
       case "connected_unverified":
       case "suspended_quota": // Exhaustion does not mean the connection is down.
         return "connected";
-      case "stopped_intervention":
-        return "disconnected";
     }
-  }
-  if ("available" in health && typeof health.available === "boolean") {
-    return health.available ? "connected" : "disconnected";
   }
   return "unknown";
 }
 
-function providerConnections(rows: { provider_health_json: string }[]) {
+function providerConnections(rows: { provider_health_json: string }[], nowMs: number) {
   const connections = new Map<string, QuotaConnectionStatus>();
   for (const row of rows) {
     let snapshot: unknown;
@@ -101,7 +111,7 @@ function providerConnections(rows: { provider_health_json: string }[]) {
     }
     if (!snapshot || typeof snapshot !== "object" || Array.isArray(snapshot)) continue;
     for (const [provider, health] of Object.entries(snapshot)) {
-      if (!connections.has(provider)) connections.set(provider, connectionStatus(health));
+      if (!connections.has(provider)) connections.set(provider, connectionStatus(health, nowMs));
     }
   }
   return connections;
@@ -129,7 +139,10 @@ export async function readQuotaSummary(db: D1Database, now: Date): Promise<Quota
       .bind(cutoff, now.toISOString()),
   ]);
   if (!usage?.success || !heartbeats?.success) throw new Error("Failed to read quota summary");
-  const connections = providerConnections(heartbeats.results as { provider_health_json: string }[]);
+  const connections = providerConnections(
+    heartbeats.results as { provider_health_json: string }[],
+    now.getTime(),
+  );
   const entries = (usage.results as UsageRow[]).map((row) => {
     // Current job counters have no allowance. Retry-After and calendar boundaries
     // do not establish a provider reset time.

@@ -3,6 +3,7 @@ import { DatabaseSync } from "node:sqlite";
 import { ONLINE_WINDOW_SEC, QuotaSummaryResponseSchema } from "@ai-chat-app/shared";
 import { Hono } from "hono";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { OpenAiHttpStateStore } from "../../../runner/src/openai-http-state";
 import type { AppEnv } from "../env";
 import { registerQuotaRoutes } from "./routes";
 import { tokenTotal } from "./summary";
@@ -86,7 +87,7 @@ function job(id: string, ended: string, tokens: number | null, seat = "a", provi
 }
 
 function heartbeat(id: string, health: string, ageMs = 0) {
-  db.prepare(`INSERT INTO runner_heartbeats
+  db.prepare(`INSERT OR REPLACE INTO runner_heartbeats
     (runner_id, host_label, boot_id, provider_health_json, last_heartbeat_at)
     VALUES (?, 'dummy','boot',?,?)`).run(id, health, new Date(Date.now() - ageMs).toISOString());
 }
@@ -195,12 +196,19 @@ describe("GET /api/v1/quota/summary", () => {
 
   it("uses the most recent heartbeat per provider and ignores unrelated metadata", async () => {
     seed();
+    const earlier = new Date(Date.now() - 1000).toISOString();
     heartbeat(
       "older",
-      '{"alpha":{"available":false},"beta":{"state":"stopped_intervention"}}',
-      ONLINE_WINDOW_SEC * 1000,
+      JSON.stringify({
+        alpha: { available: false, observed_at: earlier },
+        beta: { available: false, observed_at: earlier },
+      }),
+      1000,
     );
-    heartbeat("newer", '{"alpha":{"state":"active","extra":"dummy"}}');
+    heartbeat(
+      "newer",
+      JSON.stringify({ alpha: { state: "active", observed_at: now, extra: "dummy" } }),
+    );
     const entries = await summary();
     for (const entry of entries) {
       expect(entry.connection_status).toBe(
@@ -209,9 +217,111 @@ describe("GET /api/v1/quota/summary", () => {
     }
   });
 
+  it("accepts success up to 60 seconds old and rejects older success in the same heartbeat", async () => {
+    seed();
+    heartbeat(
+      "runner",
+      JSON.stringify({
+        alpha: { state: "active", observed_at: "2027-01-01T11:59:00.000Z" },
+        beta: { state: "active", observed_at: "2027-01-01T11:58:59.999Z" },
+      }),
+    );
+    for (const entry of await summary()) {
+      expect(entry.connection_status).toBe(entry.provider === "alpha" ? "connected" : "unknown");
+    }
+  });
+
+  it("expires a success replayed after a network failure until a new success arrives", async () => {
+    seed();
+    const store = new OpenAiHttpStateStore();
+    const report = () => heartbeat("runner", JSON.stringify({ alpha: store.snapshot() }));
+    const status = async () =>
+      (await summary()).find((e) => e.provider === "alpha")?.connection_status;
+    store.apply({ type: "inference_succeeded", at: now });
+    report();
+    expect(await status()).toBe("connected");
+
+    vi.advanceTimersByTime(61_000);
+    store.apply({ type: "inference_failed", kind: "network", at: new Date().toISOString() });
+    expect(store.snapshot()).toEqual({ state: "active", observed_at: now });
+    report();
+    expect(await status()).toBe("unknown");
+
+    vi.advanceTimersByTime(1000);
+    store.apply({ type: "inference_succeeded", at: new Date().toISOString() });
+    report();
+    expect(await status()).toBe("connected");
+  });
+
+  it("requires a valid, non-future observation time for state and availability", async () => {
+    seed();
+    heartbeat(
+      "runner",
+      JSON.stringify({ alpha: { state: "active" }, beta: { available: false, observed_at: null } }),
+    );
+    for (const entry of await summary()) expect(entry.connection_status).toBe("unknown");
+    heartbeat(
+      "runner",
+      JSON.stringify({
+        alpha: { state: "active", observed_at: "invalid" },
+        beta: { available: true, observed_at: "2027-01-01T12:00:00.001Z" },
+      }),
+    );
+    for (const entry of await summary()) expect(entry.connection_status).toBe("unknown");
+  });
+
+  it("treats pricing and missing-model stops as unknown connectivity", async () => {
+    seed();
+    heartbeat(
+      "runner",
+      JSON.stringify({
+        alpha: { state: "stopped_intervention", reason: "free_tier_changed", observed_at: now },
+        beta: { state: "stopped_intervention", reason: "model_missing", observed_at: now },
+      }),
+    );
+    for (const entry of await summary()) expect(entry.connection_status).toBe("unknown");
+  });
+
+  it("distinguishes a stop without a reason from an observed connection", async () => {
+    seed();
+    heartbeat(
+      "runner",
+      JSON.stringify({
+        alpha: { state: "stopped_intervention", observed_at: now },
+        beta: { state: "connected_unverified", observed_at: now },
+      }),
+    );
+    for (const entry of await summary()) {
+      expect(entry.connection_status).toBe(entry.provider === "alpha" ? "unknown" : "connected");
+    }
+  });
+
+  it("uses independent availability observations even during intervention", async () => {
+    seed();
+    const stopped = { state: "stopped_intervention", reason: "key_unavailable", observed_at: now };
+    heartbeat(
+      "runner",
+      JSON.stringify({
+        alpha: { ...stopped, available: true },
+        beta: { ...stopped, available: false },
+      }),
+    );
+    for (const entry of await summary()) {
+      expect(entry.connection_status).toBe(
+        entry.provider === "alpha" ? "connected" : "disconnected",
+      );
+    }
+    vi.advanceTimersByTime(60_001);
+    for (const entry of await summary()) expect(entry.connection_status).toBe("unknown");
+  });
+
   it("ignores stale and malformed observations and never substitutes Retry-After for reset", async () => {
     seed();
-    heartbeat("stale", '{"alpha":{"state":"active"}}', ONLINE_WINDOW_SEC * 1000 + 1);
+    heartbeat(
+      "stale",
+      JSON.stringify({ alpha: { state: "active", observed_at: now } }),
+      ONLINE_WINDOW_SEC * 1000 + 1,
+    );
     heartbeat("invalid", "{");
     heartbeat(
       "quota",
