@@ -67,7 +67,7 @@ export function registerNotificationRoutes(app: Hono<AppEnv>, { now = Date.now }
 
   // Explicit device check, independent of automatic case notifications.
   app.post(`${base}/test`, async (c) => {
-    const counts = await sendPush(
+    const delivery = await sendPush(
       c.env,
       c.get("appUserId"),
       {
@@ -77,6 +77,9 @@ export function registerNotificationRoutes(app: Hono<AppEnv>, { now = Date.now }
       },
       now(),
     );
-    return c.json({ status: counts.sent ? "sent" : counts.failed ? "failed" : "noop", ...counts });
+    if (!delivery) throw new Error("Missing test push result");
+    const { sent, skipped, unknown, expired } = delivery;
+    const failed = delivery.failed + unknown + expired;
+    return c.json({ status: sent ? "sent" : failed ? "failed" : "noop", sent, skipped, failed });
   });
 }

@@ -41,8 +41,10 @@ export async function savePreferences(
   prefs: NotificationPreferences,
   now: number,
 ) {
-  return serialize(
-    await db
+  const until = quietUntil(prefs, now);
+  const stamp = new Date(now).toISOString();
+  const [saved] = await db.batch<PreferencesRow>([
+    db
       .prepare(
         `INSERT INTO notification_preferences
        (user_id, quiet_hours_enabled, quiet_start_hhmm, quiet_end_hhmm, timezone,
@@ -66,10 +68,27 @@ export async function savePreferences(
         prefs.timezone,
         Number(prefs.notify_approval_waiting),
         Number(prefs.notify_critical_error),
-        new Date(now).toISOString(),
+        stamp,
+      ),
+    // Atomically reschedule only quiet holds. Leases, retry deadlines and
+    // terminal rows must survive changes to quiet hours.
+    db
+      .prepare(
+        `UPDATE notification_queue
+       SET deliver_after = CASE
+         WHEN kind = 'approval_waiting' AND ? = 0 THEN 'disabled'
+         WHEN kind = 'critical_error' AND ? = 0 THEN 'disabled'
+         ELSE ? END
+       WHERE user_id = ? AND sent_at IS NULL AND deliver_after GLOB 'quiet:*'`,
       )
-      .first<PreferencesRow>(),
-  );
+      .bind(
+        Number(prefs.notify_approval_waiting),
+        Number(prefs.notify_critical_error),
+        until === null ? stamp : `quiet:${new Date(until).toISOString()}`,
+        userId,
+      ),
+  ]);
+  return serialize(saved?.results[0] ?? null);
 }
 
 export function validTimezone(timeZone: string) {

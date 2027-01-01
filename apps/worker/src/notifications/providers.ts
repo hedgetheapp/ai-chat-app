@@ -92,7 +92,7 @@ function post(url: string, headers: Record<string, string>, body: string | Uint8
   });
 }
 
-async function sendWebPush(
+async function prepareWebPush(
   env: NotificationEnv,
   sub: Extract<Subscription, { channel: "web_push" }>,
   payload: Payload,
@@ -125,16 +125,18 @@ async function sendWebPush(
     ["sign"],
   );
   const token = await signJwt("ES256", key, { aud: url.origin, exp: now + 3600, sub: subject });
-  return post(
-    url.href,
-    {
-      Authorization: `vapid t=${token}, k=${publicKey}`,
-      "Content-Encoding": "aes128gcm",
-      "Content-Type": "application/octet-stream",
-      TTL: "3600",
-    },
-    await encryptWebPush(sub.p256dh, sub.auth, payload),
-  );
+  const body = await encryptWebPush(sub.p256dh, sub.auth, payload);
+  return () =>
+    post(
+      url.href,
+      {
+        Authorization: `vapid t=${token}, k=${publicKey}`,
+        "Content-Encoding": "aes128gcm",
+        "Content-Type": "application/octet-stream",
+        TTL: "3600",
+      },
+      body,
+    );
 }
 
 async function authorizeFcm(env: NotificationEnv, now: number) {
@@ -181,11 +183,70 @@ async function authorizeFcm(env: NotificationEnv, now: number) {
   };
 }
 
+function prepareFcmPush(
+  auth: Awaited<ReturnType<typeof authorizeFcm>>,
+  endpoint: string,
+  payload: Payload,
+) {
+  if (!auth) return null;
+  const body = JSON.stringify({
+    message: {
+      token: endpoint,
+      notification: { title: payload.title, body: payload.body },
+      data: { target_path: payload.target_path },
+    },
+  });
+  return () =>
+    post(
+      auth.url,
+      {
+        Authorization: `Bearer ${auth.token}`,
+        "Content-Type": "application/json",
+      },
+      body,
+    );
+}
+
+async function isExpired(sub: Subscription, response: Response) {
+  if (sub.channel === "web_push") return response.status === 410;
+  if (response.status !== 404) return false;
+  // A bare 404 may refer to the project, not the device.
+  const body = await response.json<{ error?: { details?: unknown } }>().catch(() => null);
+  const details = body?.error?.details;
+  return (
+    Array.isArray(details) &&
+    details.some(
+      (detail) =>
+        typeof detail?.["@type"] === "string" &&
+        detail["@type"].endsWith("/google.firebase.fcm.v1.FcmError") &&
+        detail.errorCode === "UNREGISTERED",
+    )
+  );
+}
+
+async function removeExpired(db: D1Database, userId: string, sub: Subscription) {
+  // Do not remove a subscription whose keys were refreshed during the POST.
+  await db
+    .prepare(
+      `DELETE FROM push_subscriptions WHERE user_id = ? AND id = ? AND endpoint = ?
+       AND p256dh IS ? AND auth IS ?`,
+    )
+    .bind(
+      userId,
+      sub.id,
+      sub.endpoint,
+      sub.channel === "web_push" ? sub.p256dh : null,
+      sub.channel === "web_push" ? sub.auth : null,
+    )
+    .run();
+}
+
 export async function sendPush(
   env: NotificationEnv,
   userId: string,
   payload: Payload,
   now: number,
+  beforeSend?: () => Promise<boolean>,
 ) {
   const { results } = await env.APP_DB.prepare(
     "SELECT id, channel, endpoint, p256dh, auth FROM push_subscriptions WHERE user_id = ?",
@@ -197,53 +258,63 @@ export async function sendPush(
   const sent: string[] = [];
   let skipped = 0;
   let failed = 0;
+  let unknown = 0;
+  let expired = 0;
+  let started = false;
   for (const sub of results) {
+    let send: (() => Promise<Response>) | null;
     try {
-      let response: Response | null;
       if (sub.channel === "web_push") {
-        response = await sendWebPush(env, sub, payload, seconds);
+        send = await prepareWebPush(env, sub, payload, seconds);
       } else {
         fcm ??= authorizeFcm(env, seconds);
-        const auth = await fcm;
-        response =
-          auth &&
-          (await post(
-            auth.url,
-            {
-              Authorization: `Bearer ${auth.token}`,
-              "Content-Type": "application/json",
-            },
-            JSON.stringify({
-              message: {
-                token: sub.endpoint,
-                notification: { title: payload.title, body: payload.body },
-                data: { target_path: payload.target_path },
-              },
-            }),
-          ));
+        send = prepareFcmPush(await fcm, sub.endpoint, payload);
       }
-      if (!response) skipped++;
-      else if (response.ok) sent.push(sub.id);
-      else failed++;
     } catch {
-      // Provider errors may contain the destination or credentials.
+      // Preparation (including OAuth) failed before any push to this device.
       failed++;
+      continue;
+    }
+    if (!send) {
+      skipped++;
+      continue;
+    }
+    if (!started && beforeSend && !(await beforeSend())) return null;
+    started = true;
+    try {
+      const response = await send();
+      if (response.ok) sent.push(sub.id);
+      else if (await isExpired(sub, response)) {
+        expired++;
+        await removeExpired(env.APP_DB, userId, sub).catch(() => {
+          console.warn("notification_expiry_record_failed");
+        });
+      } else if (response.status >= 400) failed++;
+      else unknown++;
+    } catch {
+      // A timeout or lost response may hide acceptance. Never log provider errors.
+      unknown++;
     }
   }
   if (sent.length) {
-    await env.APP_DB.prepare(
-      "UPDATE push_subscriptions SET last_used_at = ? WHERE user_id = ? AND id IN (SELECT value FROM json_each(?))",
-    )
-      .bind(new Date(now).toISOString(), userId, JSON.stringify(sent))
-      .run();
+    try {
+      await env.APP_DB.prepare(
+        "UPDATE push_subscriptions SET last_used_at = ? WHERE user_id = ? AND id IN (SELECT value FROM json_each(?))",
+      )
+        .bind(new Date(now).toISOString(), userId, JSON.stringify(sent))
+        .run();
+    } catch {
+      console.warn("notification_last_used_record_failed");
+    }
   }
-  const counts = { sent: sent.length, skipped, failed };
   if (skipped || !results.length) {
     console.info("notification_noop", {
       reason: skipped ? "missing_config" : "no_subscriptions",
       skipped,
     });
   }
+  if (expired) console.info("notification_subscriptions_expired", { expired });
+  if (unknown) console.warn("notification_delivery_unknown", { unknown });
   if (failed) console.warn("notification_delivery_failed", { failed });
-  return counts;
+  return { sent: sent.length, skipped, failed, unknown, expired };
 }

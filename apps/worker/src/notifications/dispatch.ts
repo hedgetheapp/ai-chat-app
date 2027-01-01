@@ -8,27 +8,22 @@ import { getPreferences, quietUntil } from "./preferences";
 import { type NotificationEnv, type Payload, sendPush } from "./providers";
 
 type Kind = ReturnType<typeof NotificationKindSchema.parse>;
-export type OwnerNotification = Payload & {
-  state: CaseRow["state"] | JobStatus;
-  waiting_on?: CaseRow["waiting_on"];
-  dedupe_key: string;
-};
+export type OwnerNotification = Payload & { dedupe_key: string } & (
+    | ({ source: "case" } & Pick<CaseRow, "state" | "waiting_on">)
+    | { source: "job"; status: JobStatus }
+  );
 
 function kindFor(event: OwnerNotification): Kind | null {
-  // Use the board section / raw job status. The broader awaiting_action
-  // job group also includes review and unresumable jobs.
-  switch (event.state) {
-    case "awaiting_action":
-      if (event.waiting_on && event.waiting_on !== "self") return null;
-      return "approval_waiting";
-    case "waiting_approval":
-      return "approval_waiting";
-    case "stopped":
-    case "unresumable":
-      return "critical_error";
-    default:
-      return null;
+  // Mirror board/routes.jobSection, never the broader jobGroupForStatus.
+  if (event.source === "job") {
+    if (event.status === "waiting_approval") return "approval_waiting";
+    if (event.status === "unresumable") return "critical_error";
   }
+  if (event.source === "case") {
+    if (event.state === "awaiting_action" && event.waiting_on === "self") return "approval_waiting";
+    if (event.state === "stopped") return "critical_error";
+  }
+  return null;
 }
 
 function enabled(prefs: NotificationPreferences, kind: Kind) {
@@ -63,7 +58,7 @@ export async function dispatchOwnerNotification(
       event.body,
       event.target_path,
       event.dedupe_key,
-      due,
+      until === null ? due : `quiet:${due}`,
       new Date(now).toISOString(),
     )
     .run();
@@ -74,13 +69,10 @@ export async function dispatchOwnerNotification(
 
 type DueRow = Payload & { id: string; kind: Kind };
 
-// 0039 has no cancellation state. Keep the dedupe key, leave sent_at NULL
-// and never replay skipped notifications to newly registered devices.
-const neverDeliver = "9999-12-31T23:59:59.999Z";
-
-// Scheduled entry point for one owner. Each eligible dispatch also drains the
-// backlog. Claim by moving deliver_after atomically so concurrent Workers do
-// not send the same batch and a crashed Worker cannot strand it forever.
+// 0039 stores queue state in deliver_after (TEXT). Plain ISO dates are due
+// times, including legacy rows. Only quiet holds follow preference changes.
+// A lease can expire during preparation, never after the first push starts.
+// A stranded sending token means the outcome is unknown: no automatic replay.
 export async function deliverDueNotifications(
   env: NotificationEnv,
   userId: string,
@@ -92,40 +84,50 @@ export async function deliverDueNotifications(
   if (until !== null)
     return { status: "quiet", deliver_after: new Date(until).toISOString() } as const;
   const stamp = new Date(now).toISOString();
-  const lease = new Date(now + 5 * 60_000).toISOString();
+  const deadline = new Date(now + 5 * 60_000).toISOString();
+  const token = crypto.randomUUID();
+  const lease = `lease:${deadline}:${token}`;
+  // Recheck quiet holds against current preferences even if an enqueue
+  // using old preferences raced the settings update. The upper bound :~
+  // includes every lease UUID expiring at this exact millisecond.
   const { results } = await db
     .prepare(
       `UPDATE notification_queue SET deliver_after = ?
-     WHERE user_id = ? AND sent_at IS NULL AND deliver_after <= ?
-     RETURNING id, kind, title, body, target_path`,
+       WHERE user_id = ? AND sent_at IS NULL AND (
+         deliver_after <= ? OR deliver_after GLOB 'quiet:*'
+         OR deliver_after BETWEEN 'unsent:' AND ?
+         OR deliver_after BETWEEN 'retry:' AND ?
+         OR deliver_after BETWEEN 'lease:' AND ?
+       )
+       RETURNING id, kind, title, body, target_path`,
     )
-    .bind(lease, userId, stamp)
+    .bind(lease, userId, stamp, `unsent:${stamp}`, `retry:${stamp}`, `lease:${stamp}:~`)
     .all<DueRow>();
   if (!results.length) return { status: "empty" } as const;
 
-  async function finish(rows: DueRow[], sent: boolean) {
-    await db
+  let claim = lease;
+  async function move(rows: DueRow[], next: string, accepted = false) {
+    const result = await db
       .prepare(
-        `UPDATE notification_queue SET sent_at = ?, deliver_after = ?
+        `UPDATE notification_queue SET deliver_after = ?${accepted ? ", sent_at = ?" : ""}
          WHERE user_id = ? AND sent_at IS NULL AND deliver_after = ?
            AND id IN (SELECT value FROM json_each(?))`,
       )
       .bind(
-        sent ? stamp : null,
-        sent ? stamp : neverDeliver,
+        next,
+        ...(accepted ? [stamp] : []),
         userId,
-        lease,
+        claim,
         JSON.stringify(rows.map((row) => row.id)),
       )
       .run();
+    return result.meta.changes === rows.length;
   }
+
   const active = results.filter((row) => enabled(prefs, row.kind));
-  if (active.length !== results.length) {
-    await finish(
-      results.filter((row) => !enabled(prefs, row.kind)),
-      false,
-    );
-  }
+  const disabled = results.filter((row) => !enabled(prefs, row.kind));
+  if (disabled.length && !(await move(disabled, "disabled")))
+    return { status: "claim_lost" } as const;
   const [first] = active;
   if (!first) return { status: "disabled" } as const;
   const payload =
@@ -133,17 +135,43 @@ export async function deliverDueNotifications(
       ? { title: first.title, body: first.body, target_path: first.target_path }
       : {
           title: "案件の通知",
-          body: `確認が必要な案件が${active.length}件あります。`,
+          body: `案件に関する通知が${active.length}件あります。`,
           target_path: "/",
         };
-  const counts = await sendPush(env, userId, payload, now);
-  if (!counts.sent) {
-    // Only provider failures should be retried after the lease.
-    if (!counts.failed) await finish(active, false);
-    return { status: counts.failed ? "failed" : "noop", ...counts } as const;
+
+  const delivery = await sendPush(env, userId, payload, now, async () => {
+    const sending = `sending:${token}`;
+    if (!(await move(active, sending))) return false;
+    claim = sending;
+    return true;
+  });
+  if (!delivery) return { status: "claim_lost" } as const;
+  const { sent, skipped, failed, unknown, expired } = delivery;
+  const counts = {
+    sent,
+    skipped,
+    failed,
+    ...(unknown && { unknown }),
+    ...(expired && { expired }),
+  };
+
+  // One queue row covers all devices. Any acceptance or lost response
+  // prevents replay to the batch, even if another device refused it.
+  if (sent) {
+    try {
+      if (!(await move(active, stamp, true))) return { status: "claim_lost", ...counts } as const;
+    } catch {
+      // Retain the receipt if only the sent_at write failed. Even a total
+      // storage outage leaves the pre-POST sending marker non-reclaimable.
+      await move(active, `accepted:${stamp}`).catch(() => false);
+      return { status: "record_failed", ...counts } as const;
+    }
+    return { status: "sent", notifications: active.length, ...counts } as const;
   }
-  // The schema tracks delivery per notification, not per device. Do not
-  // replay successful deliveries if a different device rejected the push.
-  await finish(active, true);
-  return { status: "sent", notifications: active.length, ...counts } as const;
+  const status = unknown ? "unknown" : failed ? "failed" : "noop";
+  let next = expired ? "expired" : "noop";
+  if (unknown) next = "unknown";
+  else if (failed) next = `${claim === lease ? "unsent" : "retry"}:${deadline}`;
+  if (!(await move(active, next))) return { status: "claim_lost", ...counts } as const;
+  return { status, ...counts } as const;
 }

@@ -48,14 +48,19 @@ const prefs = {
   notify_approval_waiting: true,
   notify_critical_error: true,
 };
-const event: OwnerNotification = {
-  state: "awaiting_action",
-  waiting_on: "self",
+const payload = {
   title: "承認待ち",
   body: "確認してください",
   target_path: "/cases/1",
   dedupe_key: "case:1:2",
 };
+const event = {
+  ...payload,
+  source: "case",
+  state: "awaiting_action",
+  waiting_on: "self",
+} satisfies OwnerNotification;
+const job = { ...payload, source: "job" } as const;
 const fetchMock = vi.fn(
   async (_url: string, _init: RequestInit) => new Response(null, { status: 201 }),
 );
@@ -64,6 +69,17 @@ beforeEach(() => {
   sqlite = new DatabaseSync(":memory:");
   sqlite.exec(migration);
   const db = {
+    async batch(statements: D1PreparedStatement[]) {
+      sqlite.exec("BEGIN");
+      try {
+        const results = await Promise.all(statements.map((statement) => statement.all()));
+        sqlite.exec("COMMIT");
+        return results;
+      } catch (error) {
+        sqlite.exec("ROLLBACK");
+        throw error;
+      }
+    },
     prepare(sql: string) {
       const stmt = sqlite.prepare(sql);
       return {
@@ -356,14 +372,7 @@ describe("quiet hours and owner dispatch", () => {
   });
 
   it("excludes ordinary failures, reviews, work, external waits and opted-out kinds", async () => {
-    for (const state of [
-      "working",
-      "completed",
-      "cancelled",
-      "review",
-      "manual_review",
-      "failed",
-    ] as const) {
+    for (const state of ["working", "completed", "cancelled", "review", "failed"] as const) {
       expect(await dispatchOwnerNotification(env, owner, { ...event, state }, now)).toMatchObject({
         status: "ignored",
       });
@@ -376,8 +385,8 @@ describe("quiet hours and owner dispatch", () => {
       notify_critical_error: false,
       notify_approval_waiting: false,
     });
-    for (const state of ["waiting_approval", "unresumable"] as const) {
-      expect(await dispatchOwnerNotification(env, owner, { ...event, state }, now)).toMatchObject({
+    for (const status of ["waiting_approval", "unresumable"] as const) {
+      expect(await dispatchOwnerNotification(env, owner, { ...job, status }, now)).toMatchObject({
         status: "disabled",
       });
     }
@@ -389,7 +398,7 @@ describe("quiet hours and owner dispatch", () => {
     configureFcm();
     await subscribe(fcm);
     const dispatch = () =>
-      dispatchOwnerNotification(env, owner, { ...event, state: "waiting_approval" }, now);
+      dispatchOwnerNotification(env, owner, { ...job, status: "waiting_approval" }, now);
     const results = await Promise.all([dispatch(), dispatch()]);
     expect(results.map((r) => r.status).sort()).toEqual(["duplicate", "sent"]);
     expect((await dispatch()).status).toBe("duplicate");
@@ -417,8 +426,8 @@ describe("quiet hours and owner dispatch", () => {
       end - 1,
     );
     expect(queue()).toMatchObject([
-      { kind: "approval_waiting", deliver_after: due, sent_at: null },
-      { kind: "critical_error", deliver_after: due, sent_at: null },
+      { kind: "approval_waiting", deliver_after: `quiet:${due}`, sent_at: null },
+      { kind: "critical_error", deliver_after: `quiet:${due}`, sent_at: null },
     ]);
     expect((await deliverDueNotifications(env, owner, end - 1)).status).toBe("quiet");
     expect((await deliverDueNotifications(env, "other", end)).status).toBe("empty");
@@ -434,7 +443,7 @@ describe("quiet hours and owner dispatch", () => {
     ).toContain("2件");
   });
 
-  it("respects deliver_after and rechecks opt-out before draining", async () => {
+  it("cancels held notifications when quiet hours and their kind are switched off", async () => {
     await subscribe(fcm);
     await request("preferences", "PUT", prefs);
     await dispatchOwnerNotification(env, owner, event, now);
@@ -444,21 +453,291 @@ describe("quiet hours and owner dispatch", () => {
       notify_approval_waiting: false,
     });
     expect((await deliverDueNotifications(env, owner, end - 1)).status).toBe("empty");
-    expect((await deliverDueNotifications(env, owner, end)).status).toBe("disabled");
+    expect(queue()).toMatchObject([{ deliver_after: "disabled", sent_at: null }]);
+    await request("preferences", "PUT", { ...prefs, quiet_hours_enabled: false });
+    expect((await deliverDueNotifications(env, owner, end)).status).toBe("empty");
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it("keeps failed pushes pending and retries only after the lease expires", async () => {
+  it("retries unsent pushes after an OAuth failure only after the wait expires", async () => {
     configureFcm();
     await subscribe(fcm);
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     fetchMock.mockRejectedValueOnce(new Error(fcm.endpoint));
     expect(
-      (await dispatchOwnerNotification(env, owner, { ...event, state: "unresumable" }, now)).status,
+      (await dispatchOwnerNotification(env, owner, { ...job, status: "unresumable" }, now)).status,
     ).toBe("failed");
-    expect(queue()[0]?.sent_at).toBeNull();
+    expect(queue()).toMatchObject([
+      { sent_at: null, deliver_after: expect.stringMatching(/^unsent:/) },
+    ]);
     expect(warn).toHaveBeenCalledWith("notification_delivery_failed", { failed: 1 });
     expect((await deliverDueNotifications(env, owner, now + 1)).status).toBe("empty");
     expect((await deliverDueNotifications(env, owner, now + 300_000)).status).toBe("sent");
+  });
+});
+
+describe("delivery ownership and receipts", () => {
+  it("keeps acceptance when last_used_at cannot be recorded", async () => {
+    await configureWebPush();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    sqlite.exec(`CREATE TRIGGER fail_usage BEFORE UPDATE OF last_used_at ON push_subscriptions
+      BEGIN SELECT RAISE(ABORT, 'usage unavailable'); END`);
+    expect(await dispatchOwnerNotification(env, owner, event, now)).toMatchObject({
+      status: "sent",
+      sent: 1,
+    });
+    expect(warn).toHaveBeenCalledWith("notification_last_used_record_failed");
+    expect(
+      sqlite.prepare("SELECT last_used_at FROM push_subscriptions").get()?.last_used_at,
+    ).toBeNull();
+    expect(queue()).toMatchObject([{ sent_at: stamp }]);
+    expect((await deliverDueNotifications(env, owner, end)).status).toBe("empty");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("retains an acceptance marker when sent_at fails", async () => {
+    await configureWebPush();
+    sqlite.exec(`CREATE TRIGGER fail_receipt BEFORE UPDATE OF sent_at ON notification_queue
+      BEGIN SELECT RAISE(ABORT, 'receipt unavailable'); END`);
+    expect(await dispatchOwnerNotification(env, owner, event, now)).toMatchObject({
+      status: "record_failed",
+      sent: 1,
+    });
+    expect(queue()).toMatchObject([{ deliver_after: `accepted:${stamp}`, sent_at: null }]);
+    expect((await deliverDueNotifications(env, owner, end)).status).toBe("empty");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the sending token if all queue writes fail after acceptance", async () => {
+    await configureWebPush();
+    fetchMock.mockImplementationOnce(async () => {
+      sqlite.exec(`CREATE TRIGGER unavailable BEFORE UPDATE ON notification_queue
+        BEGIN SELECT RAISE(ABORT, 'storage unavailable'); END`);
+      return new Response(null, { status: 201 });
+    });
+    expect(await dispatchOwnerNotification(env, owner, event, now)).toMatchObject({
+      status: "record_failed",
+      sent: 1,
+    });
+    sqlite.exec("DROP TRIGGER unavailable");
+    expect((await deliverDueNotifications(env, owner, end)).status).toBe("empty");
+    expect(queue()).toMatchObject([
+      { sent_at: null, deliver_after: expect.stringMatching(/^sending:/) },
+    ]);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("never reclaims an unresolved POST after the preparation lease expires", async () => {
+    await configureWebPush();
+    let pending: unknown;
+    let second: string | undefined;
+    fetchMock.mockImplementationOnce(async () => {
+      await request("preferences", "PUT", { ...prefs, quiet_hours_enabled: false });
+      second = (await deliverDueNotifications(env, owner, now + 300_001)).status;
+      pending = queue();
+      return new Response(null, { status: 201 });
+    });
+    const first = await dispatchOwnerNotification(env, owner, event, now);
+    expect(second).toBe("empty");
+    expect(pending).toMatchObject([
+      { deliver_after: expect.stringMatching(/^sending:/), sent_at: null },
+    ]);
+    expect(first.status).toBe("sent");
+    expect(queue()).toMatchObject([{ sent_at: stamp }]);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("stops a stale OAuth preparation before it can POST", async () => {
+    configureFcm();
+    await subscribe(fcm);
+    let second: string | undefined;
+    fetchMock.mockImplementationOnce(async () => {
+      second = (await deliverDueNotifications(env, owner, now + 300_000)).status;
+      return Response.json({ access_token: "stale" });
+    });
+    expect((await dispatchOwnerNotification(env, owner, event, now)).status).toBe("claim_lost");
+    expect(second).toBe("sent");
+    expect(fetchMock.mock.calls.filter(([url]) => url !== env.FCM_TOKEN_URI)).toHaveLength(1);
+    expect(queue()).toMatchObject([{ sent_at: new Date(now + 300_000).toISOString() }]);
+  });
+
+  it("does not report sent when the completion update loses ownership", async () => {
+    await configureWebPush();
+    fetchMock.mockImplementationOnce(async () => {
+      sqlite.exec("UPDATE notification_queue SET deliver_after = 'sending:another'");
+      return new Response(null, { status: 201 });
+    });
+    expect((await dispatchOwnerNotification(env, owner, event, now)).status).toBe("claim_lost");
+    expect(queue()).toMatchObject([{ sent_at: null, deliver_after: "sending:another" }]);
+    expect((await deliverDueNotifications(env, owner, end)).status).toBe("empty");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("quarantines lost responses without exposing secrets or deleting subscriptions", async () => {
+    await configureWebPush();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    fetchMock.mockRejectedValueOnce(new Error(web.endpoint));
+    const result = await dispatchOwnerNotification(env, owner, event, now);
+    expect(result.status).toBe("unknown");
+    expect(JSON.stringify([result, warn.mock.calls])).not.toContain(web.endpoint);
+    expect(queue()).toMatchObject([{ sent_at: null, deliver_after: "unknown" }]);
+    expect(sqlite.prepare("SELECT id FROM push_subscriptions").all()).toHaveLength(1);
+    await request("preferences", "PUT", { ...prefs, quiet_hours_enabled: false });
+    expect((await deliverDueNotifications(env, owner, end)).status).toBe("empty");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("quiet holds and event classification", () => {
+  it.each([
+    { change: "quiet OFF", settings: { quiet_hours_enabled: false }, due: now },
+    { change: "earlier end", settings: { quiet_end_hhmm: "06:00" }, due: end - 3_600_000 },
+    { change: "timezone", settings: { timezone: "UTC" }, due: now },
+  ])("reschedules approval with kind ON after $change", async ({ settings, due }) => {
+    await configureWebPush();
+    await request("preferences", "PUT", prefs);
+    await dispatchOwnerNotification(env, owner, event, now);
+    await request("preferences", "PUT", { ...prefs, ...settings });
+    const iso = new Date(due).toISOString();
+    expect(queue()[0]?.deliver_after).toBe(due === now ? iso : `quiet:${iso}`);
+    if (due > now)
+      expect((await deliverDueNotifications(env, owner, due - 1)).status).toBe("quiet");
+    expect((await deliverDueNotifications(env, owner, due)).status).toBe("sent");
+    expect(queue()).toMatchObject([{ sent_at: iso }]);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not reopen a no-op after preference changes and registration", async () => {
+    vi.spyOn(console, "info").mockImplementation(() => {});
+    expect((await dispatchOwnerNotification(env, owner, event, now)).status).toBe("noop");
+    await configureWebPush();
+    await request("preferences", "PUT", prefs);
+    await request("preferences", "PUT", { ...prefs, quiet_hours_enabled: false });
+    expect((await deliverDueNotifications(env, owner, end)).status).toBe("empty");
+    expect(queue()).toMatchObject([{ deliver_after: "noop", sent_at: null }]);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("rejects broad groups and distinguishes self approval, review and unresumable", async () => {
+    await request("preferences", "PUT", prefs);
+    // @ts-expect-error A group alone has neither a source nor a waiting party.
+    const group: OwnerNotification = { ...payload, state: "awaiting_action" };
+    // @ts-expect-error A case must identify the waiting party.
+    const incomplete: OwnerNotification = { ...payload, source: "case", state: "awaiting_action" };
+    // @ts-expect-error Broad groups are not raw job statuses.
+    const invalidJob: OwnerNotification = { ...job, status: "awaiting_action" };
+    for (const input of [
+      group,
+      incomplete,
+      invalidJob,
+      { ...job, status: "manual_review" } as const,
+    ]) {
+      expect((await dispatchOwnerNotification(env, owner, input, now)).status).toBe("ignored");
+    }
+    await dispatchOwnerNotification(env, owner, event, now);
+    await dispatchOwnerNotification(
+      env,
+      owner,
+      { ...job, status: "unresumable", dedupe_key: "job:1:3" },
+      now,
+    );
+    expect(queue().map((row) => row.kind)).toEqual(["approval_waiting", "critical_error"]);
+  });
+
+  it("counts two distinct events for one case even after completion", async () => {
+    configureFcm();
+    await subscribe(fcm);
+    await request("preferences", "PUT", prefs);
+    await dispatchOwnerNotification(env, owner, event, now);
+    const stopped = { ...event, state: "stopped", dedupe_key: "case:1:3" } as const;
+    await dispatchOwnerNotification(env, owner, stopped, now + 1);
+    expect((await dispatchOwnerNotification(env, owner, stopped, now + 2)).status).toBe(
+      "duplicate",
+    );
+    const completed = { ...event, state: "completed", dedupe_key: "case:1:4" } as const;
+    expect((await dispatchOwnerNotification(env, owner, completed, now + 3)).status).toBe(
+      "ignored",
+    );
+    expect(await deliverDueNotifications(env, owner, end)).toMatchObject({
+      status: "sent",
+      notifications: 2,
+    });
+    expect(JSON.parse(String(fetchMock.mock.calls[1]?.[1].body)).message.notification.body).toBe(
+      "案件に関する通知が2件あります。",
+    );
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("subscription expiry", () => {
+  it("retires Web Push 410 and ends the queue without a retry", async () => {
+    await configureWebPush();
+    const info = vi.spyOn(console, "info").mockImplementation(() => {});
+    fetchMock.mockResolvedValueOnce(new Response(web.endpoint, { status: 410 }));
+    expect((await dispatchOwnerNotification(env, owner, event, now)).status).toBe("noop");
+    expect(info).toHaveBeenCalledWith("notification_subscriptions_expired", { expired: 1 });
+    expect(sqlite.prepare("SELECT id FROM push_subscriptions").all()).toHaveLength(0);
+    expect(queue()).toMatchObject([{ deliver_after: "expired", sent_at: null }]);
+    expect((await deliverDueNotifications(env, owner, end)).status).toBe("empty");
+    await dispatchOwnerNotification(env, owner, { ...event, dedupe_key: "case:1:3" }, end);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("retains Web Push 503 and retries only after backoff despite preference changes", async () => {
+    await configureWebPush();
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    fetchMock.mockResolvedValueOnce(new Response(null, { status: 503 }));
+    expect((await dispatchOwnerNotification(env, owner, event, now)).status).toBe("failed");
+    await request("preferences", "PUT", prefs);
+    await request("preferences", "PUT", { ...prefs, quiet_hours_enabled: false });
+    expect(queue()).toMatchObject([
+      { deliver_after: expect.stringMatching(/^retry:/), sent_at: null },
+    ]);
+    expect((await deliverDueNotifications(env, owner, now + 299_999)).status).toBe("empty");
+    expect((await deliverDueNotifications(env, owner, now + 300_000)).status).toBe("sent");
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("removes only the expired subscription when a second device is temporarily unavailable", async () => {
+    await configureWebPush();
+    const second = "https://push.example.invalid/second";
+    sqlite
+      .prepare(`INSERT INTO push_subscriptions (id,user_id,channel,endpoint,p256dh,auth,created_at)
+      SELECT 'second',user_id,channel,?,p256dh,auth,created_at FROM push_subscriptions`)
+      .run(second);
+    vi.spyOn(console, "info").mockImplementation(() => {});
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    fetchMock.mockImplementation(
+      async (url) => new Response(null, { status: url === second ? 503 : 410 }),
+    );
+    expect((await dispatchOwnerNotification(env, owner, event, now)).status).toBe("failed");
+    fetchMock.mockResolvedValue(new Response(null, { status: 201 }));
+    expect((await deliverDueNotifications(env, owner, now + 300_000)).status).toBe("sent");
+    const urls = fetchMock.mock.calls.map(([url]) => url);
+    expect(urls.filter((url) => url === web.endpoint)).toHaveLength(1);
+    expect(urls.filter((url) => url === second)).toHaveLength(2);
+  });
+
+  it("requires explicit FCM UNREGISTERED before retiring a token on 404", async () => {
+    configureFcm();
+    await subscribe(fcm);
+    vi.spyOn(console, "info").mockImplementation(() => {});
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const auth = () => Response.json({ access_token: "dummy" });
+    fetchMock
+      .mockResolvedValueOnce(auth())
+      .mockResolvedValueOnce(new Response(null, { status: 404 }));
+    expect((await dispatchOwnerNotification(env, owner, event, now)).status).toBe("failed");
+    expect(sqlite.prepare("SELECT id FROM push_subscriptions").all()).toHaveLength(1);
+    const details = [
+      { "@type": "test/google.firebase.fcm.v1.FcmError", errorCode: "UNREGISTERED" },
+    ];
+    fetchMock
+      .mockResolvedValueOnce(auth())
+      .mockResolvedValueOnce(Response.json({ error: { details } }, { status: 404 }));
+    expect((await deliverDueNotifications(env, owner, now + 300_000)).status).toBe("noop");
+    expect(sqlite.prepare("SELECT id FROM push_subscriptions").all()).toHaveLength(0);
+    expect((await deliverDueNotifications(env, owner, end)).status).toBe("empty");
+    expect(fetchMock).toHaveBeenCalledTimes(4);
   });
 });
