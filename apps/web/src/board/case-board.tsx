@@ -3,6 +3,7 @@ import { Check, Clock, Hourglass, Zap } from "lucide-react";
 import { type ReactNode, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { approveJobApi, ConversationApiError, retryBoardTurn } from "../conversation/api";
 import { fetchBoard, fetchJobDetail } from "./api";
+import { CaseEvidenceCard } from "./case-evidence-card";
 import { useGoToConversation } from "./landing";
 import { useOpenJobDetail } from "./open-job-detail";
 import { CancelControl, CompactClock } from "./parts";
@@ -206,6 +207,8 @@ function Row({
   onSuccess,
   received,
   actions,
+  refresh,
+  announce,
 }: {
   c: SectionCard;
   all: boolean;
@@ -214,6 +217,8 @@ function Row({
   onSuccess: () => void;
   received: number;
   actions: BoardActions;
+  refresh: () => void;
+  announce: (message: string) => void;
 }) {
   const open = useOpenJobDetail(),
     go = useGoToConversation(),
@@ -342,7 +347,7 @@ function Row({
         ...(c.card_type === "job" ? { jobId: c.card_key, statusLabel: c.status_label } : {}),
       });
   };
-  return (
+  const legacy = (
     <article
       className="u32-card"
       data-card={c.card_key}
@@ -355,7 +360,9 @@ function Row({
             ? "判断待ち"
             : c.section === "completed"
               ? c.status_label
-              : labels[c.section]}
+              : c.section === "working" && (c.card_type === "case" || live)
+                ? "実行中"
+                : labels[c.section]}
         </b>
         {all && (
           <span className="u32-project">
@@ -368,6 +375,9 @@ function Row({
             {waitLabel[w]}
           </span>
         )}
+        {c.section === "working" && c.member_name && (
+          <span className="w13-owner">{c.member_name}</span>
+        )}
       </div>
       <h4>{c.title}</h4>
       <p className="u32-condition" title={condition}>
@@ -376,7 +386,7 @@ function Row({
       </p>
       <div className="u32-foot">
         <small>
-          {c.member_name ?? "担当未設定"} ·{" "}
+          {c.section !== "working" || !c.member_name ? (c.member_name ?? "担当未設定") + " · " : ""}
           {seatLive
             ? "作業中"
             : c.section === "stopped"
@@ -519,6 +529,45 @@ function Row({
         </div>
       )}
     </article>
+  );
+  if (
+    c.card_type !== "case" ||
+    !c.case_info ||
+    c.case_info.revision < 1 ||
+    !(
+      c.section === "working" ||
+      (c.section === "awaiting_action" && c.case_info.waiting_on === "self")
+    )
+  )
+    return legacy;
+  return (
+    <CaseEvidenceCard
+      key={JSON.stringify([all, store.project, c.card_key, c.case_info.revision])}
+      card={c}
+      scope={all ? "@all" : store.project}
+      stale={stale}
+      refresh={refresh}
+      announce={announce}
+      source={
+        <div className="u32-actions">
+          {c.conversation_id && (
+            <button type="button" onClick={visit}>
+              元の会話を開く
+            </button>
+          )}
+          {c.case_info.job_id && (
+            <button
+              type="button"
+              onClick={(e) => open(c.case_info!.job_id!, "参照元ジョブ", e.currentTarget)}
+            >
+              参照元ジョブ
+            </button>
+          )}
+        </div>
+      }
+    >
+      {legacy}
+    </CaseEvidenceCard>
   );
 }
 
@@ -682,7 +731,9 @@ export function CaseBoard({
                   all={all}
                   actions={actions}
                   store={store}
-                  stale={locked}
+                  stale={locked || !visible}
+                  refresh={refresh}
+                  announce={say}
                   received={Date.parse(data.generated_at)}
                   onSuccess={() => {
                     say("承認しました（会話に記録）");
