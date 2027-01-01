@@ -65,7 +65,10 @@ const fetchMock = vi.fn(
   async (_url: string, _init: RequestInit) => new Response(null, { status: 201 }),
 );
 
+const afterPreferenceRead = vi.fn(async () => {});
+
 beforeEach(() => {
+  afterPreferenceRead.mockReset();
   sqlite = new DatabaseSync(":memory:");
   sqlite.exec(migration);
   const db = {
@@ -86,7 +89,11 @@ beforeEach(() => {
         bind(...args: (string | number | null)[]) {
           return {
             async first() {
-              return stmt.get(...args) ?? null;
+              const row = stmt.get(...args) ?? null;
+              if (sql.startsWith("SELECT * FROM notification_preferences")) {
+                await afterPreferenceRead();
+              }
+              return row;
             },
             async run() {
               return { meta: stmt.run(...args) };
@@ -669,6 +676,123 @@ describe("quiet holds and event classification", () => {
   });
 });
 
+describe("preference generations", () => {
+  async function hold() {
+    await request("preferences", "PUT", prefs);
+    await dispatchOwnerNotification(env, owner, event, now);
+  }
+
+  // Return the old SELECT result only once the competing PUT has committed.
+  // The route clock stays fixed so both saves have the same millisecond.
+  function raceSave(change: Partial<typeof prefs>) {
+    afterPreferenceRead.mockImplementationOnce(async () => {
+      expect((await request("preferences", "PUT", { ...prefs, ...change })).status).toBe(200);
+    });
+  }
+
+  it("rejects a stale claim after a same-millisecond quiet extension", async () => {
+    await configureWebPush();
+    await hold();
+    const later = end + 3_600_000;
+    const due = new Date(later).toISOString();
+    raceSave({ quiet_end_hhmm: "08:00" });
+    sqlite.exec(`CREATE TRIGGER reject_stale_claim BEFORE UPDATE ON notification_queue
+      WHEN NEW.deliver_after GLOB 'lease:*'
+      BEGIN SELECT RAISE(ABORT, 'stale claim'); END`);
+    expect(await deliverDueNotifications(env, owner, end)).toEqual({
+      status: "quiet",
+      deliver_after: due,
+    });
+    expect(queue()).toMatchObject([{ deliver_after: `quiet:${due}`, sent_at: null }]);
+    expect(fetchMock).not.toHaveBeenCalled();
+    sqlite.exec("DROP TRIGGER reject_stale_claim");
+    expect((await deliverDueNotifications(env, owner, later)).status).toBe("sent");
+    expect((await deliverDueNotifications(env, owner, later)).status).toBe("empty");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("cancels a due ISO row when its kind turns OFF before claim", async () => {
+    await configureWebPush();
+    await hold();
+    sqlite
+      .prepare("UPDATE notification_queue SET deliver_after = ?")
+      .run(new Date(end).toISOString());
+    raceSave({ notify_approval_waiting: false });
+    expect((await deliverDueNotifications(env, owner, end)).status).toBe("disabled");
+    expect(queue()).toMatchObject([{ deliver_after: "disabled" }]);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("distinguishes legacy ISO and tagged holds across kind OFF then ON", async () => {
+    await configureWebPush();
+    await hold();
+    const due = new Date(end).toISOString();
+    sqlite.prepare("UPDATE notification_queue SET deliver_after = ?").run(due);
+    await dispatchOwnerNotification(env, owner, { ...event, dedupe_key: "another" }, now);
+    await request("preferences", "PUT", { ...prefs, notify_approval_waiting: false });
+    await request("preferences", "PUT", { ...prefs, quiet_hours_enabled: false });
+    expect(queue().map((r) => r.deliver_after)).toEqual([due, "disabled"]);
+    expect((await deliverDueNotifications(env, owner, end - 1)).status).toBe("empty");
+    expect(await deliverDueNotifications(env, owner, end)).toMatchObject({
+      status: "sent",
+      notifications: 1,
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    { name: "shortened", change: { quiet_end_hhmm: "06:00" } },
+    { name: "removed", change: { quiet_hours_enabled: false } },
+  ])("rechecks a stale quiet exit after quiet is $name", async ({ change }) => {
+    await configureWebPush();
+    await hold();
+    raceSave(change);
+    expect((await deliverDueNotifications(env, owner, end - 3_600_000)).status).toBe("sent");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("rechecks the lease after OAuth and before the first push", async () => {
+    configureFcm();
+    await subscribe(fcm);
+    await hold();
+    let duringSave: unknown;
+    fetchMock.mockImplementationOnce(async () => {
+      await request("preferences", "PUT", { ...prefs, quiet_end_hhmm: "08:00" });
+      duringSave = queue()[0]?.deliver_after;
+      return Response.json({ access_token: "dummy" });
+    });
+    expect((await deliverDueNotifications(env, owner, end)).status).toBe("quiet");
+    expect(duringSave).toMatch(/^lease:/);
+    expect(queue()[0]?.deliver_after).toBe(`quiet:${new Date(end + 3_600_000).toISOString()}`);
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([env.FCM_TOKEN_URI]);
+    expect((await deliverDueNotifications(env, owner, end + 3_600_000)).status).toBe("sent");
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+
+  it("delivers once under unchanged preferences", async () => {
+    await configureWebPush();
+    await hold();
+    expect((await deliverDueNotifications(env, owner, end)).status).toBe("sent");
+    expect((await deliverDueNotifications(env, owner, end)).status).toBe("empty");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("never reopens unknown or accepted receipts on save", async () => {
+    await configureWebPush();
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    fetchMock.mockRejectedValueOnce(new Error("lost"));
+    await dispatchOwnerNotification(env, owner, event, now);
+    sqlite.exec(`CREATE TRIGGER fail_receipt BEFORE UPDATE OF sent_at ON notification_queue
+      BEGIN SELECT RAISE(ABORT, 'receipt unavailable'); END`);
+    await dispatchOwnerNotification(env, owner, { ...event, dedupe_key: "another" }, now);
+    await request("preferences", "PUT", { ...prefs, notify_approval_waiting: false });
+    await request("preferences", "PUT", { ...prefs, quiet_hours_enabled: false });
+    expect((await deliverDueNotifications(env, owner, end)).status).toBe("empty");
+    expect(queue().map((r) => r.deliver_after)).toEqual(["unknown", `accepted:${stamp}`]);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+});
+
 describe("subscription expiry", () => {
   it("retires Web Push 410 and ends the queue without a retry", async () => {
     await configureWebPush();
@@ -739,5 +863,203 @@ describe("subscription expiry", () => {
     expect(sqlite.prepare("SELECT id FROM push_subscriptions").all()).toHaveLength(0);
     expect((await deliverDueNotifications(env, owner, end)).status).toBe("empty");
     expect(fetchMock).toHaveBeenCalledTimes(4);
+  });
+});
+
+describe("pending subscription retirement", () => {
+  const second = "https://push.example.invalid/second";
+  const later = now + 300_000;
+  const another = { ...event, dedupe_key: "case:1:3" };
+
+  function failDelete() {
+    sqlite.exec(`CREATE TRIGGER fail_delete BEFORE DELETE ON push_subscriptions
+      BEGIN SELECT RAISE(ABORT, 'delete unavailable'); END`);
+  }
+
+  function addSecond() {
+    sqlite
+      .prepare(`INSERT INTO push_subscriptions (id,user_id,channel,endpoint,p256dh,auth,created_at)
+      SELECT 'second',user_id,channel,?,p256dh,auth,created_at FROM push_subscriptions`)
+      .run(second);
+  }
+
+  beforeEach(async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.spyOn(console, "info").mockImplementation(() => {});
+    await configureWebPush();
+  });
+
+  it("retries DELETE before a drain or another event can reuse a 410 destination", async () => {
+    failDelete();
+    fetchMock.mockResolvedValueOnce(new Response(null, { status: 410 }));
+    const first = await dispatchOwnerNotification(env, owner, event, now);
+    expect(first).toMatchObject({ status: "failed", expiryObserved: 1, retirementPending: 1 });
+    expect(first).not.toHaveProperty("expired");
+    expect(console.warn).toHaveBeenCalledWith("notification_expiry_delete_failed");
+    expect(queue()[0]?.deliver_after).toMatch(/^retry:/);
+    expect((await deliverDueNotifications(env, owner, later)).status).toBe("failed");
+    expect(await dispatchOwnerNotification(env, owner, another, later + 1)).toMatchObject({
+      status: "failed",
+      retirementPending: 1,
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(sqlite.prepare("SELECT id FROM push_subscriptions").all()).toHaveLength(1);
+    sqlite.exec("DROP TRIGGER fail_delete");
+    expect(await deliverDueNotifications(env, owner, end)).toMatchObject({ expired: 1 });
+    expect(sqlite.prepare("SELECT id FROM push_subscriptions").all()).toHaveLength(0);
+    expect(queue().map((row) => row.deliver_after)).toEqual(["expired", "expired"]);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("retries the 503 device while a 410 DELETE still fails", async () => {
+    addSecond();
+    failDelete();
+    fetchMock.mockImplementation(
+      async (url) => new Response(null, { status: url === second ? 503 : 410 }),
+    );
+    expect(await dispatchOwnerNotification(env, owner, event, now)).toMatchObject({
+      status: "failed",
+      failed: 2,
+      expiryObserved: 1,
+      retirementPending: 1,
+    });
+    fetchMock.mockResolvedValue(new Response(null, { status: 201 }));
+    expect(await deliverDueNotifications(env, owner, later)).toMatchObject({
+      status: "sent",
+      sent: 1,
+      retirementPending: 1,
+    });
+    expect((await deliverDueNotifications(env, owner, end)).status).toBe("empty");
+    const urls = fetchMock.mock.calls.map(([url]) => url);
+    expect(urls.filter((url) => url === web.endpoint)).toHaveLength(1);
+    expect(urls.filter((url) => url === second)).toHaveLength(2);
+  });
+
+  it("preserves refreshed keys and retries an explicitly rejected notification", async () => {
+    const auth = randomBytes(16).toString("base64url");
+    const p256dh = createECDH("prime256v1").generateKeys().toString("base64url");
+    let receipt: unknown;
+    fetchMock.mockImplementationOnce(async () => {
+      receipt = await (await subscribe({ ...web, p256dh, auth })).json();
+      return new Response(null, { status: 410 });
+    });
+    const first = await dispatchOwnerNotification(env, owner, event, now);
+    expect(receipt).toMatchObject({ created_at: stamp, last_used_at: null });
+    expect(first).toMatchObject({ status: "failed", expiryObserved: 1, refreshed: 1 });
+    expect(first).not.toHaveProperty("expired");
+    expect(console.warn).not.toHaveBeenCalledWith("notification_expiry_delete_failed");
+    expect(sqlite.prepare("SELECT p256dh, auth FROM push_subscriptions").get()).toEqual({
+      p256dh,
+      auth,
+    });
+    expect(queue()[0]?.deliver_after).toMatch(/^retry:/);
+    expect((await deliverDueNotifications(env, owner, later)).status).toBe("sent");
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not replay a partial acceptance after a key refresh", async () => {
+    addSecond();
+    fetchMock.mockImplementation(async (url) => {
+      if (url === second) return new Response(null, { status: 201 });
+      sqlite
+        .prepare("UPDATE push_subscriptions SET auth = ? WHERE endpoint = ?")
+        .run(randomBytes(16).toString("base64url"), web.endpoint);
+      return new Response(null, { status: 410 });
+    });
+    expect(await dispatchOwnerNotification(env, owner, event, now)).toMatchObject({
+      status: "sent",
+      sent: 1,
+      refreshed: 1,
+    });
+    expect(queue()).toMatchObject([{ sent_at: stamp }]);
+    expect((await deliverDueNotifications(env, owner, end)).status).toBe("empty");
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps a zero-change DELETE with unchanged keys pending", async () => {
+    sqlite.exec(`CREATE TRIGGER ignore_delete BEFORE DELETE ON push_subscriptions
+      BEGIN SELECT RAISE(IGNORE); END`);
+    fetchMock.mockResolvedValueOnce(new Response(null, { status: 410 }));
+    expect(await dispatchOwnerNotification(env, owner, event, now)).toMatchObject({
+      status: "failed",
+      retirementPending: 1,
+    });
+    expect(console.warn).not.toHaveBeenCalledWith("notification_expiry_delete_failed");
+    expect((await request("test", "POST")).status).toBe(200);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    sqlite.exec("DROP TRIGGER ignore_delete");
+    expect(await deliverDueNotifications(env, owner, later)).toMatchObject({ expired: 1 });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("holds FCM UNREGISTERED through a failed DELETE without repeating OAuth", async () => {
+    sqlite.exec("DELETE FROM push_subscriptions");
+    configureFcm();
+    await subscribe(fcm);
+    failDelete();
+    const details = [
+      { "@type": "test/google.firebase.fcm.v1.FcmError", errorCode: "UNREGISTERED" },
+    ];
+    fetchMock
+      .mockResolvedValueOnce(Response.json({ access_token: "dummy" }))
+      .mockResolvedValueOnce(Response.json({ error: { details } }, { status: 404 }));
+    expect(await dispatchOwnerNotification(env, owner, event, now)).toMatchObject({
+      status: "failed",
+      retirementPending: 1,
+      expiryObserved: 1,
+    });
+    expect((await deliverDueNotifications(env, owner, later)).status).toBe("failed");
+    sqlite.exec("DROP TRIGGER fail_delete");
+    expect(await deliverDueNotifications(env, owner, end)).toMatchObject({ expired: 1 });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("retains both guards if all writes fail after 410", async () => {
+    fetchMock.mockImplementationOnce(async () => {
+      failDelete();
+      sqlite.exec(`CREATE TRIGGER fail_guard BEFORE UPDATE ON push_subscriptions
+        BEGIN SELECT RAISE(ABORT, 'writes unavailable'); END;
+        CREATE TRIGGER fail_queue BEFORE UPDATE ON notification_queue
+        BEGIN SELECT RAISE(ABORT, 'writes unavailable'); END`);
+      return new Response(null, { status: 410 });
+    });
+    expect(await dispatchOwnerNotification(env, owner, event, now)).toMatchObject({
+      status: "record_failed",
+      expiryObserved: 1,
+      retirementPending: 1,
+    });
+    sqlite.exec("DROP TRIGGER fail_guard; DROP TRIGGER fail_delete; DROP TRIGGER fail_queue");
+    expect(queue()[0]?.deliver_after).toMatch(/^sending:/);
+    expect((await deliverDueNotifications(env, owner, end)).status).toBe("empty");
+    expect(await dispatchOwnerNotification(env, owner, another, end)).toMatchObject({
+      status: "failed",
+      blocked: 1,
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps an unresolved guard through an outage and allows a new generation", async () => {
+    fetchMock.mockImplementationOnce(async () => {
+      failDelete();
+      sqlite.exec(`CREATE TRIGGER fail_guard BEFORE UPDATE ON push_subscriptions
+        BEGIN SELECT RAISE(ABORT, 'writes unavailable'); END`);
+      return new Response(null, { status: 410 });
+    });
+    expect(await dispatchOwnerNotification(env, owner, event, now)).toMatchObject({
+      status: "failed",
+      retirementPending: 1,
+    });
+    sqlite.exec("DROP TRIGGER fail_guard; DROP TRIGGER fail_delete");
+    expect(await dispatchOwnerNotification(env, owner, another, now + 1)).toMatchObject({
+      status: "failed",
+      blocked: 1,
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    await configureWebPush();
+    expect(await deliverDueNotifications(env, owner, end)).toMatchObject({
+      status: "sent",
+      notifications: 2,
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 });

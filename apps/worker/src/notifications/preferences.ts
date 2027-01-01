@@ -14,6 +14,8 @@ function serialize(row: PreferencesRow | null): NotificationPreferencesResponse 
   if (!row) throw new Error("Missing notification preferences");
   return NotificationPreferencesResponseSchema.parse({
     ...row,
+    // 0039 has no revision column. Keep the UUID private and accept legacy ISO values.
+    updated_at: row.updated_at.split("#", 1)[0],
     quiet_hours_enabled: row.quiet_hours_enabled === 1,
     notify_approval_waiting: row.notify_approval_waiting === 1,
     notify_critical_error: row.notify_critical_error === 1,
@@ -21,18 +23,24 @@ function serialize(row: PreferencesRow | null): NotificationPreferencesResponse 
 }
 
 export async function getPreferences(db: D1Database, userId: string, now: number) {
-  const query = db.prepare("SELECT * FROM notification_preferences WHERE user_id = ?").bind(userId);
-  const row = await query.first<PreferencesRow>();
-  if (row) return serialize(row);
+  return (await getPreferenceSnapshot(db, userId, now)).prefs;
+}
 
-  // Keep the migration's defaults and a stable updated_at even on concurrent first reads.
-  await db
-    .prepare(
-      "INSERT INTO notification_preferences (user_id, updated_at) VALUES (?, ?) ON CONFLICT(user_id) DO NOTHING",
-    )
-    .bind(userId, new Date(now).toISOString())
-    .run();
-  return serialize(await query.first<PreferencesRow>());
+export async function getPreferenceSnapshot(db: D1Database, userId: string, now: number) {
+  const query = db.prepare("SELECT * FROM notification_preferences WHERE user_id = ?").bind(userId);
+  let row = await query.first<PreferencesRow>();
+  if (!row) {
+    // Keep the migration's defaults and a stable updated_at even on concurrent first reads.
+    await db
+      .prepare(
+        "INSERT INTO notification_preferences (user_id, updated_at) VALUES (?, ?) ON CONFLICT(user_id) DO NOTHING",
+      )
+      .bind(userId, new Date(now).toISOString())
+      .run();
+    row = await query.first<PreferencesRow>();
+  }
+  if (!row) throw new Error("Missing notification preferences");
+  return { prefs: serialize(row), generation: row.updated_at };
 }
 
 export async function savePreferences(
@@ -68,10 +76,12 @@ export async function savePreferences(
         prefs.timezone,
         Number(prefs.notify_approval_waiting),
         Number(prefs.notify_critical_error),
-        stamp,
+        `${stamp}#${crypto.randomUUID()}`,
       ),
-    // Atomically reschedule only quiet holds. Leases, retry deadlines and
-    // terminal rows must survive changes to quiet hours.
+    // OFF permanently cancels tagged quiet holds at save time. Plain ISO rows
+    // might be legacy holds or ordinary due times: preserve their deadlines
+    // and evaluate the switch at delivery (OFF then ON can still deliver).
+    // The lease owner rechecks its generation before the first push.
     db
       .prepare(
         `UPDATE notification_queue

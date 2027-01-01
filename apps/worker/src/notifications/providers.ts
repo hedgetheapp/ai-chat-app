@@ -1,4 +1,4 @@
-import type { PushSubscriptionInput } from "@ai-chat-app/shared";
+import { type Subscription, subscriptionGuard } from "./retirement";
 
 // Worker secrets and trusted deployment configuration. Never accept provider
 // origins, OAuth configuration or VAPID credentials from a request body.
@@ -17,7 +17,6 @@ export type NotificationEnv = {
 };
 
 export type Payload = { title: string; body: string; target_path: string };
-type Subscription = PushSubscriptionInput & { id: string };
 
 const encoder = new TextEncoder();
 const bytes = (value: string) => encoder.encode(value);
@@ -224,23 +223,6 @@ async function isExpired(sub: Subscription, response: Response) {
   );
 }
 
-async function removeExpired(db: D1Database, userId: string, sub: Subscription) {
-  // Do not remove a subscription whose keys were refreshed during the POST.
-  await db
-    .prepare(
-      `DELETE FROM push_subscriptions WHERE user_id = ? AND id = ? AND endpoint = ?
-       AND p256dh IS ? AND auth IS ?`,
-    )
-    .bind(
-      userId,
-      sub.id,
-      sub.endpoint,
-      sub.channel === "web_push" ? sub.p256dh : null,
-      sub.channel === "web_push" ? sub.auth : null,
-    )
-    .run();
-}
-
 export async function sendPush(
   env: NotificationEnv,
   userId: string,
@@ -249,7 +231,7 @@ export async function sendPush(
   beforeSend?: () => Promise<boolean>,
 ) {
   const { results } = await env.APP_DB.prepare(
-    "SELECT id, channel, endpoint, p256dh, auth FROM push_subscriptions WHERE user_id = ?",
+    "SELECT id, channel, endpoint, p256dh, auth, created_at FROM push_subscriptions WHERE user_id = ?",
   )
     .bind(userId)
     .all<Subscription>();
@@ -260,8 +242,34 @@ export async function sendPush(
   let failed = 0;
   let unknown = 0;
   let expired = 0;
+  let expiryObserved = 0;
+  let retirementPending = 0;
+  let refreshed = 0;
+  let blocked = 0;
   let started = false;
+
+  function recordRetirement(outcome: "deleted" | "refreshed" | "pending") {
+    if (outcome === "deleted") expired++;
+    else {
+      if (outcome === "refreshed") refreshed++;
+      else retirementPending++;
+      // Retry the notification with a fresh subscription list only if no
+      // device accepted it and no delivery outcome is unknown.
+      failed++;
+    }
+  }
+
   for (const sub of results) {
+    const guard = await subscriptionGuard(env.APP_DB, userId, sub);
+    if (guard.retryDelete) {
+      recordRetirement(await guard.retire());
+      continue;
+    }
+    if (guard.blocked) {
+      blocked++;
+      failed++;
+      continue;
+    }
     let send: (() => Promise<Response>) | null;
     try {
       if (sub.channel === "web_push") {
@@ -279,21 +287,33 @@ export async function sendPush(
       skipped++;
       continue;
     }
-    if (!started && beforeSend && !(await beforeSend())) return null;
-    started = true;
+    // Reserve before the queue's final generation check. A stale device
+    // list cannot bypass another request's retirement, even across workers.
+    if (!(await guard.reserve().catch(() => false))) {
+      failed++;
+      continue;
+    }
+    let retiring = false;
     try {
-      const response = await send();
-      if (response.ok) sent.push(sub.id);
-      else if (await isExpired(sub, response)) {
-        expired++;
-        await removeExpired(env.APP_DB, userId, sub).catch(() => {
-          console.warn("notification_expiry_record_failed");
-        });
-      } else if (response.status >= 400) failed++;
-      else unknown++;
-    } catch {
-      // A timeout or lost response may hide acceptance. Never log provider errors.
-      unknown++;
+      if (!started && beforeSend && !(await beforeSend())) return null;
+      started = true;
+      try {
+        const response = await send();
+        if (response.ok) sent.push(sub.id);
+        else if (await isExpired(sub, response)) {
+          expiryObserved++;
+          retiring = true;
+          recordRetirement(await guard.retire());
+        } else if (response.status >= 400) failed++;
+        else unknown++;
+      } catch {
+        // A timeout or lost response may hide acceptance. Never log provider errors.
+        unknown++;
+      }
+    } finally {
+      if (!retiring) {
+        await guard.release().catch(() => console.warn("notification_subscription_release_failed"));
+      }
     }
   }
   if (sent.length) {
@@ -316,5 +336,15 @@ export async function sendPush(
   if (expired) console.info("notification_subscriptions_expired", { expired });
   if (unknown) console.warn("notification_delivery_unknown", { unknown });
   if (failed) console.warn("notification_delivery_failed", { failed });
-  return { sent: sent.length, skipped, failed, unknown, expired };
+  return {
+    sent: sent.length,
+    skipped,
+    failed,
+    unknown,
+    expired,
+    expiryObserved,
+    retirementPending,
+    refreshed,
+    blocked,
+  };
 }

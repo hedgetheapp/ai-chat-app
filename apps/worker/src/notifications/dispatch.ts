@@ -4,7 +4,7 @@ import type {
   NotificationPreferences,
 } from "@ai-chat-app/shared";
 import type { CaseRow } from "../board/cases";
-import { getPreferences, quietUntil } from "./preferences";
+import { getPreferenceSnapshot, getPreferences, quietUntil } from "./preferences";
 import { type NotificationEnv, type Payload, sendPush } from "./providers";
 
 type Kind = ReturnType<typeof NotificationKindSchema.parse>;
@@ -69,6 +69,10 @@ export async function dispatchOwnerNotification(
 
 type DueRow = Payload & { id: string; kind: Kind };
 
+const currentPreferences = `EXISTS (
+  SELECT 1 FROM notification_preferences WHERE user_id = ? AND updated_at = ?
+)`;
+
 // 0039 stores queue state in deliver_after (TEXT). Plain ISO dates are due
 // times, including legacy rows. Only quiet holds follow preference changes.
 // A lease can expire during preparation, never after the first push starts.
@@ -79,39 +83,24 @@ export async function deliverDueNotifications(
   now = Date.now(),
 ) {
   const db = env.APP_DB;
-  const prefs = await getPreferences(db, userId, now);
-  const until = quietUntil(prefs, now);
-  if (until !== null)
-    return { status: "quiet", deliver_after: new Date(until).toISOString() } as const;
   const stamp = new Date(now).toISOString();
   const deadline = new Date(now + 5 * 60_000).toISOString();
   const token = crypto.randomUUID();
   const lease = `lease:${deadline}:${token}`;
-  // Recheck quiet holds against current preferences even if an enqueue
-  // using old preferences raced the settings update. The upper bound :~
-  // includes every lease UUID expiring at this exact millisecond.
-  const { results } = await db
-    .prepare(
-      `UPDATE notification_queue SET deliver_after = ?
-       WHERE user_id = ? AND sent_at IS NULL AND (
-         deliver_after <= ? OR deliver_after GLOB 'quiet:*'
-         OR deliver_after BETWEEN 'unsent:' AND ?
-         OR deliver_after BETWEEN 'retry:' AND ?
-         OR deliver_after BETWEEN 'lease:' AND ?
-       )
-       RETURNING id, kind, title, body, target_path`,
-    )
-    .bind(lease, userId, stamp, `unsent:${stamp}`, `retry:${stamp}`, `lease:${stamp}:~`)
-    .all<DueRow>();
-  if (!results.length) return { status: "empty" } as const;
-
   let claim = lease;
+  let snapshot = await getPreferenceSnapshot(db, userId, now);
+  let pending: DueRow[] | undefined;
+
   async function move(rows: DueRow[], next: string, accepted = false) {
+    // Preparation is revocable. After sending starts, only the owner can
+    // record the result, even if preferences have changed in the meantime.
+    const preparing = claim === lease;
     const result = await db
       .prepare(
         `UPDATE notification_queue SET deliver_after = ?${accepted ? ", sent_at = ?" : ""}
          WHERE user_id = ? AND sent_at IS NULL AND deliver_after = ?
-           AND id IN (SELECT value FROM json_each(?))`,
+           AND id IN (SELECT value FROM json_each(?))
+           ${preparing ? `AND ${currentPreferences}` : ""}`,
       )
       .bind(
         next,
@@ -119,59 +108,144 @@ export async function deliverDueNotifications(
         userId,
         claim,
         JSON.stringify(rows.map((row) => row.id)),
+        ...(preparing ? [userId, snapshot.generation] : []),
       )
       .run();
     return result.meta.changes === rows.length;
   }
 
-  const active = results.filter((row) => enabled(prefs, row.kind));
-  const disabled = results.filter((row) => !enabled(prefs, row.kind));
-  if (disabled.length && !(await move(disabled, "disabled")))
-    return { status: "claim_lost" } as const;
-  const [first] = active;
-  if (!first) return { status: "disabled" } as const;
-  const payload =
-    active.length === 1
-      ? { title: first.title, body: first.body, target_path: first.target_path }
-      : {
-          title: "案件の通知",
-          body: `案件に関する通知が${active.length}件あります。`,
-          target_path: "/",
-        };
-
-  const delivery = await sendPush(env, userId, payload, now, async () => {
-    const sending = `sending:${token}`;
-    if (!(await move(active, sending))) return false;
-    claim = sending;
+  // A stale read can also wrongly return quiet or empty. Validate those
+  // exits, and retry only while a different generation is actually present.
+  async function refresh() {
+    const latest = await getPreferenceSnapshot(db, userId, now);
+    if (latest.generation === snapshot.generation) return false;
+    snapshot = latest;
     return true;
-  });
-  if (!delivery) return { status: "claim_lost" } as const;
-  const { sent, skipped, failed, unknown, expired } = delivery;
-  const counts = {
-    sent,
-    skipped,
-    failed,
-    ...(unknown && { unknown }),
-    ...(expired && { expired }),
-  };
+  }
 
-  // One queue row covers all devices. Any acceptance or lost response
-  // prevents replay to the batch, even if another device refused it.
-  if (sent) {
+  for (;;) {
+    const { prefs, generation } = snapshot;
+    const until = quietUntil(prefs, now);
+    if (!pending) {
+      if (until !== null) {
+        if (await refresh()) continue;
+        return { status: "quiet", deliver_after: new Date(until).toISOString() } as const;
+      }
+      // Recheck even future quiet holds (an enqueue can race a save).
+      // :~ includes every lease UUID expiring at this exact millisecond.
+      const { results } = await db
+        .prepare(
+          `UPDATE notification_queue SET deliver_after = ?
+           WHERE user_id = ? AND sent_at IS NULL AND (
+             deliver_after <= ? OR deliver_after GLOB 'quiet:*'
+             OR deliver_after BETWEEN 'unsent:' AND ?
+             OR deliver_after BETWEEN 'retry:' AND ?
+             OR deliver_after BETWEEN 'lease:' AND ?
+           ) AND ${currentPreferences}
+           RETURNING id, kind, title, body, target_path`,
+        )
+        .bind(
+          lease,
+          userId,
+          stamp,
+          `unsent:${stamp}`,
+          `retry:${stamp}`,
+          `lease:${stamp}:~`,
+          userId,
+          generation,
+        )
+        .all<DueRow>();
+      if (!results.length) {
+        if (await refresh()) continue;
+        return { status: "empty" } as const;
+      }
+      pending = results;
+    }
+
+    const disabled = pending.filter((row) => !enabled(prefs, row.kind));
+    if (disabled.length && !(await move(disabled, "disabled"))) {
+      if (await refresh()) continue;
+      return { status: "claim_lost" } as const;
+    }
+    const active = pending.filter((row) => enabled(prefs, row.kind));
+    pending = active;
+    const [first] = active;
+    if (!first) return { status: "disabled" } as const;
+    if (until !== null) {
+      const due = new Date(until).toISOString();
+      if (await move(active, `quiet:${due}`))
+        return { status: "quiet", deliver_after: due } as const;
+      if (await refresh()) continue;
+      return { status: "claim_lost" } as const;
+    }
+    const payload =
+      active.length === 1
+        ? { title: first.title, body: first.body, target_path: first.target_path }
+        : {
+            title: "案件の通知",
+            body: `案件に関する通知が${active.length}件あります。`,
+            target_path: "/",
+          };
+
+    const delivery = await sendPush(env, userId, payload, now, async () => {
+      const sending = `sending:${token}`;
+      if (!(await move(active, sending))) return false;
+      claim = sending;
+      return true;
+    });
+    if (!delivery) {
+      if (await refresh()) continue;
+      return { status: "claim_lost" } as const;
+    }
+    const {
+      sent,
+      skipped,
+      failed,
+      unknown,
+      expired,
+      expiryObserved,
+      retirementPending,
+      refreshed,
+      blocked,
+    } = delivery;
+    const counts = {
+      sent,
+      skipped,
+      failed,
+      ...(unknown && { unknown }),
+      ...(expired && { expired }),
+      ...(expiryObserved && { expiryObserved }),
+      ...(retirementPending && { retirementPending }),
+      ...(refreshed && { refreshed }),
+      ...(blocked && { blocked }),
+    };
+
+    // One queue row covers all devices. Any acceptance or lost response
+    // prevents replay to the batch, even if another device refused it.
+    if (sent) {
+      try {
+        if (!(await move(active, stamp, true))) return { status: "claim_lost", ...counts } as const;
+      } catch {
+        // Retain the receipt if only the sent_at write failed. Even a total
+        // storage outage leaves the pre-POST sending marker non-reclaimable.
+        await move(active, `accepted:${stamp}`).catch(() => false);
+        return { status: "record_failed", ...counts } as const;
+      }
+      return { status: "sent", notifications: active.length, ...counts } as const;
+    }
+    const status = unknown ? "unknown" : failed ? "failed" : "noop";
+    let next = expired ? "expired" : "noop";
+    if (unknown) next = "unknown";
+    else if (failed) next = `${claim === lease ? "unsent" : "retry"}:${deadline}`;
     try {
-      if (!(await move(active, stamp, true))) return { status: "claim_lost", ...counts } as const;
-    } catch {
-      // Retain the receipt if only the sent_at write failed. Even a total
-      // storage outage leaves the pre-POST sending marker non-reclaimable.
-      await move(active, `accepted:${stamp}`).catch(() => false);
+      if (await move(active, next)) return { status, ...counts } as const;
+    } catch (error) {
+      // If both retirement and queue storage fail, the pre-POST guards
+      // remain authoritative. Do not infer an empty destination list.
+      if (!retirementPending) throw error;
       return { status: "record_failed", ...counts } as const;
     }
-    return { status: "sent", notifications: active.length, ...counts } as const;
+    if (claim === lease && (await refresh())) continue;
+    return { status: "claim_lost", ...counts } as const;
   }
-  const status = unknown ? "unknown" : failed ? "failed" : "noop";
-  let next = expired ? "expired" : "noop";
-  if (unknown) next = "unknown";
-  else if (failed) next = `${claim === lease ? "unsent" : "retry"}:${deadline}`;
-  if (!(await move(active, next))) return { status: "claim_lost", ...counts } as const;
-  return { status, ...counts } as const;
 }

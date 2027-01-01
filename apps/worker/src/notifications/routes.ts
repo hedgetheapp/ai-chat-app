@@ -37,7 +37,8 @@ export function registerNotificationRoutes(app: Hono<AppEnv>, { now = Date.now }
          p256dh = excluded.p256dh, auth = excluded.auth, device_label = excluded.device_label
        WHERE push_subscriptions.user_id = excluded.user_id
          AND push_subscriptions.channel = excluded.channel
-       RETURNING id, channel, device_label, created_at, last_used_at`,
+       RETURNING id, channel, device_label,
+         substr(created_at, 1, instr(created_at || '#', '#') - 1) AS created_at, last_used_at`,
     )
       .bind(
         id,
