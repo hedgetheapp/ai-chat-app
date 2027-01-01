@@ -178,7 +178,12 @@ export function registerRoleRoutes(
          WHERE id = ? AND updated_at = ?
          RETURNING *`,
       )
-      .bind(...changedFields.map((key) => fields[key]!), timestamp, id, current.updated_at);
+      .bind(
+        ...changedFields.map((key) => fields[key]).filter((value) => value !== undefined),
+        timestamp,
+        id,
+        current.updated_at,
+      );
     // 改名時は楽観ロックを通過した役割行と一致する場合に限り、紐付きメンバーの role_title を同期する。
     // role_id が NULL の自由ラベルには触れず、読取り後に進んだ時刻も過去に戻さない。
     const updated =
