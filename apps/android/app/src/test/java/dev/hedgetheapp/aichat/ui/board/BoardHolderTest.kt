@@ -386,9 +386,21 @@ class BoardHolderTest {
 
     @Test fun caseConflictRevisionRequiresTheActualValidErrorEnvelope() {
         assertEquals(5L, conflict(5).caseConflictRevision())
+        assertEquals(1L, conflict(1).caseConflictRevision())
+        assertEquals(9_007_199_254_740_991L, conflict(9_007_199_254_740_991L).caseConflictRevision())
+        assertEquals(5L, ApiResult.Err(HttpKind.CONFLICT, 409,
+            """{ "current_revision": 5, "error": "revision_conflict" }""").caseConflictRevision())
         for (bad in listOf(null, "not json", "[]", "{}",
             """{"error":"revision_conflict","current_revision":"5"}""",
             """{"error":"revision_conflict","current_revision":2.5}""",
+            """{"error":"revision_conflict","current_revision":05}""",
+            """{"error":"revision_conflict","current_revision":5e}""",
+            """{"error":"revision_conflict","current_revision":5e+}""",
+            """{"error":"revision_conflict","current_revision":0999999999}""",
+            """{"error":"revision_conflict","current_revision":5.0}""",
+            """{"error":"revision_conflict","current_revision":5e0}""",
+            """{"error":"revision_conflict","current_revision":+5}""",
+            """{"error":"revision_conflict","current_revision":null}""",
             """{"error":"revision_conflict","current_revision":0}""",
             """{"error":"revision_conflict","current_revision":-1}""",
             """{"error":"revision_conflict","current_revision":9007199254740992}""",
@@ -396,6 +408,39 @@ class BoardHolderTest {
             assertNull(ApiResult.Err(HttpKind.CONFLICT, 409, bad).caseConflictRevision())
         }
         assertNull(ApiResult.Err(HttpKind.UNKNOWN, 500, conflict(5).rawBody).caseConflictRevision())
+        assertNull(ApiResult.Err(HttpKind.UNKNOWN, 409, conflict(5).rawBody).caseConflictRevision())
+        assertNull(ApiResult.Err(HttpKind.CONFLICT, 400, conflict(5).rawBody).caseConflictRevision())
+    }
+
+    @Test fun caseMalformedConflictCannotCreateAnObservedFloorAndStillRejectsSentRevision() {
+        val f = CaseFixture(); f.start(); f.h.show("case-a")
+        val old = f.row; val shown = f.s.confirmed(old)
+        f.reply = { _, _, _ -> ApiResult.Err(HttpKind.CONFLICT, 409,
+            """{"error":"revision_conflict","current_revision":0999999999}""") }
+        f.decide(Decision.Approve)
+        assertEquals(2L, f.s.observedRevisions["case-a"])
+        assertEquals(2L, f.s.rejectedThrough["case-a"])
+        assertTrue("case-a" in f.s.held)
+        assertEquals(CASE_UNCONFIRMED, f.s.caseNotices["case-a"])
+        assertFalse(f.s.ready(f.row))
+        f.h.decide(old, shown, Decision.Reject)
+        f.decide(Decision.Reject)
+        assertEquals(listOf(Triple("case-a", Decision.Approve, 2L)), f.writes)
+
+        f.advance(3)
+        f.h.refresh()
+        assertEquals(3L, f.s.observedRevisions["case-a"])
+        assertEquals(2L, f.s.rejectedThrough["case-a"])
+        assertEquals(CASE_UPDATED, f.s.notice)
+        assertFalse("case-a" in f.s.held)
+        assertTrue(f.s.ready(f.row))
+        assertEquals(3L, f.s.confirmed(f.row)?.revision)
+        f.h.decide(old, shown, Decision.Reject)
+        assertEquals(1, f.writes.size)
+        f.reply = { id, d, rev -> f.applied(id, d, rev) }
+        f.decide(Decision.Reject)
+        assertEquals(listOf(Triple("case-a", Decision.Approve, 2L), Triple("case-a", Decision.Reject, 3L)), f.writes)
+        assertEquals("stopped", f.row.status)
     }
 
     @Test fun caseMultiplePersistentMismatchesUseOneLocalRetryEachWithoutDisablingHealthyCase() {

@@ -48,12 +48,19 @@ private fun JsonObject.positive(k: String) = requireNotNull(this[k] as? JsonPrim
 
 // ApiClient retains the diagnostic body of non-2xx responses. Use the case
 // decide contract only, without guessing a revision from a generic conflict.
+private val caseRevisionInteger = Regex("""-?(?:0|[1-9][0-9]*)""")
+
 internal fun ApiResult<*>.caseConflictRevision(): Long? {
     if (this !is ApiResult.Err || kind != HttpKind.CONFLICT || status != 409) return null
     val body = rawBody ?: return null
     return try {
         val obj = Json.parseToJsonElement(body).jsonObject
-        if (obj.string("error") != "revision_conflict") null else obj.positive("current_revision")
+        if (obj.string("error") != "revision_conflict") return null
+        // The tree retains the unquoted literal text; its numeric conversion
+        // is permissive. Check the JSON integer grammar before converting.
+        val literal = obj["current_revision"] as? JsonPrimitive ?: return null
+        if (literal.isString || !caseRevisionInteger.matches(literal.content)) null
+        else obj.positive("current_revision")
     } catch (_: IllegalArgumentException) {
         null
     } catch (_: IllegalStateException) {
