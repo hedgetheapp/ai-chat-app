@@ -20,6 +20,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.OffsetMapping
 import androidx.compose.ui.text.input.TransformedText
 import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import dev.hedgetheapp.aichat.core.network.ApiResult
 import dev.hedgetheapp.aichat.notifications.NotificationSession
@@ -206,10 +207,13 @@ internal fun NotificationsSettingsScreen(
                             is PushRegistration.CleanupUnknown ->
                                 if (registration.currentAtRisk) "現行登録の解除未確認" else "旧登録の解除未確認"
                             PushRegistration.Failed -> "登録失敗"
-                            is PushRegistration.Unknown ->
-                                if (registration.cleanupUnknown) "登録・解除未確認" else "登録未確認（${registration.unresolvedCount}件）"
+                            is PushRegistration.Unknown -> when {
+                                registration.cleanupUnknown -> "登録・解除未確認"
+                                registration.currentConfirmed -> "現行登録を確認\n過去${registration.unresolvedCount}件は未確認"
+                                else -> "登録未確認（${registration.unresolvedCount}件）"
+                            }
                         }
-                        Text(status, color = ChatColor.MutedForeground)
+                        Text(status, color = ChatColor.MutedForeground, textAlign = TextAlign.End)
                     }
                     SecondaryPillButton("テスト", { holder.test() },
                         Modifier.fillMaxWidth(), enabled = enabled, height = 40.dp)

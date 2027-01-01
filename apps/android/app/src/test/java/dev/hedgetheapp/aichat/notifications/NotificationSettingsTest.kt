@@ -481,14 +481,30 @@ class NotificationSettingsTest {
         assertEquals(PushRegistration.Failed, registrar.state.value)
         respond("""{"id":"device-2"}""")
         registrar.registerAndObserve()
-        assertEquals("device-1", (registrar.state.value as PushRegistration.Unknown).lastConfirmed?.id)
+        val unknown = registrar.state.value as PushRegistration.Unknown
+        assertEquals("device-1", unknown.lastConfirmed?.id)
+        assertFalse(unknown.currentConfirmed)
         assertEquals(listOf("POST", "POST", "POST"), requests.map { it.method })
         respond(receipt.replace("device-1", "device-2"))
         respond(204)
         registrar.registerAndObserve()
         assertEquals("$path/subscriptions/device-1", requests.last().path)
         assertEquals("DELETE", requests.last().method)
-        assertTrue(registrar.state.value is PushRegistration.Registered)
+        val recovered = registrar.state.value as PushRegistration.Unknown
+        assertEquals("device-2", recovered.lastConfirmed?.id)
+        assertTrue(recovered.currentConfirmed)
+        assertEquals(1, recovered.unresolvedCount)
+    }
+
+    @Test fun rejectedPostLeavesNoUncertaintyAfterSuccessfulRetry() = runBlocking {
+        val registrar = PushRegistrar(api, PushTokenProvider { flowOf("dummy-a") }, session())
+        respond(409)
+        registrar.registerAndObserve()
+        assertEquals(PushRegistration.Failed, registrar.state.value)
+        respond(receipt, 201)
+        registrar.registerAndObserve()
+        assertEquals("device-1", (registrar.state.value as PushRegistration.Registered).receipt.id)
+        assertEquals(listOf("POST", "POST"), requests.map { it.method })
     }
 
     @Test fun rejectedDeleteCanBeRetriedWith404AsAlreadyAbsent() = runBlocking {
@@ -542,22 +558,34 @@ class NotificationSettingsTest {
     /** Same endpoint upserts the same row. A lost reply and a delayed mutation are independent. */
     private inner class SubscriptionServer {
         val rows = mutableMapOf<String, String>()
+        val posts = mutableListOf<String>()
         val deletes = mutableListOf<String>()
         var losePostReply = false
+        var delayPost = false
         var delayDelete = false
+        private var delayedEndpoint: String? = null
         private var delayedId: String? = null
         private var sequence = 0
         private var token = ""
+        private fun upsert(endpoint: String) = rows.getOrPut(endpoint) { "device-${++sequence}" }
+
         private val client = SettingsApi(SettingsJsonClient(
             getJson = { error("No subscription lookup") },
             putJson = { _, _ -> error("Unexpected PUT") },
             patchJson = { _, _ -> error("Unexpected PATCH") },
             postJson = { _, body ->
                 val endpoint = checkNotNull(body).jsonObject.getValue("endpoint").jsonPrimitive.content
-                val status = if (endpoint in rows) 200 else 201
-                val id = rows.getOrPut(endpoint) { "device-${++sequence}" }
-                if (losePostReply) ApiResult.Err(HttpKind.UNKNOWN, -1, null)
-                else ApiResult.Ok(Json.parseToJsonElement(receipt.replace("device-1", id)), status)
+                posts.add(endpoint)
+                if (delayPost) {
+                    check(delayedEndpoint == null)
+                    delayedEndpoint = endpoint
+                    ApiResult.Err(HttpKind.UNKNOWN, -1, null)
+                } else {
+                    val status = if (endpoint in rows) 200 else 201
+                    val id = upsert(endpoint)
+                    if (losePostReply) ApiResult.Err(HttpKind.UNKNOWN, -1, null)
+                    else ApiResult.Ok(Json.parseToJsonElement(receipt.replace("device-1", id)), status)
+                }
             },
             deleteJson = { path ->
                 val id = path.substringAfterLast('/')
@@ -580,13 +608,18 @@ class NotificationSettingsTest {
             registrar.registerAndObserve()
         }
 
+        fun applyDelayedPost() {
+            upsert(checkNotNull(delayedEndpoint))
+            delayedEndpoint = null
+        }
+
         fun applyDelayedDelete() {
             check(rows.values.remove(checkNotNull(delayedId)))
             delayedId = null
         }
     }
 
-    @Test fun lostPostSurvivesAnotherSuccessUntilSameEndpointReturnsItsReceipt() = runBlocking {
+    @Test fun lostPostRemainsUnresolvedEvenAfterRecoveringItsExistingReceipt() = runBlocking {
         val server = SubscriptionServer()
         server.register("dummy-a")
         server.losePostReply = true
@@ -603,22 +636,65 @@ class NotificationSettingsTest {
         assertFalse(state.toString().contains("dummy-"))
         assertEquals(setOf("dummy-b", "dummy-c"), server.rows.keys)
         server.register("dummy-b")
-        assertEquals(lostId, (server.state as PushRegistration.Registered).receipt.id)
+        val recovered = server.state as PushRegistration.Unknown
+        assertEquals(lostId, recovered.lastConfirmed?.id)
+        assertTrue(recovered.currentConfirmed)
+        assertEquals(1, recovered.unresolvedCount)
+        assertFalse(recovered.cleanupUnknown)
         assertEquals(mapOf("dummy-b" to lostId), server.rows)
+    }
+
+    @Test fun delayedPostCanRecreateDeletedEndpointAfterSuccessfulRetryAndRotation() = runBlocking {
+        val server = SubscriptionServer()
+        server.delayPost = true
+        server.register("dummy-a")
+        assertTrue(server.rows.isEmpty())
+        val lost = server.state as PushRegistration.Unknown
+        assertNull(lost.lastConfirmed)
+        assertFalse(lost.currentConfirmed)
+        assertEquals(1, lost.unresolvedCount)
+
+        server.delayPost = false
+        server.register("dummy-a")
+        val firstId = server.rows.getValue("dummy-a")
+        val recovered = server.state as PushRegistration.Unknown
+        assertTrue(recovered.currentConfirmed)
+        assertEquals(firstId, recovered.lastConfirmed?.id)
+        assertEquals(1, recovered.unresolvedCount)
+        assertFalse(recovered.cleanupUnknown)
+
+        server.register("dummy-b")
+        val secondId = server.rows.getValue("dummy-b")
+        assertEquals(mapOf("dummy-b" to secondId), server.rows)
+        assertEquals(listOf(firstId), server.deletes)
+        val rotated = server.state as PushRegistration.Unknown
+        assertTrue(rotated.currentConfirmed)
+        assertEquals(secondId, rotated.lastConfirmed?.id)
+        assertEquals(1, rotated.unresolvedCount)
+        assertFalse(rotated.cleanupUnknown)
+
+        server.applyDelayedPost()
+        assertNotEquals(firstId, server.rows.getValue("dummy-a"))
+        assertEquals(secondId, server.rows.getValue("dummy-b"))
+        assertEquals(rotated, server.state)
+        assertEquals(listOf("dummy-a", "dummy-a", "dummy-b"), server.posts)
     }
 
     @Test fun rejectedReEmissionDoesNotClearAnyEarlierUnknownPost() = runBlocking {
         var token = "dummy-b"
         val registrar = PushRegistrar(api, PushTokenProvider { flowOf(token) }, session())
-        for ((endpoint, status) in listOf("dummy-b" to -1, "dummy-c" to 503, "dummy-b" to 409)) {
+        for ((endpoint, status) in listOf("dummy-b" to -1, "dummy-c" to 503, "dummy-b" to -1, "dummy-b" to 409)) {
             token = endpoint
             respond(status)
             registrar.registerAndObserve()
         }
-        assertEquals(2, (registrar.state.value as PushRegistration.Unknown).unresolvedCount)
+        assertEquals(3, (registrar.state.value as PushRegistration.Unknown).unresolvedCount)
         respond(receipt)
         registrar.registerAndObserve()
-        assertEquals(1, (registrar.state.value as PushRegistration.Unknown).unresolvedCount)
+        val recovered = registrar.state.value as PushRegistration.Unknown
+        assertEquals(3, recovered.unresolvedCount)
+        assertTrue(recovered.currentConfirmed)
+        assertEquals("device-1", recovered.lastConfirmed?.id)
         assertTrue(requests.none { it.method == "DELETE" })
     }
 
@@ -638,9 +714,11 @@ class NotificationSettingsTest {
         server.delayDelete = false
         val thirdId = server.rows.getValue("dummy-c")
         server.register("dummy-b")
-        val cleanup = server.state as PushRegistration.CleanupUnknown
-        assertFalse(cleanup.currentAtRisk)
-        assertEquals(server.rows.getValue("dummy-b"), cleanup.receipt.id)
+        val recovered = server.state as PushRegistration.Unknown
+        assertTrue(recovered.cleanupUnknown)
+        assertTrue(recovered.currentConfirmed)
+        assertEquals(1, recovered.unresolvedCount)
+        assertEquals(server.rows.getValue("dummy-b"), recovered.lastConfirmed?.id)
         assertEquals(listOf(firstId, thirdId), server.deletes)
     }
 

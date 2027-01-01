@@ -27,6 +27,7 @@ internal sealed interface PushRegistration {
     data object Failed : PushRegistration
     data class Unknown(
         val lastConfirmed: PushSubscriptionDto?,
+        val currentConfirmed: Boolean,
         val unresolvedCount: Int,
         val cleanupUnknown: Boolean,
     ) : PushRegistration
@@ -48,9 +49,9 @@ internal class PushRegistrar(
     val state = registration.asStateFlow()
     private val observing = Mutex()
     private var current: PushSubscriptionDto? = null
-    // Match only an SDK re-emission of the same endpoint. Never retain a replayable
-    // token, publish a fingerprint or try to recover by posting an old token.
-    private val unresolvedPosts = mutableSetOf<List<Byte>>()
+    // Count attempts per digest for this registrar's lifetime. Never retain a
+    // replayable token or expose the digest in registration state.
+    private val unresolvedPosts = mutableMapOf<List<Byte>, Int>()
     // Only unsent or explicitly rejected deletes may be attempted. An ambiguous
     // DELETE can still remove the row after an upsert returns the very same ID.
     private val pendingDeletes = mutableSetOf<String>()
@@ -77,7 +78,7 @@ internal class PushRegistrar(
         val cleanupUnknown = pendingDeletes.isNotEmpty() || unresolvedDeletes.isNotEmpty()
         registration.value = when {
             unresolvedPosts.isNotEmpty() ->
-                PushRegistration.Unknown(receipt, unresolvedPosts.size, cleanupUnknown)
+                PushRegistration.Unknown(receipt, confirmed, unresolvedPosts.values.sum(), cleanupUnknown)
             cleanupUnknown && receipt != null ->
                 PushRegistration.CleanupUnknown(receipt, receipt.id in unresolvedDeletes)
             confirmed && receipt != null -> PushRegistration.Registered(receipt)
@@ -93,17 +94,20 @@ internal class PushRegistrar(
         }
         registration.value = PushRegistration.Pending
         val fingerprint = MessageDigest.getInstance("SHA-256").digest(token.trim().toByteArray()).toList()
-        // Record before suspending so cancellation cannot silently lose a sent POST.
-        val firstAttempt = unresolvedPosts.add(fingerprint)
+        // Include this POST before suspending in case its response is lost to cancellation.
+        val previous = unresolvedPosts[fingerprint] ?: 0
+        unresolvedPosts[fingerprint] = previous + 1
         val result = api.registerFcmSubscription(token, deviceLabel)
         if (!session.active) return false
+        // POSTs are serialized. A receipt or rejection settles only this attempt.
+        // An earlier upsert can still insert a new row after this receipt is deleted.
+        if (result is ApiResult.Ok || result is ApiResult.Err && result.isNotificationRejection()) {
+            if (previous == 0) unresolvedPosts.remove(fingerprint)
+            else unresolvedPosts[fingerprint] = previous
+        }
         val receipt = when (result) {
-            is ApiResult.Ok -> {
-                unresolvedPosts.remove(fingerprint)
-                result.value
-            }
+            is ApiResult.Ok -> result.value
             is ApiResult.Err -> {
-                if (firstAttempt && result.isNotificationRejection()) unresolvedPosts.remove(fingerprint)
                 publish(confirmed = false)
                 if (isSessionExpiredError(result)) {
                     session.onAuthExpired()
