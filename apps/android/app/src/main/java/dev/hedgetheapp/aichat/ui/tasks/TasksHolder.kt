@@ -880,9 +880,23 @@ internal class TasksHolder(
         // No reapply survives this close -> the task's recovery
         // knowledge (baseline, current day, committed move) ends here
         // too, whatever path led here.
+        // Required 32 (round 8, E32): one exception - an UNRESOLVED
+        // recovered current day that disagrees with the sheet's basis.
+        // The input delta can be empty (the user reverted to the basis
+        // values) while the task still provably lives on the recovered
+        // day; clearing the knowledge here would let a reopen from
+        // the same stale row complete a no-write save against the
+        // wrong date. The knowledge ends with a completed save/delete
+        // or a different task, like the rest of the recovery state.
         if (editing != null) {
-            if (refreshedReapply == null) clearRecoveryKnowledge(editing.id)
-            else reapplyBaselines[editing.id] = editing
+            val unresolvedRecoveredDay = !now.editMoveCommitted &&
+                now.editRecoveredDayKnown &&
+                now.editRecoveredDay != editing.scheduled_date
+            if (refreshedReapply == null) {
+                if (!unresolvedRecoveredDay) clearRecoveryKnowledge(editing.id)
+            } else {
+                reapplyBaselines[editing.id] = editing
+            }
         }
 
         // editReapply is deliberately kept (see openEditor): it is only

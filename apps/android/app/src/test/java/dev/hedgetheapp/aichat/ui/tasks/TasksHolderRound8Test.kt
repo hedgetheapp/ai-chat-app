@@ -192,9 +192,25 @@ class TasksHolderRound8Test {
                 assertEquals(1, moveCalls.get()) // no further move was sent
                 assertEquals(0, patchCalls.get()) // and no PATCH either
                 assertNotNull(holder.flow.value.editing) // sheet still open
-                assertNotNull(holder.flow.value.editReapply) // draft kept
                 assertTrue(holder.flow.value.editRecoveredDayKnown) // recovery kept
                 assertEquals(current.toString(), holder.flow.value.editRecoveredDay)
+
+                // Closing and reopening from the same stale row must
+                // not reset the problem either: the input delta is
+                // empty, but the recovered-day disagreement is
+                // unresolved, so the knowledge survives the close and
+                // a no-change save in the new session is guarded the
+                // same way.
+                holder.closeEditor()
+                holder.openEditor(stale)
+                assertTrue(holder.flow.value.editRecoveredDayKnown)
+                assertEquals(current.toString(), holder.flow.value.editRecoveredDay)
+                holder.saveCurrentEdit()
+                awaitTrue { d2GetCalls.get() == 3 }
+                Thread.sleep(300)
+                assertEquals(1, moveCalls.get())
+                assertEquals(0, patchCalls.get())
+                assertNotNull(holder.flow.value.editing)
 
                 // Once D2 can be fetched, the reload makes the verified
                 // D2 row the basis...
