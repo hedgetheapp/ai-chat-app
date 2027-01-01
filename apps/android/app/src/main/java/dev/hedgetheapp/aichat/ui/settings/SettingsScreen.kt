@@ -34,7 +34,6 @@ import dev.hedgetheapp.aichat.ui.components.DestructivePillButton
 import dev.hedgetheapp.aichat.ui.frame.CountBadge
 import dev.hedgetheapp.aichat.ui.frame.RegisterFrameChild
 import dev.hedgetheapp.aichat.ui.icons.LucideIcons
-import dev.hedgetheapp.aichat.ui.session.SessionState
 import dev.hedgetheapp.aichat.ui.theme.ChatColor
 import dev.hedgetheapp.aichat.ui.theme.ChatMotion
 import dev.hedgetheapp.aichat.ui.theme.ChatShape
@@ -61,8 +60,7 @@ internal fun SettingsScreen(badge: Int?, onVisit: (AppDestination) -> Unit) {
         if (showNotifications) {
             val context = LocalContext.current
             val services = remember(context) { ProcessServices.get(context.applicationContext) }
-            val session = remember(services) { services.sessionHolder.state.value as? SessionState.SignedIn }
-            NotificationsSettingsScreen(services, onAuthExpired = { services.sessionHolder.onAuthExpired(session) })
+            NotificationsSettingsScreen(services)
         } else {
             SettingsList(badge, onVisit) { notifications = true }
         }

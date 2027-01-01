@@ -5,57 +5,60 @@ import org.junit.Assert.assertNull
 import org.junit.Test
 
 class NotificationPayloadTest {
-    private val data = mapOf(
-        "kind" to "approval_waiting",
-        "title" to "承認待ち",
-        "body" to "テスト案件",
-        "target_path" to "/board?case=case-42",
-    )
+    private val notification = FcmNotification("承認待ち", "テスト案件")
+    private val data = mapOf("target_path" to "/board?case=case-42")
 
-    @Test fun acceptsBothKindsAndPreservesContent() {
-        for ((wire, kind) in listOf(
-            "approval_waiting" to NotificationKind.ApprovalWaiting,
-            "critical_error" to NotificationKind.CriticalError,
-        )) {
-            val parsed = parseNotificationPayload(data + ("kind" to wire)) as PayloadResult.Accepted
-            assertEquals(kind, parsed.payload.kind)
-            assertEquals("承認待ち", parsed.payload.title)
-            assertEquals("テスト案件", parsed.payload.body)
-            assertEquals("/board?case=case-42", parsed.payload.targetPath)
-            assertEquals(BoardCaseTarget("case-42"), parsed.payload.target)
-        }
+    private fun checkMessage(title: String, body: String, path: String, target: NotificationTarget) {
+        val result = parseNotificationPayload(FcmNotification(title, body), mapOf("target_path" to path))
+        assertEquals(PayloadResult.Accepted(NotificationPayload(title, body, target)), result)
     }
 
-    @Test fun distinguishesMissingAndBlankFields() {
-        for (field in data.keys) {
-            assertEquals(PayloadResult.Rejected(field, PayloadResult.Reason.Missing),
-                parseNotificationPayload(data - field))
-            assertEquals(PayloadResult.Rejected(field, PayloadResult.Reason.Blank),
-                parseNotificationPayload(data + (field to " \t")))
-        }
+    @Test fun singleCaseUsesNotificationTextAndDataPath() {
+        checkMessage("承認待ち", "テスト案件", "/board?case=case-42", NotificationTarget.BoardCase("case-42"))
     }
 
-    @Test fun rejectsUnknownKindsInvalidTextAndInvalidTargets() {
-        assertEquals(PayloadResult.Rejected("kind", PayloadResult.Reason.UnknownKind),
-            parseNotificationPayload(data + ("kind" to "new_message")))
+    @Test fun aggregateOpensDefaultScreen() {
+        checkMessage("案件の通知", "案件に関する通知が2件あります。", "/", NotificationTarget.Default)
+    }
+
+    @Test fun testPushOpensDefaultScreen() {
+        checkMessage("テスト通知", "プッシュ通知が有効です。", "/", NotificationTarget.Default)
+    }
+
+    @Test fun distinguishesMissingAndBlankFieldsAndDoesNotReadTextFromData() {
+        val missingTitle = PayloadResult.Rejected("title", PayloadResult.Reason.Missing)
+        assertEquals(missingTitle, parseNotificationPayload(null, data + mapOf("title" to "a", "body" to "b")))
+        assertEquals(missingTitle, parseNotificationPayload(notification.copy(title = null), data))
+        assertEquals(PayloadResult.Rejected("body", PayloadResult.Reason.Missing),
+            parseNotificationPayload(notification.copy(body = null), data))
+        assertEquals(PayloadResult.Rejected("target_path", PayloadResult.Reason.Missing),
+            parseNotificationPayload(notification, emptyMap()))
+        assertEquals(PayloadResult.Rejected("title", PayloadResult.Reason.Blank),
+            parseNotificationPayload(notification.copy(title = " "), data))
+        assertEquals(PayloadResult.Rejected("body", PayloadResult.Reason.Blank),
+            parseNotificationPayload(notification.copy(body = "\t"), data))
+        assertEquals(PayloadResult.Rejected("target_path", PayloadResult.Reason.Blank),
+            parseNotificationPayload(notification, mapOf("target_path" to "")))
         assertEquals(PayloadResult.Rejected("title", PayloadResult.Reason.InvalidText),
-            parseNotificationPayload(data + ("title" to "bad\u0000title")))
-        assertEquals(PayloadResult.Rejected("target_path", PayloadResult.Reason.InvalidTarget),
-            parseNotificationPayload(data + ("target_path" to "/notes?case=42")))
+            parseNotificationPayload(notification.copy(title = "bad\u0000title"), data))
     }
 
     @Test fun resolvesCaseIdOnce() {
-        assertEquals(BoardCaseTarget("a-1_2"), resolveNotificationTarget("/board?case=a%2D1_2"))
-        assertEquals(BoardCaseTarget("42"), resolveNotificationTarget("/board?case=42"))
+        assertEquals(NotificationTarget.BoardCase("a-1_2"), resolveNotificationTarget("/board?case=a%2D1_2"))
+        assertEquals(NotificationTarget.BoardCase("42"), resolveNotificationTarget("/board?case=42"))
     }
 
-    @Test fun rejectsNonLocalAmbiguousAndMalformedLinks() {
+    @Test fun rejectsNonLocalAmbiguousAndMalformedLinksBeforeDisplay() {
         for (path in listOf(
-            "", "/board", "/board?case=", "/board?case=.", "/board?case=%2e%2e",
+            "/cases/1", "/?case=1", "/board", "/board?case=", "/board?case=.", "/board?case=%2e%2e",
             "/boards?case=1", "/board?id=1", "/board?case=1&case=2", "/board?case=1&x=2",
             "https://example.invalid/board?case=1", "//example.invalid/board?case=1",
             "/board?case=%20", "/board?case=1%2f2", "/board?case=%252f", "/board?case=%",
             "/board?case=1#2", "/board?case=1%26case%3D2", "/board?case=1\n",
-        )) assertNull(path, resolveNotificationTarget(path))
+        )) {
+            assertNull(path, resolveNotificationTarget(path))
+            assertEquals(path, PayloadResult.Rejected("target_path", PayloadResult.Reason.InvalidTarget),
+                parseNotificationPayload(notification, mapOf("target_path" to path)))
+        }
     }
 }

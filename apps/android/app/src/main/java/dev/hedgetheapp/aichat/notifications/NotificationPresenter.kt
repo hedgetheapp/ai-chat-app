@@ -18,20 +18,25 @@ import dev.hedgetheapp.aichat.MainActivity
 internal const val EXTRA_BOARD_CASE_ID = "dev.hedgetheapp.aichat.extra.BOARD_CASE_ID"
 private const val CHANNEL_ID = "board_cases"
 
-internal fun boardCaseIntent(context: Context, target: BoardCaseTarget): Intent =
+internal fun notificationIntent(context: Context, target: NotificationTarget): Intent =
     Intent(context, MainActivity::class.java).apply {
         // Extras alone do not distinguish PendingIntents for different cases.
-        identifier = target.caseId
-        putExtra(EXTRA_BOARD_CASE_ID, target.caseId)
+        when (target) {
+            NotificationTarget.Default -> identifier = "/"
+            is NotificationTarget.BoardCase -> {
+                identifier = target.caseId
+                putExtra(EXTRA_BOARD_CASE_ID, target.caseId)
+            }
+        }
         addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
     }
 
-/** SDK adapter calls this with RemoteMessage.data only. */
+/** SDK adapter calls this with the notification fields and data separately. */
 internal class NotificationPresenter(context: Context) {
     private val app = context.applicationContext
 
-    fun receive(data: Map<String, String>): PayloadResult {
-        val parsed = parseNotificationPayload(data)
+    fun receive(notification: FcmNotification?, data: Map<String, String>): PayloadResult {
+        val parsed = parseNotificationPayload(notification, data)
         if (parsed is PayloadResult.Accepted) show(parsed.payload)
         return parsed
     }
@@ -43,8 +48,9 @@ internal class NotificationPresenter(context: Context) {
         manager.createNotificationChannel(
             NotificationChannel(CHANNEL_ID, "AI ボード", NotificationManager.IMPORTANCE_DEFAULT),
         )
+        val intent = notificationIntent(app, payload.target)
         val tap = PendingIntent.getActivity(
-            app, 0, boardCaseIntent(app, payload.target),
+            app, 0, intent,
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
         val notification = Notification.Builder(app, CHANNEL_ID)
@@ -56,7 +62,7 @@ internal class NotificationPresenter(context: Context) {
             .setContentIntent(tap)
             .setAutoCancel(true)
             .build()
-        manager.notify(payload.target.caseId, payload.kind.ordinal, notification)
+        manager.notify(intent.identifier, 0, notification)
     }
 
     // Lucide Clock (see ui/icons/LucideIcons.kt for license), white status-bar mask.

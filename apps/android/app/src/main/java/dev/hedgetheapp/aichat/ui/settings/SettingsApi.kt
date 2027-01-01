@@ -633,6 +633,7 @@ internal fun parseNotificationPreferences(raw: JsonElement): NotificationPrefere
 
 internal fun parseFcmSubscription(raw: JsonElement): PushSubscriptionDto? {
     val obj = raw as? JsonObject ?: return null
+    if ("error" in obj) return null
     val label = obj.nullableStringField("device_label", allowMissing = true)
     val lastUsed = obj.nullableStringField("last_used_at", allowMissing = false)
     if (!label.valid || label.value?.isBlank() == true ||
@@ -646,14 +647,38 @@ internal fun parseFcmSubscription(raw: JsonElement): PushSubscriptionDto? {
     )
 }
 
-// DELETE / test have no shared receipt schema. ApiClient classifies a bodyless 204 as a JSON error.
-private fun ApiResult<JsonElement>.notificationAcknowledgement(): ApiResult<Unit> {
-    if (this is ApiResult.Err && status == 204 && rawBody == "" && !cookiePersistenceFailed) {
-        return ApiResult.Ok(Unit, status)
+internal enum class TestPushStatus(val wireName: String) {
+    Sent("sent"), Failed("failed"), Noop("noop"),
+}
+
+internal data class TestPushResult(
+    val status: TestPushStatus,
+    val sent: Int,
+    val skipped: Int,
+    val failed: Int,
+)
+
+private fun parseTestPush(raw: JsonElement): TestPushResult? {
+    val obj = raw as? JsonObject ?: return null
+    if ("error" in obj) return null
+    val sent = obj["sent"].wireNonNegativeInt() ?: return null
+    val skipped = obj["skipped"].wireNonNegativeInt() ?: return null
+    val failed = obj["failed"].wireNonNegativeInt() ?: return null
+    // W1-2 gives accepted sends precedence, including for partial failures.
+    val expected = when {
+        sent > 0 -> TestPushStatus.Sent
+        failed > 0 -> TestPushStatus.Failed
+        else -> TestPushStatus.Noop
     }
-    return decodeUnit { raw ->
-        raw is JsonObject && "error" !in raw && ("ok" !in raw || raw["ok"].wireBooleanLiteral() == true)
-    }
+    if (obj["status"].wireString() != expected.wireName) return null
+    return TestPushResult(expected, sent, skipped, failed)
+}
+
+// ApiClient classifies a bodyless DELETE 204 as a JSON error.
+private fun ApiResult<JsonElement>.subscriptionDeletion(): ApiResult<Unit> = when (this) {
+    is ApiResult.Err -> if (status == 204 && rawBody == "" && !cookiePersistenceFailed)
+        ApiResult.Ok(Unit, status) else this
+    is ApiResult.Ok -> ApiResult.Err(HttpKind.UNKNOWN, status, null)
 }
 
 // Keep the HTTP boundary injectable so JVM tests can inspect the actual JSON without sockets.
@@ -699,16 +724,23 @@ internal class SettingsApi(private val client: SettingsJsonClient) {
             put("endpoint", token.trim())
             deviceLabel?.let { put("device_label", it.trim()) }
         }
-        return client.postJson("$notificationsPath/subscriptions", body).decodeBody(::parseFcmSubscription)
+        val result = client.postJson("$notificationsPath/subscriptions", body)
+        return result.decodeBody { raw ->
+            if (result is ApiResult.Ok && result.status in 200..201) parseFcmSubscription(raw) else null
+        }
     }
 
     suspend fun deleteSubscription(id: String): ApiResult<Unit> {
         val segment = encodeSegment(id) ?: return ApiResult.Err(HttpKind.UNKNOWN, -1, null)
-        return client.deleteJson("$notificationsPath/subscriptions/$segment").notificationAcknowledgement()
+        return client.deleteJson("$notificationsPath/subscriptions/$segment").subscriptionDeletion()
     }
 
-    suspend fun testNotification(): ApiResult<Unit> =
-        client.postJson("$notificationsPath/test", buildJsonObject { }).notificationAcknowledgement()
+    suspend fun testNotification(): ApiResult<TestPushResult> {
+        val result = client.postJson("$notificationsPath/test", buildJsonObject { })
+        return result.decodeBody { raw ->
+            if (result is ApiResult.Ok && result.status == 200) parseTestPush(raw) else null
+        }
+    }
 
     suspend fun roles(): ApiResult<List<RoleDto>> =
         client.getJson("/api/v1/roles").decodeBody(::parseRoleList)

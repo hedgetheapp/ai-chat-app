@@ -22,16 +22,22 @@ import androidx.compose.ui.text.input.TransformedText
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import dev.hedgetheapp.aichat.core.network.ApiResult
+import dev.hedgetheapp.aichat.notifications.NotificationSession
 import dev.hedgetheapp.aichat.notifications.PushRegistrar
 import dev.hedgetheapp.aichat.notifications.PushRegistration
 import dev.hedgetheapp.aichat.ui.components.PrimaryPillButton
 import dev.hedgetheapp.aichat.ui.components.SecondaryPillButton
 import dev.hedgetheapp.aichat.ui.session.AppServices
+import dev.hedgetheapp.aichat.ui.session.SessionState
 import dev.hedgetheapp.aichat.ui.theme.ChatColor
 import dev.hedgetheapp.aichat.ui.theme.ChatShape
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.plus
 
 internal data class NotificationSettingsState(
     val saved: NotificationPreferencesResponseDto? = null,
@@ -43,49 +49,73 @@ internal data class NotificationSettingsState(
         draft.valid && draft != saved.preferences
 }
 
-/** UI commands run on Main. Acquire the busy guard before the first suspension. */
+/** Main-confined. Keep the in-flight write and its verification together across screen changes. */
+internal class NotificationSettingsStore {
+    private var current: NotificationSettingsHolder? = null
+
+    fun bind(session: NotificationSession, scope: CoroutineScope, api: SettingsApi): NotificationSettingsHolder? {
+        if (!session.active) return null
+        current?.takeIf { it.session.owner === session.owner }?.let { return it }
+        val holder = NotificationSettingsHolder(api, session, scope)
+        current = holder
+        scope.launch {
+            session.awaitEnd()
+            if (current === holder) current = null
+        }
+        return holder
+    }
+}
+
+private val settingsStore = NotificationSettingsStore()
+
 internal class NotificationSettingsHolder(
     private val api: SettingsApi,
-    private val onAuthExpired: () -> Unit,
+    val session: NotificationSession,
+    private val scope: CoroutineScope,
 ) {
+    // Preferences use the app user ID, which can differ from the authentication subject.
+    private var appUserId: String? = null
     private val state = MutableStateFlow(NotificationSettingsState())
     val flow = state.asStateFlow()
 
     fun edit(change: (NotificationPreferencesDto) -> NotificationPreferencesDto) {
         val current = state.value
         val draft = current.draft ?: return
-        if (!current.busy) state.value = current.copy(draft = change(draft), message = null)
+        if (session.active && !current.busy) state.value = current.copy(draft = change(draft), message = null)
     }
 
-    suspend fun load() {
-        if (state.value.busy) return
+    fun load() = scope.launch(start = CoroutineStart.UNDISPATCHED) {
+        if (!session.active || state.value.busy) return@launch
         fetch()
     }
 
     private suspend fun fetch(notice: String? = null) {
         // After an uncertain PUT neither the old receipt nor the edit is authoritative.
         state.value = NotificationSettingsState(busy = true)
-        when (val result = api.notificationPreferences()) {
-            is ApiResult.Ok -> state.value = NotificationSettingsState(
+        val result = api.notificationPreferences()
+        if (!session.active) return
+        if (result is ApiResult.Ok && (appUserId == null || result.value.userId == appUserId)) {
+            appUserId = result.value.userId
+            state.value = NotificationSettingsState(
                 saved = result.value, draft = result.value.preferences, message = notice,
             )
-            is ApiResult.Err -> {
-                state.value = NotificationSettingsState(message = "設定を取得できませんでした")
-                if (isSessionExpiredError(result)) onAuthExpired()
-            }
+        } else {
+            state.value = NotificationSettingsState(message = "設定を取得できませんでした")
+            if (isSessionExpiredError(result)) session.onAuthExpired()
         }
     }
 
-    suspend fun save() {
+    fun save() = scope.launch(start = CoroutineStart.UNDISPATCHED) {
         val current = state.value
-        val draft = current.draft ?: return
-        if (!current.canSave) return
+        val draft = current.draft ?: return@launch
+        if (!session.active || !current.canSave) return@launch
         state.value = current.copy(busy = true, message = null)
         val result = api.putNotificationPreferences(draft)
+        if (!session.active) return@launch
         when {
             isSessionExpiredError(result) -> {
                 state.value = NotificationSettingsState()
-                onAuthExpired()
+                session.onAuthExpired()
             }
             result is ApiResult.Ok && result.value.userId == current.saved?.userId &&
                 result.value.preferences == draft -> state.value = NotificationSettingsState(
@@ -95,28 +125,43 @@ internal class NotificationSettingsHolder(
         }
     }
 
-    suspend fun test() {
+    fun test() = scope.launch(start = CoroutineStart.UNDISPATCHED) {
         val current = state.value
-        if (current.busy || current.saved == null) return
+        if (!session.active || current.busy || current.saved == null) return@launch
         state.value = current.copy(busy = true, message = null)
         val result = api.testNotification()
-        state.value = current.copy(
-            message = if (result is ApiResult.Ok) "テスト通知を受け付けました" else "テスト通知を送れませんでした",
-        )
-        if (isSessionExpiredError(result)) onAuthExpired()
+        if (!session.active) return@launch
+        val message = when (result) {
+            is ApiResult.Err -> "結果不明"
+            is ApiResult.Ok -> with(result.value) {
+                val counts = "スキップ ${skipped}件・失敗 ${failed}件"
+                when (status) {
+                    TestPushStatus.Sent -> "配信サービスが${sent}件受理（$counts）"
+                    TestPushStatus.Failed -> "送信失敗（$counts）"
+                    TestPushStatus.Noop -> "送信なし（スキップ ${skipped}件）"
+                }
+            }
+        }
+        state.value = current.copy(message = message)
+        if (isSessionExpiredError(result)) session.onAuthExpired()
     }
 }
 
 @Composable
 internal fun NotificationsSettingsScreen(
     services: AppServices,
-    onAuthExpired: () -> Unit,
     registrar: PushRegistrar? = null,
 ) {
-    val auth by rememberUpdatedState(onAuthExpired)
-    val holder = remember(services) { NotificationSettingsHolder(SettingsApi(services.apiClient)) { auth() } }
+    val sessions = services.sessionHolder
+    val owner = sessions.state.collectAsState().value as? SessionState.SignedIn ?: return
+    val holder = remember(services, owner) {
+        settingsStore.bind(
+            NotificationSession(owner, sessions.state, sessions::onAuthExpired),
+            services.appScope + Dispatchers.Main.immediate,
+            SettingsApi(services.apiClient),
+        )
+    } ?: return
     val state by holder.flow.collectAsState()
-    val scope = rememberCoroutineScope()
     LaunchedEffect(holder) { holder.load() }
 
     Column(Modifier.fillMaxSize().background(ChatColor.Chrome).imePadding()) {
@@ -131,15 +176,17 @@ internal fun NotificationsSettingsScreen(
                     BlockTitle("プッシュ通知")
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                         Text("この端末", Modifier.weight(1f))
-                        val status = when (registrar?.state?.collectAsState()?.value) {
+                        val status = when (registrar?.takeIf { it.belongsTo(owner) }?.state?.collectAsState()?.value) {
                             null -> "未設定"
                             PushRegistration.Pending -> "登録中"
                             is PushRegistration.Registered -> "登録済み"
+                            is PushRegistration.CleanupUnknown -> "登録済み（旧登録の解除未確認）"
                             PushRegistration.Failed -> "登録失敗"
+                            PushRegistration.Unknown -> "登録結果不明"
                         }
                         Text(status, color = ChatColor.MutedForeground)
                     }
-                    SecondaryPillButton("テスト", { scope.launch { holder.test() } },
+                    SecondaryPillButton("テスト", { holder.test() },
                         Modifier.fillMaxWidth(), enabled = enabled, height = 40.dp)
                 }
                 SettingsBlock {
@@ -170,7 +217,7 @@ internal fun NotificationsSettingsScreen(
             }
             if (state.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
             if (draft == null && !state.busy && state.message != null) {
-                SecondaryPillButton("再取得", { scope.launch { holder.load() } },
+                SecondaryPillButton("再取得", { holder.load() },
                     Modifier.fillMaxWidth(), height = 40.dp)
             }
         }
@@ -179,7 +226,7 @@ internal fun NotificationsSettingsScreen(
                 Text(it, Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                     style = MaterialTheme.typography.bodySmall)
             }
-            PrimaryPillButton("保存", { scope.launch { holder.save() } }, Modifier.fillMaxWidth(),
+            PrimaryPillButton("保存", { holder.save() }, Modifier.fillMaxWidth(),
                 enabled = state.canSave, height = 40.dp)
         }
     }
