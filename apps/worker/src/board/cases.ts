@@ -1,6 +1,7 @@
-import { defaultWebCryptoSha256Hex } from "@ai-chat-app/shared";
+import { defaultWebCryptoSha256Hex, FactoryEvidenceResponseSchema } from "@ai-chat-app/shared";
 import type { Context, Hono } from "hono";
 import type { AppEnv } from "../env";
+import { auditActor, auditTargetId } from "../observability/audit-projection";
 import { newId } from "../settings/members";
 
 export const sections = [
@@ -56,6 +57,21 @@ const short = (x: unknown, n: number): x is string =>
   x.length <= n &&
   Array.from(x).every((ch) => ch.charCodeAt(0) >= 32 && ch.charCodeAt(0) !== 127);
 type Op = { request_fingerprint: string; response_json: string };
+type EvidenceRow = {
+  revision: number;
+  summary_lines_json: string | null;
+  decision_options_json: string | null;
+};
+
+async function revisionFailure(c: Context<AppEnv>, id: string) {
+  const existing = await c.env.APP_DB.prepare("SELECT revision FROM board_cases WHERE id=?")
+    .bind(id)
+    .first<{ revision: number }>();
+  return existing
+    ? c.json({ error: "revision_conflict", current_revision: existing.revision }, 409)
+    : c.json({ error: "not_found" }, 404);
+}
+
 export function registerCaseRoutes(app: Hono<AppEnv>, now: () => number) {
   async function write(c: Context<AppEnv>, mode: "create" | "edit" | "state") {
     const body: unknown = await c.req.json().catch(() => null);
@@ -161,15 +177,83 @@ export function registerCaseRoutes(app: Hono<AppEnv>, now: () => number) {
     }
     const winner = await lookup();
     if (winner) return replay(winner);
-    const existing = await db
-      .prepare("SELECT revision FROM board_cases WHERE id=?")
-      .bind(id)
-      .first<{ revision: number }>();
-    return existing
-      ? c.json({ error: "revision_conflict", current_revision: existing.revision }, 409)
-      : c.json({ error: "not_found" }, 404);
+    return revisionFailure(c, id);
   }
   app.post("/api/v1/cases", (c) => write(c, "create"));
   app.patch("/api/v1/cases/:id", (c) => write(c, "edit"));
   app.post("/api/v1/cases/:id/state", (c) => write(c, "state"));
+  app.get("/api/v1/cases/:id/evidences", async (c) => {
+    const db = c.env.APP_DB;
+    const id = c.req.param("id");
+    const { results } = await db
+      .prepare(
+        `SELECT c.revision,e.* FROM board_cases c
+       LEFT JOIN board_case_evidences e ON e.case_id=c.id
+       WHERE c.id=? ORDER BY e.round DESC,e.rowid DESC`,
+      )
+      .bind(id)
+      .all<EvidenceRow>();
+    const current = results[0];
+    if (!current) return c.json({ error: "not_found" }, 404);
+    const evidences = results.flatMap((row) =>
+      row.summary_lines_json === null
+        ? []
+        : FactoryEvidenceResponseSchema.parse({
+            ...row,
+            summary_lines: JSON.parse(row.summary_lines_json),
+            decision_options: row.decision_options_json
+              ? JSON.parse(row.decision_options_json)
+              : null,
+          }),
+    );
+    return c.json({ revision: current.revision, evidences });
+  });
+
+  app.post("/api/v1/cases/:id/decide", async (c) => {
+    const body: unknown = await c.req.json().catch(() => null);
+    if (
+      !body ||
+      typeof body !== "object" ||
+      Array.isArray(body) ||
+      Object.keys(body).some((key) => key !== "revision" && key !== "decision")
+    ) {
+      return c.json({ error: "validation_error", field: "body" }, 400);
+    }
+    const { revision, decision } = body as Record<string, unknown>;
+    if (typeof revision !== "number" || !Number.isSafeInteger(revision) || revision < 1) {
+      return c.json({ error: "validation_error", field: "revision" }, 400);
+    }
+    if (decision !== "approve" && decision !== "reject") {
+      return c.json({ error: "validation_error", field: "decision" }, 400);
+    }
+    const state = decision === "approve" ? "completed" : "stopped";
+    const db = c.env.APP_DB;
+    const id = c.req.param("id");
+    const t = now();
+    const stamp = new Date(t).toISOString();
+    // Keep only the validated decision and version in the audit summary.
+    // changes() refers to the CAS immediately before it in this D1 transaction.
+    const [update] = await db.batch([
+      db
+        .prepare(
+          "UPDATE board_cases SET state=?,revision=revision+1,updated_at=? WHERE id=? AND revision=?",
+        )
+        .bind(state, stamp, id, revision),
+      db
+        .prepare(
+          `INSERT INTO audit_logs
+           (id,actor_type,actor_id,event_type,target_type,target_id,summary_json,created_at)
+         SELECT ?,'user',?,'board_case.decided','board_case',?,?,? WHERE changes()=1`,
+        )
+        .bind(
+          newId(t),
+          auditActor(c.get("appUserId")),
+          auditTargetId(id),
+          JSON.stringify({ decision, revision: revision + 1 }),
+          stamp,
+        ),
+    ]);
+    if (update?.meta.changes !== 1) return revisionFailure(c, id);
+    return c.json({ id, state, revision: revision + 1 });
+  });
 }
