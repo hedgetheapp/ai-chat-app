@@ -2,6 +2,7 @@
 """Register one factory evidence pack. See README.md for the finish-job contract."""
 
 import argparse
+from contextlib import suppress
 import http.client
 import json
 import os
@@ -13,6 +14,8 @@ import time
 from urllib.parse import urlsplit
 
 DEFAULT_BASE = "https://chat.hedgetheapp.dev"
+ALLOWED_ORIGINS = (DEFAULT_BASE, "https://stg.hedgetheapp.dev")
+DECISION_ORDER = ("approve", "reject")
 ENDPOINT = "/api/v1/factory/board-cards"
 TOKEN_KEY = "FACTORY_INGEST_TOKEN"
 RETRY_DELAYS = (1, 2)  # Seconds after failures 1 and 2, at most 3 attempts.
@@ -50,18 +53,27 @@ def positive_int(value, field):
 def decision_options(options):
     if options is None:
         return None
-    if not isinstance(options, list) or len(options) != 2:
+    if (not isinstance(options, list) or len(options) != 2
+            or not all(isinstance(option, dict) for option in options)):
         raise InvalidField("decision_options")
+
+    # The wire format has no id. Position carries the action instead.
+    if any("id" in option for option in options):
+        by_id = {}
+        for option in options:
+            action = option.get("id")
+            if action not in DECISION_ORDER or action in by_id:
+                raise InvalidField("decision_options")
+            by_id[action] = option
+        options = [by_id[action] for action in DECISION_ORDER]
+
     result = []
     for option in options:
-        if not isinstance(option, dict):
-            raise InvalidField("decision_options")
-        # Section 4 supplies id + label. The worker stores label + description.
+        label = option.get("label")
         description = option.get("description", option.get("id"))
-        result.append({
-            "label": nonblank(option.get("label"), "decision_options"),
-            "description": nonblank(description, "decision_options"),
-        })
+        nonblank(label, "decision_options")
+        nonblank(description, "decision_options")
+        result.append({"label": label, "description": description})
     return result
 
 
@@ -113,40 +125,46 @@ def read_token(env_file):
     return ""
 
 
-def parse_base(url):
-    base = urlsplit(url)
-    if not base.hostname or base.username is not None or base.query or base.fragment:
-        raise ValueError
-    if base.path not in ("", "/") or base.port == 0:
-        raise ValueError
-    if base.scheme != "https" and not (
-        base.scheme == "http" and base.hostname in ("127.0.0.1", "::1", "localhost")
+def parse_base(url, allow_loopback=False):
+    # Check the raw input before urlsplit can discard controls or empty ?/#.
+    for origin in ALLOWED_ORIGINS:
+        if url in (origin, origin + "/", origin + ":443", origin + ":443/"):
+            return urlsplit(url)
+    if allow_loopback and re.fullmatch(
+        r"https?://(?:127\.0\.0\.1|\[::1\]|localhost)(?::[0-9]+)?/?", url
     ):
-        raise ValueError
-    return base
+        base = urlsplit(url)
+        if base.port != 0:  # Accessing .port also rejects out-of-range ports.
+            return base
+    raise ValueError
 
 
 def post(base, body, token):
     # One direct request. Never follow a redirect with the Bearer header.
     connection = http.client.HTTPSConnection if base.scheme == "https" else http.client.HTTPConnection
     conn = connection(base.hostname, base.port, timeout=TIMEOUT)
+    response = None
     try:
         conn.request("POST", ENDPOINT, body, {
             "Authorization": "Bearer " + token,
             "Content-Type": "application/json",
         })
-        with conn.getresponse() as response:
-            status = response.status
-            if status in (200, 201, 400):
-                try:
-                    return status, response.read()
-                except (OSError, http.client.HTTPException):
-                    if status != 400:
-                        raise
-                    # Even a broken validation response must not trigger a retry.
-            return status, b""
+        response = conn.getresponse()
+        status = response.status
+        if status in (200, 201):
+            return status, response.read()
+        if status == 400:
+            # A broken diagnostic body must not trigger a retry.
+            with suppress(OSError, http.client.HTTPException):
+                return status, response.read()
+        return status, b""
     finally:
-        conn.close()
+        # Cleanup must not mask the HTTP result or the original request error.
+        if response is not None:
+            with suppress(Exception):
+                response.close()
+        with suppress(Exception):
+            conn.close()
 
 
 def fail(code, message):
@@ -181,6 +199,8 @@ def deliver(base, body, token, fields):
     for attempt in range(len(RETRY_DELAYS) + 1):
         try:
             status, data = post(base, body, token)
+        except http.client.InvalidURL:
+            return fail(INVALID_INPUT, "invalid request URL")
         except (OSError, http.client.HTTPException):
             reason = "network error"
         else:
@@ -193,13 +213,19 @@ def deliver(base, body, token, fields):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("payload", type=Path, help="one UTF-8 JSON file")
     parser.add_argument("--base-url", default=DEFAULT_BASE, help="worker origin (default: %(default)s)")
+    parser.add_argument("--allow-loopback", action="store_true",
+                        help="allow loopback test servers with dummy credentials only")
     parser.add_argument("--env-file", type=Path, default="~/factory/.env", help="default: %(default)s")
     parser.add_argument("--dry-run", action="store_true", help="print the validated payload without POST")
     args = parser.parse_args(argv)
 
+    try:
+        base = parse_base(args.base_url, args.allow_loopback)
+    except ValueError:
+        return fail(INVALID_INPUT, "invalid --base-url: use production, staging or --allow-loopback for tests")
     try:
         payload = registration(json.loads(args.payload.read_text(encoding="utf-8")))
         body = json.dumps(payload, ensure_ascii=False)
@@ -219,11 +245,7 @@ def main(argv=None):
     if args.dry_run:
         print(body)
         return 0
-    try:
-        base = parse_base(args.base_url)
-        return deliver(base, encoded, token, payload.keys())
-    except (ValueError, http.client.InvalidURL):
-        return fail(INVALID_INPUT, "invalid --base-url: use an HTTPS origin or HTTP loopback")
+    return deliver(base, encoded, token, payload.keys())
 
 
 if __name__ == "__main__":

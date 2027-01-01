@@ -1,15 +1,25 @@
 # 工場からのカード登録 実装結果
 
-`task/factory-board-cards-post-20270102`（起点 `d5c794f8`）の作業ツリーに新規 4 ファイルを追加。既存の `ops/watchdog/` と同様、運用機能ごとに Python スクリプト、unittest、README をまとめられる `ops/factory/` を選んだ。
+`task/factory-board-cards-post-20270102` の HEAD `9be1e65` から、`ops/factory/` の 4 ファイルを更新し、除外設定 1 件を追加、追跡済みバイナリ 2 件を削除した。
 
-| 新規ファイル | 役割 |
+| ファイル | ラウンド 2 の変更 |
 | --- | --- |
-| `ops/factory/post_board_card.py` | 1 件分の JSON を検証・整形し、Bearer 認証付きで登録。dry-run、応答判定、再試行を実装 |
-| `ops/factory/test_post_board_card.py` | ローカル HTTP スタブとソケットを使えない場合のフェイクによる unittest |
-| `ops/factory/README.md` | VM② の finish-job.py からの呼び出し例、前提、引数、入力、終了コード、再送条件 |
-| `ops/factory/RESULT.md` | 本報告と後続作業 |
+| `ops/factory/post_board_card.py` | 送信先、選択肢の検証・整形、応答処理を修正 |
+| `ops/factory/test_post_board_card.py` | 既存試験を更新し、回帰試験を 7 件追加 |
+| `ops/factory/README.md` | 試験モード、環境別の認証情報、選択肢の送信契約、再送条件を更新 |
+| `ops/factory/RESULT.md` | 本報告と未確認事項を更新 |
+| `ops/factory/.gitignore` | 新規追加 |
+| `ops/factory/__pycache__/post_board_card.cpython-312.pyc` | 削除 |
+| `ops/factory/__pycache__/test_post_board_card.cpython-312.pyc` | 削除 |
 
 受け側と shared の変更は不要。package.json、pnpm-lock.yaml、リポジトリ外のファイルは変更していない。コミット、push、PR 作成は未実施。
+
+## ラウンド 2 修正
+
+1. **送信先の限定**　実運用は HTTPS の `chat.hedgetheapp.dev` と `stg.hedgetheapp.dev` のみ。認証情報を読む前に origin を照合する。ループバックには `--allow-loopback` が必要。環境別の認証情報と試験時のダミー限定を README に明記した。既存スタブはフラグ付きに移行。本番・ステージングの既定ポートと明示 443、3 種のループバックの HTTP／HTTPS、未登録・類似ホストや不正な URL を検証し、拒否時は終了 2、送信 0 件を確認した。
+2. **選択肢と行為の対応**　§4 形式は `approve` と `reject` を 1 件ずつ検証し、この順に要素ごと並べ替える。受け側形式は位置を維持する。ID の割り当てを変えると送信 JSON が変わり、入力順だけを逆にすると同一バイト列になることを確認した。説明を明示した dry-run と ID なしの試験で文言の保持を確認し、重複・未知・非文字列・空白の ID、形式の混在、不正な説明は終了 2、送信 0 件を確認した。
+3. **HTTP 結果の維持**　応答と接続を個別に閉じ、後始末の例外を送信結果から切り離した。フェイク接続でそれぞれの close が例外になる場合に、400／401／409／429 は順に終了 4／5／6／8、200／201 は成功のまま、全件 1 試行・待機なしを確認した。400 の本文が読めない場合も終了 4。`InvalidURL` は通信例外より先に処理し、終了 2、呼び出し 1 回、待機なしを確認した。
+4. **バイナリの除去**　上記の追跡済み 2 件を作業ツリーから削除した。`.gitignore` の `__pycache__/` と `*.py[cod]` がそれぞれ対象に一致することを確認した。
 
 ## 検証
 
@@ -19,19 +29,19 @@
 python3 -B -m unittest discover -s ops/factory -v
 ```
 
-**16 件すべて合格。検証方式はフェイク。** この環境では 127.0.0.1 への bind 前のソケット作成が `PermissionError` で拒否された。代わりにメモリ上のソケットから、標準の `http.client` が生成したリクエストを同じ `BaseHTTPRequestHandler` に渡した。本番とステージングのホスト選択は HTTPS 接続をモックして確認した。外部への POST は行っていない。
+**変更前 16 件、変更後 23 件すべて合格。** この環境では 127.0.0.1 への bind 前のソケット作成が `PermissionError` で拒否された。メモリ上のソケットから、標準の `http.client` が生成したリクエストを同じ `BaseHTTPRequestHandler` に渡した。本番とステージングのホスト選択は HTTPS 接続をモックして確認した。ループバックを含む実 HTTP 通信と外部への POST は未実施。
 
 - POST パス、Authorization、JSON の 9 項目と選択肢の形、許可する 3 verdict、201 と 200 の受領情報を確認。
 - FIX_IMPL、未知の verdict、不正入力、トークン欠落・空値でリクエスト 0 件。プロセス環境変数の優先、標準出力・標準エラーへの値の混入防止も確認。テストには実行時生成のダミーのみを使用。
 - 400、401、409 の終了コードと診断を区別し、各 1 回で停止。切断、503、200 の順で同じ本文を 3 回送信。5xx 継続時は 3 回で打ち切る。待機処理はモックで 1 秒、2 秒の指定を確認。
-- 別途、クローン内の一時ディレクトリから CLI を別プロセスで起動し、dry-run（0）、トークン欠落（3）、FIX_IMPL（2）の 3 ケースも合格。
+- 別途、クローン内の一時ディレクトリから CLI を別プロセスで起動し、逆順と説明の有無が混在した dry-run（0）、トークン欠落（3）、FIX_IMPL（2）、試験フラグ付きの未登録ホスト（2）、フラグなしのループバック（2）、試験フラグの省略形（2）の 6 ケースも合格。
 
 ## §4 と受け側の照合
 
-提示された発注パック §4 原文、[登録ルート](../../apps/worker/src/factory-ingest/routes.ts)、[shared スキーマ](../../packages/shared/src/factory-evidence.ts) を確認した。
+ラウンド 2 では依頼文の §4 の記載と既存の入力例を、[登録ルート](../../apps/worker/src/factory-ingest/routes.ts)、[shared スキーマ](../../packages/shared/src/factory-evidence.ts)、[決定処理](../../apps/worker/src/board/cases.ts) の実装と照合した。発注パックの独立した原本はクローン内に見当たらず、全文は未確認。
 
 - §4 の `title` は登録スキーマに存在せず、受け側は `task_id` をケース名に使う。送信側では `title` とサーバー採番の `case_id` を除外する。
-- §4 の `decision_options` は `id` と `label`。受け側は非空の `label` と `description` を持つ 2 件、または null を受け付ける。両形式の入力に対応するため、説明が省略された場合のみ `id` の文字列を `description` に移す実装とした。`id` キーは送らない。説明文を使う場合は初回から指定する。登録後に同じキーで説明文を変更すると 409 になる。
+- §4 の `decision_options` は `id` と `label`。受け側は非空の `label` と `description` を持つ 2 件、または null を受け付ける。決定処理では `approve` で `completed`、`reject` で `stopped` に遷移する。送信側では添字 0 と 1 をそれぞれの行為に固定し、`id` キーは送らない。説明を省略した要素のみ互換用に `id` を `description` に使う。登録後に同じキーで説明文を変更すると 409 になる。
 - §4 の SHA は省略例。実際には 40 桁または 64 桁の完全な 16 進値が必要。shared の `round` 既定値は登録ルートでは外されるため、正整数を必ず渡す。
 - 受け側は SHA を小文字化し、任意の 3 項目の省略を null に統一する。重複キーは `(task_id, head_sha, round)`。要約と選択肢の順序も比較される。409 は人手確認とし、自動で上書きしない。FIX_IMPL は受け側で 200 の無登録応答になるため、送信前に拒否し、成功判定でも `registered: true` と両 ID を必須にした。
 

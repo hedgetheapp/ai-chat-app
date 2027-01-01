@@ -101,12 +101,12 @@ class PostBoardCardTest(unittest.TestCase):
         self.server.responses = []
         self.pack = MINIMAL.copy()
 
-    def invoke(self, *args):
+    def invoke(self, *args, stub=True):
         self.file.write_text(json.dumps(self.pack), encoding="utf-8")
         stdout, stderr = StringIO(), StringIO()
+        target = ["--base-url", self.url, "--allow-loopback"] if stub else []
         with redirect_stdout(stdout), redirect_stderr(stderr), patch("time.sleep") as sleep:
-            self.code = cli.main([str(self.file), "--base-url", self.url,
-                                  "--env-file", str(self.env_file), *args])
+            self.code = cli.main([str(self.file), *target, "--env-file", str(self.env_file), *args])
         self.out, self.err = stdout.getvalue(), stderr.getvalue()
         self.delays = [call.args[0] for call in sleep.call_args_list]
         for secret in (self.token, self.file_token):
@@ -157,8 +157,8 @@ class PostBoardCardTest(unittest.TestCase):
         del os.environ[cli.TOKEN_KEY]
         self.pack.update(title="ignored", task_id="  Task  ", pr_number=None, evidence_ref=None,
                          summary_lines=[" テスト "] * 5, decision_options=[
-                             {"label": " A ", "description": " First ", "id": "ignored"},
-                             {"label": "B", "description": "Second"},
+                             {"label": "B", "description": "Second", "id": "reject"},
+                             {"label": " A ", "description": " First ", "id": "approve"},
                          ])
         self.invoke("--dry-run")
         self.assert_no_post(0)
@@ -166,7 +166,51 @@ class PostBoardCardTest(unittest.TestCase):
         self.assertNotIn("title", actual)
         self.assertEqual(actual["task_id"], "Task")
         self.assertEqual(actual["summary_lines"], ["テスト"] * 5)
-        self.assertEqual(actual["decision_options"][0], {"label": "A", "description": "First"})
+        self.assertEqual(actual["decision_options"], [
+            {"label": " A ", "description": " First "},
+            {"label": "B", "description": "Second"},
+        ])
+
+    def test_decision_ids_determine_wire_order_even_with_descriptions(self):
+        first = {"label": "A", "description": "First"}
+        second = {"label": "B", "description": "Second"}
+        approve = {**first, "id": "approve"}
+        reject = {**second, "id": "reject"}
+        self.server.responses = [(200, RECEIPT)] * 3
+        for options in ([approve, reject], [reject, approve],
+                        [{**first, "id": "reject"}, {**second, "id": "approve"}]):
+            self.pack["decision_options"] = options
+            self.invoke()
+            self.assertEqual(self.code, 0)
+        original, reversed_input, reassigned = [request[2] for request in self.server.requests]
+        self.assertEqual(original, reversed_input)
+        self.assertNotEqual(original, reassigned)
+        self.assertEqual(json.loads(original)["decision_options"], [first, second])
+        self.assertEqual(json.loads(reassigned)["decision_options"], [second, first])
+
+    def test_positional_decision_options_preserve_text_and_order(self):
+        options = [{"label": " Z ", "description": " First "},
+                   {"label": "A", "description": "Second"}]
+        self.pack["decision_options"] = options
+        self.server.responses = [(201, RECEIPT)]
+        self.invoke()
+        self.assertEqual(self.code, 0)
+        self.assertEqual(json.loads(self.server.requests[0][2])["decision_options"], options)
+
+    def test_invalid_decision_ids_and_descriptions_before_http(self):
+        first = {"label": "A", "description": "First", "id": "approve"}
+        second = {"label": "B", "description": "Second"}
+        invalid = [{**second, "id": value} for value in
+                   ("approve", "other", " reject ", "", "  ", None, 1, [], {})]
+        invalid.extend([second, {**second, "id": "reject", "description": None},
+                        {**second, "id": "reject", "description": " "}])
+        for option in invalid:
+            for pair in ([first, option], [option, first]):
+                with self.subTest(options=pair):
+                    self.pack["decision_options"] = pair
+                    self.invoke()
+                    self.assert_no_post(2)
+                    self.assertIn("decision_options", self.err)
 
     def test_verdict_gate_before_http(self):
         for verdict in ("FIX_IMPL", "OTHER", "pass", None, []):
@@ -240,6 +284,47 @@ class PostBoardCardTest(unittest.TestCase):
                 self.assertEqual(self.delays, [])
                 self.assertEqual(len(self.server.requests), 1)
 
+    def test_close_errors_preserve_http_result(self):
+        for status, code in [(400, 4), (401, 5), (409, 6), (429, 8), (200, 0), (201, 0)]:
+            for failing_close in ("response", "connection"):
+                with self.subTest(status=status, failing_close=failing_close), \
+                        patch.object(cli.http.client, "HTTPConnection") as connection:
+                    conn = connection.return_value
+                    response = conn.getresponse.return_value
+                    response.status = status
+                    data = {"field": "round"} if status == 400 else RECEIPT
+                    response.read.return_value = json.dumps(data).encode()
+                    target = response if failing_close == "response" else conn
+                    target.close.side_effect = OSError(self.token)
+                    self.invoke()
+                    self.assertEqual(self.code, code)
+                    self.assertEqual(self.delays, [])
+                    self.assertEqual(conn.request.call_count, 1)
+                    response.close.assert_called_once_with()
+                    conn.close.assert_called_once_with()
+                    if code == 0:
+                        self.assertEqual(json.loads(self.out), RECEIPT)
+                    if status == 400:
+                        self.assertIn("field=round", self.err)
+
+    def test_unreadable_400_body_is_not_retried(self):
+        with patch.object(cli.http.client, "HTTPConnection") as connection:
+            conn = connection.return_value
+            response = conn.getresponse.return_value
+            response.status = 400
+            response.read.side_effect = cli.http.client.IncompleteRead(b"")
+            self.invoke()
+            self.assertEqual(self.code, 4)
+            self.assertIn("field=unknown", self.err)
+            self.assertEqual(conn.request.call_count, 1)
+            self.assertEqual(self.delays, [])
+
+    def test_invalid_url_is_not_retried(self):
+        with patch.object(cli, "post", side_effect=cli.http.client.InvalidURL(self.token)) as post:
+            self.invoke()
+            self.assert_no_post(2)
+            self.assertEqual(post.call_count, 1)
+
     def test_drop_then_503_then_idempotent_receipt(self):
         self.server.responses = [(None, None), (503, {}), (200, RECEIPT)]
         self.invoke()
@@ -289,31 +374,58 @@ class PostBoardCardTest(unittest.TestCase):
         self.file.write_text('{"bad": "' + self.token, encoding="utf-8")
         stdout, stderr = StringIO(), StringIO()
         with redirect_stdout(stdout), redirect_stderr(stderr):
-            self.code = cli.main([str(self.file), "--base-url", self.url])
+            self.code = cli.main([str(self.file), "--base-url", self.url, "--allow-loopback"])
         self.assertEqual(self.code, 2)
+        self.assertIn("JSON", stderr.getvalue())
         self.assertFalse(self.token in stdout.getvalue() + stderr.getvalue())
         self.assertFalse(self.server.requests)
 
     def test_reject_unsafe_base_before_connecting(self):
-        for base in ("http://example.invalid", "https://user@example.invalid", "https://x.invalid/?q"):
-            with patch.object(cli, "post") as post:
-                self.invoke("--base-url", base)
-                self.assert_no_post(2)
-                post.assert_not_called()
+        for base in (
+            "https://example.invalid", "https://chat.hedgetheapp.dev.evil.invalid",
+            "https://chat.hedgetheapp.dev.", "http://chat.hedgetheapp.dev",
+            "https://stg.hedgetheapp.dev:8443", "https://user@chat.hedgetheapp.dev",
+            "https://chat.hedgetheapp.dev/path", "https://chat.hedgetheapp.dev/?q",
+            "https://chat.hedgetheapp.dev/#fragment", "https://stg.hedgetheapp.dev?",
+            "https://stg.hedgetheapp.dev#", "https://chat.hedgetheapp.\ndev",
+            "http://127.0.0.2", "http://localhost.invalid", "https://localhost:0",
+            "http://[::1]:65536", "http://user@localhost", "http://localhost/path",
+        ):
+            for flags in ([], ["--allow-loopback"]):
+                with self.subTest(base=base, flags=flags), patch.object(cli, "post") as post:
+                    self.invoke("--base-url", base, *flags, stub=False)
+                    self.assert_no_post(2)
+                    post.assert_not_called()
+
+    def test_loopback_requires_explicit_flag(self):
+        for scheme in ("http", "https"):
+            for host in ("127.0.0.1", "[::1]", "localhost"):
+                base = f"{scheme}://{host}:8080/"
+                with self.subTest(base=base), patch.object(cli, "post") as post:
+                    post.return_value = (201, json.dumps(RECEIPT).encode())
+                    self.invoke("--base-url", base, stub=False)
+                    self.assert_no_post(2)
+                    post.assert_not_called()
+                    self.invoke("--base-url", base, "--allow-loopback", stub=False)
+                    self.assertEqual(self.code, 0)
+                    self.assertEqual(post.call_count, 1)
+                    self.assertEqual(post.call_args.args[0].hostname, host.strip("[]"))
+                    self.assertEqual(post.call_args.args[0].port, 8080)
 
     def test_default_and_staging_origins_without_network(self):
-        self.file.write_text(json.dumps(self.pack), encoding="utf-8")
-        for args, expected in [([], "chat.hedgetheapp.dev"),
-                               (["--base-url", "https://stg.hedgetheapp.dev/"], "stg.hedgetheapp.dev")]:
-            with patch.object(cli.http.client, "HTTPSConnection") as https:
-                response = https.return_value.getresponse.return_value.__enter__.return_value
+        for args, expected, port in [
+            ([], "chat.hedgetheapp.dev", None),
+            (["--base-url", "https://stg.hedgetheapp.dev/"], "stg.hedgetheapp.dev", None),
+            (["--base-url", "https://chat.hedgetheapp.dev:443/"], "chat.hedgetheapp.dev", 443),
+            (["--base-url", "https://stg.hedgetheapp.dev:443"], "stg.hedgetheapp.dev", 443),
+        ]:
+            with self.subTest(args=args), patch.object(cli.http.client, "HTTPSConnection") as https:
+                response = https.return_value.getresponse.return_value
                 response.status = 201
                 response.read.return_value = json.dumps(RECEIPT).encode()
-                with redirect_stdout(StringIO()) as stdout, redirect_stderr(StringIO()) as stderr:
-                    code = cli.main([str(self.file), *args])
-                self.assertFalse(self.token in stdout.getvalue() + stderr.getvalue())
-                self.assertEqual(code, 0)
-                https.assert_called_once_with(expected, None, timeout=10)
+                self.invoke(*args, stub=False)
+                self.assertEqual(self.code, 0)
+                https.assert_called_once_with(expected, port, timeout=10)
 
 
 if __name__ == "__main__":
