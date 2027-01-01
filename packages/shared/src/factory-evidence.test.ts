@@ -23,6 +23,10 @@ describe("factory evidence contract", () => {
     expect(parsed.round).toBe(1);
   });
 
+  it("keeps an explicit round on registration input", () => {
+    expect(FactoryEvidenceInputSchema.parse({ ...sample, round: 2 }).round).toBe(2);
+  });
+
   it.each([
     { verdict: undefined },
     { verdict: "unknown" },
@@ -43,10 +47,22 @@ describe("factory evidence contract", () => {
     expect(
       FactoryEvidenceResponseSchema.safeParse({
         ...sample,
+        round: 2,
         id: "example-id",
         created_at: time,
         updated_at: time,
       }).success,
     ).toBe(true);
+  });
+
+  it("requires the recorded round in a response instead of defaulting it", () => {
+    const time = "2027-01-01T00:00:00Z";
+    const stored = { ...sample, id: "example-id", created_at: time, updated_at: time };
+    for (const round of [1, 2]) {
+      expect(FactoryEvidenceResponseSchema.parse({ ...stored, round }).round).toBe(round);
+    }
+    for (const round of [undefined, null, 0, 1.5]) {
+      expect(FactoryEvidenceResponseSchema.safeParse({ ...stored, round }).success).toBe(false);
+    }
   });
 });
