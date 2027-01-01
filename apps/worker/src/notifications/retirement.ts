@@ -158,18 +158,26 @@ export async function subscriptionGuard(
     // present destination. Only a confirmed deletion counts as expired.
     try {
       if (!retryDelete && (await change(posting, retiring))) return "pending";
-      const replacement = await db
-        .prepare(`SELECT 1 FROM push_subscriptions
-          WHERE user_id = ? AND (id = ? OR endpoint = ?) AND NOT (${matches})`)
-        .bind(userId, sub.id, sub.endpoint, ...identity)
-        .first();
-      if (replacement) return "refreshed";
+    } catch {
+      // The retiring marker may have committed before its response was lost.
+      console.warn("notification_expiry_record_failed");
+    }
+    try {
+      const current = await db
+        .prepare(`SELECT (${matches}) AS same_generation, created_at FROM push_subscriptions
+          WHERE user_id = ? AND (id = ? OR endpoint = ?)`)
+        .bind(...identity, userId, sub.id, sub.endpoint)
+        .first<{ same_generation: number; created_at: string }>();
+      if (current && !current.same_generation) return "refreshed";
+      if (current?.created_at === retiring) return "pending";
     } catch {
       // Even if all writes fail after POST, the durable posting guard stays
       // closed. An unclassified in-flight request must not age into a resend.
       console.warn("notification_expiry_record_failed");
     }
-    return "pending";
+    // A prior retiring marker already identifies the generation for DELETE.
+    // A posting marker alone cannot certify retirement for a mixed retry.
+    return retryDelete ? "pending" : "unconfirmed";
   }
 
   return {

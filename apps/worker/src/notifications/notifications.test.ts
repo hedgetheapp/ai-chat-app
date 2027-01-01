@@ -1219,10 +1219,127 @@ describe("pending subscription retirement", () => {
       .run(second);
   }
 
+  function mixedRetryFailure(mode: "exception" | "ignored" | "committed") {
+    addSecond();
+    fetchMock.mockImplementation(
+      async (url) => new Response(null, { status: url === second ? 503 : 410 }),
+    );
+    if (mode === "committed") {
+      afterQueueWrite
+        .mockImplementationOnce(async () => {})
+        .mockRejectedValueOnce(new Error("lost retry response"));
+    } else {
+      sqlite.exec(`CREATE TRIGGER fail_retry BEFORE UPDATE OF deliver_after ON notification_queue
+        WHEN NEW.deliver_after GLOB 'retry:*'
+        BEGIN SELECT RAISE(${mode === "ignored" ? "IGNORE" : "ABORT, 'retry unavailable'"}); END`);
+    }
+  }
+
   beforeEach(async () => {
     vi.spyOn(console, "warn").mockImplementation(() => {});
     vi.spyOn(console, "info").mockImplementation(() => {});
     await configureWebPush();
+  });
+
+  it.each(["exception", "ignored", "committed"] as const)(
+    "recovers only the 503 device after a deleted 410 and a lost retry move (%s)",
+    async (mode) => {
+      mixedRetryFailure(mode);
+      const first = await dispatchOwnerNotification(env, owner, event, now).catch(() => null);
+      const [row] = queue();
+      const due = new Date(later).toISOString();
+      expect(sqlite.prepare("SELECT endpoint FROM push_subscriptions").all()).toEqual([
+        { endpoint: second },
+      ]);
+      expect(fetchMock.mock.calls.map(([url]) => url).sort()).toEqual([web.endpoint, second]);
+      sqlite.exec("DROP TRIGGER IF EXISTS fail_retry");
+      fetchMock.mockResolvedValue(new Response(null, { status: 201 }));
+      expect((await deliverDueNotifications(env, owner, later - 1)).status).toBe("empty");
+      await request("preferences", "PUT", prefs);
+      expect((await deliverDueNotifications(env, owner, later)).status).toBe("quiet");
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      await request("preferences", "PUT", { ...prefs, quiet_hours_enabled: false });
+      expect((await deliverDueNotifications(env, owner, later + 1)).status).toBe("sent");
+      expect((await deliverDueNotifications(env, owner, end)).status).toBe("empty");
+      expect(fetchMock.mock.calls.slice(2).map(([url]) => url)).toEqual([second]);
+      expect(queue()).toMatchObject([
+        { id: row?.id, dedupe_key: event.dedupe_key, sent_at: new Date(later + 1).toISOString() },
+      ]);
+      expect(first).toMatchObject({ status: "failed", failed: 1, expiryObserved: 1, expired: 1 });
+      if (mode === "committed") {
+        expect(row).toMatchObject({ deliver_after: `retry:${due}`, created_at: stamp });
+      } else {
+        expect(row?.deliver_after).toMatch(/^sending:/);
+        expect(JSON.parse(String(row?.created_at).slice(stamp.length + 1)).recovery).toEqual({
+          owner: [row?.id, row?.deliver_after],
+          outcome: "rejected",
+          due,
+        });
+      }
+    },
+  );
+
+  it("recovers a 503 after a lost retry move while the 410 guard still requires DELETE", async () => {
+    failDelete();
+    mixedRetryFailure("ignored");
+    const first = await dispatchOwnerNotification(env, owner, event, now);
+    sqlite.exec("DROP TRIGGER fail_retry");
+    fetchMock.mockResolvedValue(new Response(null, { status: 201 }));
+    expect((await deliverDueNotifications(env, owner, later - 1)).status).toBe("empty");
+    expect(await deliverDueNotifications(env, owner, later)).toMatchObject({
+      status: "sent",
+      sent: 1,
+      retirementPending: 1,
+    });
+    expect(fetchMock.mock.calls.slice(2).map(([url]) => url)).toEqual([second]);
+    expect(first).toMatchObject({ status: "failed", expiryObserved: 1, retirementPending: 1 });
+  });
+
+  it("recovers a 503 alongside refreshed keys after a lost retry move", async () => {
+    mixedRetryFailure("ignored");
+    const auth = randomBytes(16).toString("base64url");
+    fetchMock.mockImplementation(async (url) => {
+      if (url === second) return new Response(null, { status: 503 });
+      sqlite.prepare("UPDATE push_subscriptions SET auth = ? WHERE endpoint = ?").run(auth, url);
+      return new Response(null, { status: 410 });
+    });
+    const first = await dispatchOwnerNotification(env, owner, event, now);
+    sqlite.exec("DROP TRIGGER fail_retry");
+    fetchMock.mockResolvedValue(new Response(null, { status: 201 }));
+    expect((await deliverDueNotifications(env, owner, later - 1)).status).toBe("empty");
+    expect(await deliverDueNotifications(env, owner, later)).toMatchObject({
+      status: "sent",
+      sent: 2,
+    });
+    expect(
+      fetchMock.mock.calls
+        .slice(2)
+        .map(([url]) => url)
+        .sort(),
+    ).toEqual([web.endpoint, second]);
+    expect(
+      sqlite.prepare("SELECT auth FROM push_subscriptions WHERE endpoint = ?").get(web.endpoint),
+    ).toEqual({ auth });
+    expect(first).toMatchObject({ status: "failed", expiryObserved: 1, refreshed: 1 });
+  });
+
+  it("holds a mixed rejection as unknown without proof of the 410 retirement", async () => {
+    failDelete();
+    mixedRetryFailure("ignored");
+    sqlite.exec(`CREATE TRIGGER fail_retirement BEFORE UPDATE OF created_at ON push_subscriptions
+      WHEN NEW.created_at GLOB '*#retiring:*'
+      BEGIN SELECT RAISE(ABORT, 'retirement unavailable'); END`);
+    const first = await dispatchOwnerNotification(env, owner, event, now);
+    sqlite.exec("DROP TRIGGER fail_retry; DROP TRIGGER fail_retirement; DROP TRIGGER fail_delete");
+    expect(queue()).toMatchObject([{ deliver_after: "unknown", sent_at: null }]);
+    expect(first).toMatchObject({ status: "unknown", expiryObserved: 1, retirementPending: 1 });
+    expect((await deliverDueNotifications(env, owner, end)).status).toBe("empty");
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(
+      sqlite
+        .prepare("SELECT created_at FROM push_subscriptions WHERE endpoint = ?")
+        .get(web.endpoint),
+    ).toMatchObject({ created_at: expect.stringContaining("#posting:") });
   });
 
   it("retries DELETE before a drain or another event can reuse a 410 destination", async () => {

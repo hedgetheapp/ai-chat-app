@@ -240,15 +240,18 @@ export async function sendPush(
   const sent: string[] = [];
   let skipped = 0;
   let failed = 0;
+  let rejected = 0;
   let unknown = 0;
   let expired = 0;
   let expiryObserved = 0;
   let retirementPending = 0;
+  let retirementUnconfirmed = false;
   let refreshed = 0;
   let blocked = 0;
   let started = false;
 
-  function recordRetirement(outcome: "deleted" | "refreshed" | "pending") {
+  function recordRetirement(outcome: "deleted" | "refreshed" | "pending" | "unconfirmed") {
+    if (outcome === "unconfirmed") retirementUnconfirmed = true;
     if (outcome === "deleted") expired++;
     else {
       if (outcome === "refreshed") refreshed++;
@@ -309,6 +312,7 @@ export async function sendPush(
           recordRetirement(await guard.retire());
         } else if (response.status >= 400) {
           outcome = "rejected";
+          rejected++;
           failed++;
         } else unknown++;
       } catch {
@@ -343,6 +347,8 @@ export async function sendPush(
     sent: sent.length,
     skipped,
     failed,
+    rejected,
+    retirementUnconfirmed,
     unknown,
     expired,
     expiryObserved,

@@ -298,19 +298,16 @@ export async function deliverDueNotifications(
       }
       return { status: "sent", notifications: active.length, ...counts } as const;
     }
-    const status = unknown ? "unknown" : failed ? "failed" : "noop";
+    // A mixed rejection can retry only after each expired generation was
+    // deleted, replaced or marked for DELETE. Keep an unproven batch closed.
+    const hold = unknown > 0 || (delivery.rejected > 0 && delivery.retirementUnconfirmed);
+    const status = hold ? "unknown" : failed ? "failed" : "noop";
     let next = expired ? "expired" : "noop";
-    if (unknown) next = "unknown";
+    if (hold) next = "unknown";
     else if (failed) next = `${claim === lease ? "unsent" : "retry"}:${deadline}`;
-    // Only a started batch with no acceptance, ambiguity or retirement
-    // can use rejection as the reason to recover a failed retry move.
-    const rejected =
-      claim === sending &&
-      failed > 0 &&
-      !unknown &&
-      !expiryObserved &&
-      !expired &&
-      !retirementPending;
+    // failed also includes preparation and retirement work. Only a provider
+    // rejection can supply the queue owner's proof for a lost retry move.
+    const rejected = claim === sending && delivery.rejected > 0 && !hold;
     try {
       if (await move(active, next)) return { status, ...counts } as const;
     } catch (error) {
