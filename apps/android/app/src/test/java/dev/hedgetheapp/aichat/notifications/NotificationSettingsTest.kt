@@ -54,8 +54,9 @@ class NotificationSettingsTest {
         replies.addLast(ApiResult.Err(kind, status, ""))
     }
 
-    private val api = SettingsApi(SettingsJsonClient(
-        getJson = { send("GET", it) },
+    private val api = settingsApi { send("GET", it) }
+    private fun settingsApi(get: suspend (String) -> ApiResult<JsonElement>) = SettingsApi(SettingsJsonClient(
+        getJson = get,
         putJson = { path, body -> send("PUT", path, body) },
         postJson = { path, body -> send("POST", path, body) },
         patchJson = { _, _ -> error("Unexpected PATCH") },
@@ -440,9 +441,23 @@ class NotificationSettingsTest {
         assertFalse(holder.flow.value.canSave)
     }
 
+    private val pushStore = PushRegistrar.Store()
+
+    private suspend fun bindRegistrar(
+        provider: PushTokenProvider,
+        deviceLabel: String? = null,
+        userId: String = "user-1",
+    ): PushRegistrar {
+        val client = settingsApi {
+            assertEquals("$path/preferences", it)
+            ApiResult.Ok(Json.parseToJsonElement(original.replace("user-1", userId)), 200)
+        }
+        return checkNotNull(pushStore.bind(client, provider, session(), deviceLabel))
+    }
+
     @Test fun postsInitialAndRotatedTokensAndDeletesByReceiptId() = runBlocking {
         val provider = PushTokenProvider { flowOf("dummy-first", "dummy-next") }
-        val registrar = PushRegistrar(api, provider, session(), "test")
+        val registrar = bindRegistrar(provider, "test")
         respond(receipt, 201)
         respond(receipt.replace("device-1", "device-2"), 201)
         respond(204)
@@ -462,7 +477,7 @@ class NotificationSettingsTest {
     }
 
     @Test fun repeatedEndpointUpsertsWithoutDelete() = runBlocking {
-        val registrar = PushRegistrar(api, PushTokenProvider { flowOf("dummy-a", "dummy-a") }, session())
+        val registrar = bindRegistrar(PushTokenProvider { flowOf("dummy-a", "dummy-a") })
         respond(receipt, 201)
         respond(receipt)
         registrar.registerAndObserve()
@@ -472,7 +487,7 @@ class NotificationSettingsTest {
 
     @Test fun failedAndUnknownRegistrationPreservePreviousReceiptUntilConfirmed() = runBlocking {
         var token = "dummy-a"
-        val registrar = PushRegistrar(api, PushTokenProvider { flowOf(token) }, session())
+        val registrar = bindRegistrar(PushTokenProvider { flowOf(token) })
         respond(receipt)
         registrar.registerAndObserve()
         token = "dummy-b"
@@ -497,7 +512,7 @@ class NotificationSettingsTest {
     }
 
     @Test fun rejectedPostLeavesNoUncertaintyAfterSuccessfulRetry() = runBlocking {
-        val registrar = PushRegistrar(api, PushTokenProvider { flowOf("dummy-a") }, session())
+        val registrar = bindRegistrar(PushTokenProvider { flowOf("dummy-a") })
         respond(409)
         registrar.registerAndObserve()
         assertEquals(PushRegistration.Failed, registrar.state.value)
@@ -509,7 +524,7 @@ class NotificationSettingsTest {
 
     @Test fun rejectedDeleteCanBeRetriedWith404AsAlreadyAbsent() = runBlocking {
         var token = "dummy-a"
-        val registrar = PushRegistrar(api, PushTokenProvider { flowOf(token) }, session())
+        val registrar = bindRegistrar(PushTokenProvider { flowOf(token) })
         respond(receipt)
         registrar.registerAndObserve()
         token = "dummy-b"
@@ -528,7 +543,7 @@ class NotificationSettingsTest {
 
     @Test fun returningToPreviousEndpointNeverDeletesReactivatedReceipt() = runBlocking {
         val provider = PushTokenProvider { flowOf("dummy-a", "dummy-b", "dummy-a") }
-        val registrar = PushRegistrar(api, provider, session())
+        val registrar = bindRegistrar(provider)
         respond(receipt)
         respond(receipt.replace("device-1", "device-2"))
         respond(503)
@@ -543,7 +558,7 @@ class NotificationSettingsTest {
 
     @Test fun definitivelyRejectedDeleteAllowsSafeReactivation() = runBlocking {
         val provider = PushTokenProvider { flowOf("dummy-a", "dummy-b", "dummy-a") }
-        val registrar = PushRegistrar(api, provider, session())
+        val registrar = bindRegistrar(provider)
         respond(receipt)
         respond(receipt.replace("device-1", "device-2"))
         respond(403)
@@ -570,7 +585,10 @@ class NotificationSettingsTest {
         private fun upsert(endpoint: String) = rows.getOrPut(endpoint) { "device-${++sequence}" }
 
         private val client = SettingsApi(SettingsJsonClient(
-            getJson = { error("No subscription lookup") },
+            getJson = {
+                assertEquals("$path/preferences", it)
+                ApiResult.Ok(Json.parseToJsonElement(original), 200)
+            },
             putJson = { _, _ -> error("Unexpected PUT") },
             patchJson = { _, _ -> error("Unexpected PATCH") },
             postJson = { _, body ->
@@ -600,12 +618,17 @@ class NotificationSettingsTest {
                 }
             },
         ))
-        private val registrar = PushRegistrar(client, PushTokenProvider { flowOf(token) }, session())
-        val state get() = registrar.state.value
+        private lateinit var observer: PushRegistrar
+        val state get() = observer.state.value
+
+        suspend fun bind() {
+            observer = checkNotNull(pushStore.bind(client, PushTokenProvider { flowOf(token) }, session()))
+        }
 
         suspend fun register(endpoint: String) {
+            if (!::observer.isInitialized) bind()
             token = endpoint
-            registrar.registerAndObserve()
+            observer.registerAndObserve()
         }
 
         fun applyDelayedPost() {
@@ -682,7 +705,7 @@ class NotificationSettingsTest {
 
     @Test fun rejectedReEmissionDoesNotClearAnyEarlierUnknownPost() = runBlocking {
         var token = "dummy-b"
-        val registrar = PushRegistrar(api, PushTokenProvider { flowOf(token) }, session())
+        val registrar = bindRegistrar(PushTokenProvider { flowOf(token) })
         for ((endpoint, status) in listOf("dummy-b" to -1, "dummy-c" to 503, "dummy-b" to -1, "dummy-b" to 409)) {
             token = endpoint
             respond(status)
@@ -744,9 +767,144 @@ class NotificationSettingsTest {
         assertEquals(listOf(firstId), server.deletes)
     }
 
+    @Test fun sameUserReloginKeepsUnknownPostsAfterRecoveringReceipt() = runBlocking {
+        val server = SubscriptionServer()
+        server.losePostReply = true
+        server.register("dummy-a")
+        server.register("dummy-a")
+        val id = server.rows.getValue("dummy-a")
+        sessions.value = login()
+        server.bind()
+        val inherited = server.state as PushRegistration.Unknown
+        assertFalse(inherited.currentConfirmed)
+        assertEquals(2, inherited.unresolvedCount)
+        server.losePostReply = false
+        server.register("dummy-a")
+        val recovered = server.state as PushRegistration.Unknown
+        assertEquals(id, recovered.lastConfirmed?.id)
+        assertTrue(recovered.currentConfirmed)
+        assertEquals(2, recovered.unresolvedCount)
+        assertEquals(List(3) { "dummy-a" }, server.posts)
+        assertTrue(server.deletes.isEmpty())
+    }
+
+    @Test fun sameUserReloginKeepsReactivatedReceiptAtRiskOfLateDelete() = runBlocking {
+        val server = SubscriptionServer()
+        server.register("dummy-a")
+        val firstId = server.rows.getValue("dummy-a")
+        server.delayDelete = true
+        server.register("dummy-b")
+        server.delayDelete = false
+        server.register("dummy-a")
+        assertTrue((server.state as PushRegistration.CleanupUnknown).currentAtRisk)
+        sessions.value = login()
+        server.bind()
+        assertTrue((server.state as PushRegistration.CleanupUnknown).currentAtRisk)
+        server.register("dummy-a")
+        val fresh = server.state as PushRegistration.CleanupUnknown
+        assertEquals(firstId, fresh.receipt.id)
+        assertTrue(fresh.currentAtRisk)
+        server.applyDelayedDelete()
+        assertEquals(setOf("dummy-b"), server.rows.keys)
+        assertEquals(fresh, server.state)
+        assertEquals(listOf(firstId), server.deletes)
+    }
+
+    @Test fun sameUserReloginRetriesOnlyDefinitivelyRejectedCleanupAfterConfirmation() = runBlocking {
+        val old = bindRegistrar(PushTokenProvider { flowOf("dummy-a", "dummy-b") })
+        val second = receipt.replace("device-1", "device-2")
+        respond(receipt)
+        respond(second)
+        respond(403)
+        old.registerAndObserve()
+        sessions.value = login()
+        val fresh = bindRegistrar(PushTokenProvider { flowOf("dummy-b") })
+        assertTrue(fresh.state.value is PushRegistration.CleanupUnknown)
+        respond(409)
+        fresh.registerAndObserve()
+        assertTrue(fresh.state.value is PushRegistration.CleanupUnknown)
+        assertEquals(1, requests.count { it.method == "DELETE" })
+        respond(second)
+        respond(404)
+        fresh.registerAndObserve()
+        assertTrue(fresh.state.value is PushRegistration.Registered)
+        assertEquals(List(2) { "$path/subscriptions/device-1" },
+            requests.filter { it.method == "DELETE" }.map { it.path })
+    }
+
+    @Test fun lateDelete401CannotExpireNewLoginOrClearInheritedRisk() = runBlocking {
+        val old = bindRegistrar(PushTokenProvider { flowOf("dummy-a", "dummy-b", "dummy-c") })
+        respond(receipt)
+        respond(receipt.replace("device-1", "device-2"))
+        respond(401)
+        val gate = CompletableDeferred<Unit>()
+        val rotation = launch(start = CoroutineStart.UNDISPATCHED) { old.registerAndObserve() }
+        yield() // The second POST has started. Hold the following DELETE.
+        pause = gate
+        yield()
+        assertEquals(listOf("POST", "POST", "DELETE"), requests.map { it.method })
+        sessions.value = login()
+        val fresh = bindRegistrar(PushTokenProvider { flowOf("dummy-a") })
+        respond(receipt)
+        fresh.registerAndObserve()
+        val inherited = fresh.state.value as PushRegistration.CleanupUnknown
+        assertTrue(inherited.currentAtRisk)
+        gate.complete(Unit)
+        rotation.join()
+        assertFalse(expired)
+        assertEquals(inherited, fresh.state.value)
+        sessions.value = login()
+        val next = bindRegistrar(PushTokenProvider { flowOf("dummy-a") })
+        assertEquals(inherited, next.state.value)
+        assertEquals(listOf("POST", "POST", "DELETE", "POST"), requests.map { it.method })
+    }
+
+    @Test fun sameLoginSubjectWithDifferentAppUserDoesNotShareSubscriptionRecords() = runBlocking {
+        val old = bindRegistrar(PushTokenProvider { flowOf("dummy-a", "dummy-b", "dummy-c") })
+        respond(receipt)
+        respond(-1)
+        respond(receipt.replace("device-1", "device-3"))
+        respond(503)
+        old.registerAndObserve()
+        val previous = old.state.value as PushRegistration.Unknown
+        assertTrue(previous.cleanupUnknown)
+        sessions.value = login()
+        val other = bindRegistrar(PushTokenProvider { flowOf("dummy-x") }, userId = "user-2")
+        assertEquals(PushRegistration.Pending, other.state.value)
+        respond(receipt.replace("device-1", "device-4"))
+        other.registerAndObserve()
+        assertEquals("device-4", (other.state.value as PushRegistration.Registered).receipt.id)
+        assertEquals(1, requests.count { it.method == "DELETE" })
+        sessions.value = login()
+        val returning = bindRegistrar(PushTokenProvider { flowOf("dummy-c") })
+        val inherited = returning.state.value as PushRegistration.Unknown
+        assertTrue(inherited.cleanupUnknown)
+        assertEquals(1, inherited.unresolvedCount)
+        assertEquals("device-3", inherited.lastConfirmed?.id)
+    }
+
+    @Test fun staleIdentityReadCannotBindOrExpireNewLogin() = runBlocking {
+        val provider = PushTokenProvider { error("No token collection without a verified user") }
+        for (status in listOf(200, 401)) {
+            val gate = CompletableDeferred<Unit>()
+            pause = gate
+            if (status == 200) respond(original) else respond(status)
+            val old = launch(start = CoroutineStart.UNDISPATCHED) {
+                assertNull(pushStore.bind(api, provider, session()))
+            }
+            sessions.value = login()
+            gate.complete(Unit)
+            old.join()
+        }
+        respond(503)
+        assertNull(pushStore.bind(api, provider, session()))
+        assertEquals(List(3) { "GET" }, requests.map { it.method })
+        assertFalse(expired)
+    }
+
     @Test fun loginChangeDuringRotationPreventsOldDeleteAndFurtherPosts() = runBlocking {
         var tokens = flowOf("dummy-a")
-        val registrar = PushRegistrar(api, PushTokenProvider { tokens }, session())
+        val registrar = bindRegistrar(PushTokenProvider { tokens })
         respond(receipt)
         registrar.registerAndObserve()
         tokens = flowOf("dummy-b", "dummy-c")
@@ -755,20 +913,30 @@ class NotificationSettingsTest {
         respond(receipt.replace("device-1", "device-2"))
         val old = launch(start = CoroutineStart.UNDISPATCHED) { registrar.registerAndObserve() }
         sessions.value = login()
-        val fresh = PushRegistrar(api, PushTokenProvider { flowOf("dummy-x") }, session())
+        val fresh = bindRegistrar(PushTokenProvider { flowOf("dummy-x") })
         respond(receipt.replace("device-1", "device-3"))
+        respond(204)
         fresh.registerAndObserve()
+        // Only the new login may retire the last confirmed receipt.
+        assertEquals(listOf("POST", "POST", "POST", "DELETE"), requests.map { it.method })
+        assertEquals("$path/subscriptions/device-1", requests.last().path)
+        val inherited = fresh.state.value as PushRegistration.Unknown
+        assertEquals("device-3", inherited.lastConfirmed?.id)
+        assertEquals(1, inherited.unresolvedCount)
         gate.complete(Unit)
         old.join()
         registrar.registerAndObserve()
-        assertEquals(listOf("POST", "POST", "POST"), requests.map { it.method })
-        assertEquals("device-3", (fresh.state.value as PushRegistration.Registered).receipt.id)
+        assertEquals(4, requests.size)
+        assertEquals(inherited, fresh.state.value)
+        sessions.value = login()
+        val next = bindRegistrar(PushTokenProvider { flowOf("dummy-x") })
+        assertEquals(inherited.copy(currentConfirmed = false), next.state.value)
         assertFalse(expired)
     }
 
     @Test fun expiryDuringDeleteStopsFurtherRegistrations() = runBlocking {
         val provider = PushTokenProvider { flowOf("dummy-a", "dummy-b", "dummy-c") }
-        val registrar = PushRegistrar(api, provider, session())
+        val registrar = bindRegistrar(provider)
         respond(receipt)
         respond(receipt.replace("device-1", "device-2"))
         respond(401)
@@ -791,7 +959,7 @@ class NotificationSettingsTest {
     }
 
     @Test fun stopsSendingTokensWhenLoginExpires() = runBlocking {
-        val registrar = PushRegistrar(api, PushTokenProvider { flowOf("dummy-first", "dummy-next") }, session())
+        val registrar = bindRegistrar(PushTokenProvider { flowOf("dummy-first", "dummy-next") })
         respond(401)
         registrar.registerAndObserve()
         assertTrue(expired)
@@ -800,7 +968,7 @@ class NotificationSettingsTest {
     }
 
     @Test fun tokenProviderFailureDoesNotRegister() = runBlocking {
-        val registrar = PushRegistrar(api, PushTokenProvider { flow { error("unavailable") } }, session())
+        val registrar = bindRegistrar(PushTokenProvider { flow { error("unavailable") } })
         registrar.registerAndObserve()
         assertEquals(PushRegistration.Failed, registrar.state.value)
         assertTrue(requests.isEmpty())

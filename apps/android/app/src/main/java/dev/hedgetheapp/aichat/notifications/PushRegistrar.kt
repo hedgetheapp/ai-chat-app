@@ -34,47 +34,92 @@ internal sealed interface PushRegistration {
 }
 
 /**
- * One registrar per device/provider and SignedIn instance. Observe on Main with permission,
- * cancel on logout. A single collector processes token generations in order, including cleanup.
- * Receipts are memory-only. After process restart there is no previous ID and no lookup API.
- * Reposting the SDK's current token can recover only that endpoint's receipt.
+ * Bind through processStore on Main for each SignedIn instance. Observe on Main with
+ * permission and cancel on logout. Only subscription records survive a login change.
+ * After process restart there is no previous ID, operation history or lookup API.
  */
-internal class PushRegistrar(
+internal class PushRegistrar private constructor(
     private val api: SettingsApi,
     private val provider: PushTokenProvider,
     private val session: NotificationSession,
-    private val deviceLabel: String? = null,
+    private val deviceLabel: String?,
+    private val subscriptions: Subscriptions,
 ) {
+    companion object {
+        val processStore = Store()
+    }
+
+    /** One store per installation/FCM provider. Never retain a session, API client or UI flow. */
+    class Store {
+        private val byAppUser = mutableMapOf<String, Subscriptions>()
+
+        suspend fun bind(
+            api: SettingsApi,
+            provider: PushTokenProvider,
+            session: NotificationSession,
+            deviceLabel: String? = null,
+        ): PushRegistrar? {
+            if (!session.active) return null
+            // Subscription receipts omit user_id. Resolve it under this login before
+            // accessing any prior record, even when the login subject looks identical.
+            val preferences = api.notificationPreferences()
+            if (!session.active) return null
+            val userId = when (preferences) {
+                is ApiResult.Ok -> preferences.value.userId
+                is ApiResult.Err -> {
+                    if (isSessionExpiredError(preferences)) session.onAuthExpired()
+                    return null
+                }
+            }
+            val subscriptions = byAppUser.getOrPut(userId) { Subscriptions() }
+            return PushRegistrar(api, provider, session, deviceLabel, subscriptions)
+        }
+    }
+
+    private class Subscriptions {
+        var generation = 0L
+        var current: PushSubscriptionDto? = null
+        // Count attempts per digest. Never retain the replayable token.
+        val unresolvedPosts = mutableMapOf<List<Byte>, Int>()
+        // Only unsent or explicitly rejected deletes may be attempted. An ambiguous
+        // DELETE can still remove the row after an upsert returns the very same ID.
+        val pendingDeletes = mutableSetOf<String>()
+        val unresolvedDeletes = mutableSetOf<String>()
+    }
+
+    // A rebind also retires a previous observer within the same login. Its in-flight
+    // operations were recorded before suspension and stay unresolved on handoff.
+    private val generation = ++subscriptions.generation
+    private val active get() = session.active && generation == subscriptions.generation
     private val registration = MutableStateFlow<PushRegistration>(PushRegistration.Pending)
     val state = registration.asStateFlow()
     private val observing = Mutex()
-    private var current: PushSubscriptionDto? = null
-    // Count attempts per digest for this registrar's lifetime. Never retain a
-    // replayable token or expose the digest in registration state.
-    private val unresolvedPosts = mutableMapOf<List<Byte>, Int>()
-    // Only unsent or explicitly rejected deletes may be attempted. An ambiguous
-    // DELETE can still remove the row after an upsert returns the very same ID.
-    private val pendingDeletes = mutableSetOf<String>()
-    private val unresolvedDeletes = mutableSetOf<String>()
+    private val unresolvedPosts = subscriptions.unresolvedPosts
+    private val pendingDeletes = subscriptions.pendingDeletes
+    private val unresolvedDeletes = subscriptions.unresolvedDeletes
+
+    init {
+        publish(confirmed = false, fallback = PushRegistration.Pending)
+    }
 
     fun belongsTo(owner: SessionState.SignedIn) =
-        session.active && session.owner === owner
+        active && session.owner === owner
 
     suspend fun registerAndObserve() {
-        if (!session.active || !observing.tryLock()) return
+        if (!active || !observing.tryLock()) return
         try {
             provider.tokens()
-                .catch { if (session.active) publish(confirmed = false) }
-                .takeWhile { token -> session.active && register(token) }
+                .catch { if (active) publish(confirmed = false) }
+                .takeWhile { token -> active && register(token) }
                 .collect()
         } finally {
-            if (session.active && registration.value == PushRegistration.Pending) publish(confirmed = false)
+            if (active && registration.value == PushRegistration.Pending) publish(confirmed = false)
             observing.unlock()
         }
     }
 
-    private fun publish(confirmed: Boolean) {
-        val receipt = current
+    private fun publish(confirmed: Boolean, fallback: PushRegistration = PushRegistration.Failed) {
+        val receipt = subscriptions.current
         val cleanupUnknown = pendingDeletes.isNotEmpty() || unresolvedDeletes.isNotEmpty()
         registration.value = when {
             unresolvedPosts.isNotEmpty() ->
@@ -82,7 +127,7 @@ internal class PushRegistrar(
             cleanupUnknown && receipt != null ->
                 PushRegistration.CleanupUnknown(receipt, receipt.id in unresolvedDeletes)
             confirmed && receipt != null -> PushRegistration.Registered(receipt)
-            else -> PushRegistration.Failed
+            else -> fallback
         }
     }
 
@@ -93,12 +138,13 @@ internal class PushRegistrar(
             return true
         }
         registration.value = PushRegistration.Pending
+        if (!active) return false
         val fingerprint = MessageDigest.getInstance("SHA-256").digest(token.trim().toByteArray()).toList()
         // Include this POST before suspending in case its response is lost to cancellation.
         val previous = unresolvedPosts[fingerprint] ?: 0
         unresolvedPosts[fingerprint] = previous + 1
         val result = api.registerFcmSubscription(token, deviceLabel)
-        if (!session.active) return false
+        if (!active) return false
         // POSTs are serialized. A receipt or rejection settles only this attempt.
         // An earlier upsert can still insert a new row after this receipt is deleted.
         if (result is ApiResult.Ok || result is ApiResult.Err && result.isNotificationRejection()) {
@@ -116,8 +162,8 @@ internal class PushRegistrar(
                 return true
             }
         }
-        current?.let { if (it.id !in unresolvedDeletes) pendingDeletes.add(it.id) }
-        current = receipt
+        subscriptions.current?.let { if (it.id !in unresolvedDeletes) pendingDeletes.add(it.id) }
+        subscriptions.current = receipt
         pendingDeletes.remove(receipt.id)
         if (receipt.id in unresolvedDeletes) {
             // No versioned DELETE or lookup. Keep the previous working subscription.
@@ -128,7 +174,7 @@ internal class PushRegistrar(
             pendingDeletes.remove(id)
             unresolvedDeletes.add(id)
             val deletion = api.deleteSubscription(id)
-            if (!session.active) return false
+            if (!active) return false
             if (deletion is ApiResult.Ok || deletion is ApiResult.Err && deletion.isNotificationRejection()) {
                 unresolvedDeletes.remove(id)
                 if (deletion is ApiResult.Err && deletion.status != 404) pendingDeletes.add(id)
