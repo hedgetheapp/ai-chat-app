@@ -1,7 +1,7 @@
 import { generateUuidV7 } from "@ai-chat-app/shared";
 import { Check, Clock, Hourglass, Zap } from "lucide-react";
 import { type ReactNode, useEffect, useRef, useState, useSyncExternalStore } from "react";
-import { ConversationApiError, approveJobApi, retryBoardTurn } from "../conversation/api";
+import { approveJobApi, ConversationApiError, retryBoardTurn } from "../conversation/api";
 import { fetchBoard, fetchJobDetail } from "./api";
 import { useGoToConversation } from "./landing";
 import { useOpenJobDetail } from "./open-job-detail";
