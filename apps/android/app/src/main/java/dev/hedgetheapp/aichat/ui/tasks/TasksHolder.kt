@@ -1009,6 +1009,33 @@ internal class TasksHolder(
         // Fields the user actually changed relative to the current baseline.
         // On a conflict only these are re-applied over the latest values.
         val dirty = dirtyEditFields(original, edit)
+        // Required 32 (round 8, E32): a 409 told us the task's CURRENT
+        // date, but the complete row could not be fetched, so [original]
+        // is still the stale fallback and the recovered day disagrees
+        // with it (the baseline is not newer than the recovery
+        // knowledge). A save that writes NOTHING against that stale
+        // basis - no date move, no field changes, i.e. [dirty] is
+        // empty - must not be reported as a completed save: the task
+        // does not live on the basis date, so "saved" would be false,
+        // and completing would also discard the recovery knowledge
+        // and the unsaved fields. Re-read the verified row first
+        // instead; the sheet stays open, and the reread's failure
+        // branch keeps the draft and the recovery state. Saves that
+        // DO write are unaffected: they run into the Worker's
+        // revision check and the existing conflict recovery.
+        if (!now.editMoveCommitted && now.editRecoveredDayKnown &&
+            now.editRecoveredDay != original.scheduled_date &&
+            original.revision <= (recoveredLocationRevisions[original.id] ?: Long.MIN_VALUE) &&
+            dirty.isEmpty()
+        ) {
+            val hint = ConflictCurrentDay(
+                now.editRecoveredDay,
+                recoveredLocationRevisions[original.id],
+            )
+            val reapply = PendingEditReapply(original.id, edit, dirty)
+            scope.launch { rereadForEdit(original.id, original, reapply, hint) }
+            return
+        }
         editReloadSequence++ // An older reload cannot replace this save's baseline.
         change {
             it.copy(
