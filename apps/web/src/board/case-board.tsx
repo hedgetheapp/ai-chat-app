@@ -1,8 +1,16 @@
 import { generateUuidV7 } from "@ai-chat-app/shared";
 import { Check, Clock, Hourglass, Zap } from "lucide-react";
-import { type ReactNode, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import {
+  type ReactNode,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { approveJobApi, ConversationApiError, retryBoardTurn } from "../conversation/api";
 import { fetchBoard, fetchJobDetail } from "./api";
+import { isCaseRevision } from "./case-evidence-api";
 import { CaseEvidenceCard } from "./case-evidence-card";
 import { useGoToConversation } from "./landing";
 import { useOpenJobDetail } from "./open-job-detail";
@@ -434,7 +442,7 @@ function Row({
               <button type="button" disabled={!c.conversation_id} onClick={visit}>
                 会話
               </button>
-              {!held && (
+              {!held && c.card_type !== "case" && (
                 <QuickApproval
                   actions={actions}
                   previous={previous}
@@ -530,19 +538,19 @@ function Row({
       )}
     </article>
   );
-  if (
-    c.card_type !== "case" ||
-    !c.case_info ||
-    c.case_info.revision < 1 ||
-    !(
-      c.section === "working" ||
-      (c.section === "awaiting_action" && c.case_info.waiting_on === "self")
-    )
-  )
+  if (c.card_type !== "case" || !c.case_info || !isCaseRevision(c.case_info.revision))
     return legacy;
   return (
     <CaseEvidenceCard
-      key={JSON.stringify([all, store.project, c.card_key, c.case_info.revision])}
+      key={JSON.stringify([
+        all,
+        store.project,
+        c.card_key,
+        c.case_info.revision,
+        c.section,
+        c.status,
+        c.case_info.waiting_on,
+      ])}
       card={c}
       scope={all ? "@all" : store.project}
       stale={stale}
@@ -637,10 +645,10 @@ export function CaseBoard({
   const active = flat.some((c) => show(c) && c.section !== "completed"),
     expanded = fold ?? !active;
   const selected = data?.columns.find((c) => c.member_id === filter);
-  const refresh = () => {
+  const refresh = useCallback(() => {
     bump((n) => n + 1);
     void store.refresh();
-  };
+  }, [store]);
   return (
     <section data-testid="s14-board" className="u32">
       <nav className="u32-scope" aria-label="表示範囲">

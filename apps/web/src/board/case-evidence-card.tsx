@@ -1,14 +1,18 @@
 import type { FactoryEvidenceResponse } from "@ai-chat-app/shared";
 import { Check, ChevronRight, ExternalLink, X } from "lucide-react";
-import { type ReactNode, useEffect, useRef, useState } from "react";
-import { ApiHttpError } from "../lib/api-client";
+import { type ReactNode, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { ApiHttpError, isRecord } from "../lib/api-client";
 import { fetchBoard } from "./api";
-import { type CaseDecision, decideCase, readCaseEvidence } from "./case-evidence-api";
+import {
+  type CaseDecision,
+  decideCase,
+  isCaseRevision,
+  readCaseEvidence,
+} from "./case-evidence-api";
 import type { SectionCard } from "./types";
 import "./case-evidence.css";
 
 const ci = { green: "緑", red: "赤", pending: "待機" };
-const writes = new Set<string>();
 const badge = (card: SectionCard) =>
   card.section === "awaiting_action"
     ? "要判断"
@@ -135,6 +139,116 @@ function EvidencePanel({
   );
 }
 
+type EvidenceSnapshot = Awaited<ReturnType<typeof readCaseEvidence>>;
+type BoundEvidence = { row: SectionCard; snapshot: EvidenceSnapshot; epoch: number };
+
+// Reconciliation fences survive a row moving to another section or a scope
+// change. A read started during an unresolved write cannot authorize another
+// write after that operation has settled.
+type CaseGate = { revision: number; writing: boolean; epoch: number };
+const emptyGate: CaseGate = { revision: 0, writing: false, epoch: 0 };
+const gates = new Map<string, CaseGate>();
+const listeners = new Set<() => void>();
+function gateFor(id: string) {
+  return gates.get(id) ?? emptyGate;
+}
+function subscribeGate(listener: () => void) {
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+  };
+}
+function changeGate(id: string, next: CaseGate) {
+  const current = gateFor(id);
+  if (
+    current.revision === next.revision &&
+    current.writing === next.writing &&
+    current.epoch === next.epoch
+  )
+    return;
+  gates.set(id, next);
+  for (const listener of listeners) listener();
+}
+function observeRevision(id: string, revision: number) {
+  const current = gateFor(id);
+  if (revision > current.revision) changeGate(id, { ...current, revision });
+}
+function beginWrite(id: string, revision: number, epoch: number) {
+  const current = gateFor(id);
+  if (current.writing || revision < current.revision || epoch !== current.epoch) return false;
+  changeGate(id, { ...current, revision, writing: true });
+  return true;
+}
+function endWrite(id: string) {
+  const current = gateFor(id);
+  changeGate(id, { ...current, writing: false, epoch: current.epoch + 1 });
+}
+
+function revisionOf(row?: SectionCard) {
+  const revision = row?.case_info?.revision;
+  return isCaseRevision(revision) ? revision : undefined;
+}
+
+function sameRow(a: SectionCard, b: SectionCard) {
+  return (
+    a.card_type === "case" &&
+    b.card_type === "case" &&
+    a.card_key === b.card_key &&
+    revisionOf(a) === revisionOf(b) &&
+    a.status === b.status &&
+    a.section === b.section &&
+    a.case_info?.waiting_on === b.case_info?.waiting_on
+  );
+}
+
+function eligible(row: SectionCard) {
+  return (
+    row.card_type === "case" &&
+    row.section === "awaiting_action" &&
+    row.case_info?.waiting_on === "self" &&
+    revisionOf(row) !== undefined
+  );
+}
+
+async function fetchRow(scope: string, id: string, signal: AbortSignal) {
+  const board = await fetchBoard(scope, signal);
+  return board.sections
+    ?.flatMap((section) => section.cards)
+    .find((row) => row.card_type === "case" && row.card_key === id);
+}
+
+// Every entry point uses this same bounded reconciliation. Never promote an
+// evidence revision into a board row: the row supplies state/eligibility, and
+// the server snapshot supplies both the evidence and its actual revision.
+async function reconcile(
+  scope: string,
+  id: string,
+  signal: AbortSignal,
+  epoch: number,
+  initial?: SectionCard,
+): Promise<BoundEvidence> {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      signal.throwIfAborted();
+      const row = (attempt === 0 && initial) || (await fetchRow(scope, id, signal));
+      signal.throwIfAborted();
+      const revision = revisionOf(row);
+      if (!row || row.card_type !== "case" || row.card_key !== id || revision === undefined)
+        throw new Error("Case row unavailable");
+      observeRevision(id, revision);
+      const snapshot = await readCaseEvidence(id, signal);
+      signal.throwIfAborted();
+      observeRevision(id, snapshot.revision);
+      if (snapshot.revision !== revision || revision < gateFor(id).revision)
+        throw new Error("Case evidence version mismatch");
+      return { row, snapshot, epoch };
+    } catch (error) {
+      if (signal.aborted || attempt === 1) throw error;
+    }
+  }
+  throw new Error("Case evidence unavailable");
+}
+
 export function CaseEvidenceCard({
   card,
   stale,
@@ -153,88 +267,111 @@ export function CaseEvidenceCard({
   children: ReactNode;
 }) {
   const id = card.card_key;
-  const [entry, setEntry] = useState<{
-    pack: FactoryEvidenceResponse;
-    row: SectionCard;
-  } | null>(null);
+  const gate = useSyncExternalStore(subscribeGate, () => gateFor(id));
+  const [entry, setEntry] = useState<BoundEvidence | null>(null);
   const [failed, setFailed] = useState(false);
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState("");
   const [attempt, retry] = useState(0);
   const owner = useRef<AbortController | null>(null);
-  const revision = card.case_info?.revision;
-  // The parent keys this component by scope, case and revision; display-only
-  // changes do not invalidate reads or close an open detail drawer.
+  // Row keys this component by case, scope, revision and eligibility.
   const initialRow = useRef(card);
   useEffect(() => {
     const ctrl = new AbortController();
     owner.current = ctrl;
-    const load = async () => {
-      // A manual recovery must reacquire both the decision revision and the evidence.
-      const row = attempt === 0 ? initialRow.current : await fetchRow(scope, id, ctrl.signal);
-      const pack = await readCaseEvidence(id, ctrl.signal);
-      if (ctrl.signal.aborted) return;
-      setFailed(false);
-      setEntry(pack && row?.case_info ? { pack, row } : null);
-    };
-    void load().catch(() => {
-      if (!ctrl.signal.aborted) setFailed(true);
-    });
+    void reconcile(
+      scope,
+      id,
+      ctrl.signal,
+      gateFor(id).epoch,
+      attempt === 0 ? initialRow.current : undefined,
+    ).then(
+      (next) => {
+        if (ctrl.signal.aborted) return;
+        setEntry(next);
+        setFailed(false);
+        if (!sameRow(next.row, initialRow.current)) refresh();
+      },
+      () => {
+        if (ctrl.signal.aborted) return;
+        setEntry(null);
+        setFailed(true);
+        refresh();
+      },
+    );
     return () => ctrl.abort();
-  }, [id, scope, attempt]);
+  }, [id, scope, attempt, refresh]);
 
+  const bound =
+    entry &&
+    sameRow(entry.row, card) &&
+    entry.snapshot.revision === revisionOf(card) &&
+    entry.snapshot.revision >= gate.revision &&
+    entry.epoch === gate.epoch
+      ? entry
+      : null;
+  const pack = bound?.snapshot.evidences[0];
   async function send(decision: CaseDecision) {
     const ctrl = owner.current;
-    const shownRevision = entry?.row.case_info?.revision;
     if (
-      !entry ||
-      !eligible(entry.row) ||
-      !shownRevision ||
+      !bound ||
+      !pack ||
+      !eligible(card) ||
       !ctrl ||
       ctrl.signal.aborted ||
-      writes.has(id) ||
       busy ||
       stale ||
       failed ||
-      !revision
+      !beginWrite(id, bound.snapshot.revision, bound.epoch)
     )
       return;
-    writes.add(id);
+    const shownRevision = bound.snapshot.revision;
     setBusy(true);
     setNotice("");
-    let message = "";
-    let expectAdvance = true;
+    let message: string;
     try {
       try {
-        await decideCase(id, shownRevision, decision);
+        observeRevision(id, await decideCase(id, shownRevision, decision));
         message = decision === "approve" ? "承認しました" : "差し戻しました";
       } catch (error) {
-        expectAdvance = error instanceof ApiHttpError && error.status === 409;
-        message = expectAdvance ? "最新の状態に更新しました" : "操作結果を再取得しました";
+        if (error instanceof ApiHttpError && error.status === 409) {
+          const raw = error.raw;
+          const current = isRecord(raw) ? raw.current_revision : undefined;
+          observeRevision(
+            id,
+            isCaseRevision(current) ? Math.max(current, shownRevision + 1) : shownRevision + 1,
+          );
+          message = "最新の状態に更新しました";
+        } else {
+          // A malformed 200 receipt is not proof of a decision result either.
+          // Reacquire the row and evidence without guessing the state.
+          if (error instanceof ApiHttpError && error.status === 200)
+            observeRevision(id, shownRevision + 1);
+          message = "操作結果を再取得しました";
+        }
       }
-      // Never infer a transition from a successful POST, a 409 or a lost response.
-      // A later board read must never attach its newer revision to older evidence.
-      const row = await fetchRow(scope, id, ctrl.signal);
-      const pack = await readCaseEvidence(id, ctrl.signal);
-      if (!ctrl.signal.aborted) {
-        if (expectAdvance && eligible(row) && row.case_info!.revision <= shownRevision)
-          throw new Error("New revision not visible");
-        setEntry(pack && row?.case_info ? { pack, row } : null);
-        setFailed(false);
-        if (!pack || !eligible(row)) setOpen(false);
-        setNotice(message);
-        announce(message);
-      }
+      if (ctrl.signal.aborted) return;
+      const next = await reconcile(scope, id, ctrl.signal, gateFor(id).epoch + 1);
+      if (ctrl.signal.aborted) return;
+      setEntry(next);
+      setFailed(false);
+      if (!sameRow(next.row, card) || !next.snapshot.evidences.length) setOpen(false);
+      setNotice(message);
+      announce(message);
     } catch {
       if (!ctrl.signal.aborted) {
+        setEntry(null);
         setFailed(true);
+        setOpen(false);
         setNotice("再取得できませんでした");
         announce("再取得できませんでした");
       }
     } finally {
-      writes.delete(id);
+      endWrite(id);
       if (!ctrl.signal.aborted) setBusy(false);
+      // The parent owns section membership and eligibility. Its next row
+      // must agree with a bound snapshot before controls are enabled.
       refresh();
     }
   }
@@ -242,7 +379,9 @@ export function CaseEvidenceCard({
   const retryButton = (
     <button
       type="button"
+      disabled={busy || gate.writing}
       onClick={() => {
+        owner.current?.abort();
         setOpen(false);
         setFailed(false);
         setEntry(null);
@@ -252,27 +391,33 @@ export function CaseEvidenceCard({
       再取得
     </button>
   );
-  if (!entry)
+  if (!bound || !pack)
     return (
       <>
         {children}
-        {failed && <p role="alert">証拠を取得できませんでした。{retryButton}</p>}
+        {failed ? (
+          <p role="alert">再取得できませんでした。{retryButton}</p>
+        ) : entry && !bound ? (
+          <p role="status">案件情報の再確認が必要です。{retryButton}</p>
+        ) : null}
       </>
     );
-  const { pack, row } = entry;
-  const controls = eligible(row) ? (
-    <Controls disabled={stale || busy || failed} decide={(d) => void send(d)} />
+  const controls = eligible(card) ? (
+    <Controls
+      disabled={stale || busy || failed || gate.writing}
+      decide={(decision) => void send(decision)}
+    />
   ) : null;
   return (
-    <article className="u32-card w13-card" data-card={id} data-section={row.section}>
+    <article className="u32-card w13-card" data-card={id} data-section={card.section}>
       <button type="button" className="w13-open" onClick={() => setOpen(true)}>
         <span className="w13-top">
-          <span className="w13-badge" data-section={row.section}>
-            {badge(row)}
+          <span className="w13-badge" data-section={card.section}>
+            {badge(card)}
           </span>
           <span>
-            {row.section === "working" ? (
-              row.member_name
+            {card.section === "working" ? (
+              card.member_name
             ) : (
               <>
                 {pack.pr_number != null ? `#${pack.pr_number} · ` : ""}詳細
@@ -281,18 +426,17 @@ export function CaseEvidenceCard({
             )}
           </span>
         </span>
-        <strong>{row.title}</strong>
+        <strong>{card.title}</strong>
         <span className="w13-summary">
-          {pack.summary_lines[0] ?? row.case_info?.condition_text}
+          {pack.summary_lines[0] ?? card.case_info?.condition_text}
         </span>
       </button>
       {controls}
-      {failed && <p role="alert">再取得できませんでした。{retryButton}</p>}
       {open && (
         <EvidencePanel
-          card={row}
+          card={card}
           pack={pack}
-          revision={row.case_info!.revision}
+          revision={bound.snapshot.revision}
           controls={controls}
           source={source}
           close={() => setOpen(false)}
@@ -301,20 +445,4 @@ export function CaseEvidenceCard({
       )}
     </article>
   );
-}
-
-function eligible(row?: SectionCard): row is SectionCard {
-  return (
-    row?.card_type === "case" &&
-    row.section === "awaiting_action" &&
-    row.case_info?.waiting_on === "self" &&
-    row.case_info.revision > 0
-  );
-}
-
-async function fetchRow(scope: string, id: string, signal: AbortSignal) {
-  const board = await fetchBoard(scope, signal);
-  return board.sections
-    ?.flatMap((section) => section.cards)
-    .find((row) => row.card_type === "case" && row.card_key === id);
 }

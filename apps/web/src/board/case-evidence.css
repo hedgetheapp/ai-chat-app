@@ -47,6 +47,15 @@
   color: #137333;
   background: #e6f4ea;
 }
+.w13-badge[data-section="completed"] {
+  color: #5f6368;
+  background: #f0f4f9;
+}
+.w13-badge[data-section="stopped"],
+.w13-badge[data-section="failed"] {
+  color: #c5221f;
+  background: #fce8e6;
+}
 .w13-summary {
   overflow: hidden;
   text-overflow: ellipsis;
