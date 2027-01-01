@@ -88,14 +88,15 @@ function transport(revision = 3, section: Section = "awaiting_action") {
   const evidence = vi.fn(async () =>
     state.failEvidence ? new Response(null, { status: 503 }) : Response.json(state.evidence),
   );
+  const boardRead = vi.fn(async (project: string) =>
+    Response.json(board(state.revision, state.section, project)),
+  );
   vi.stubGlobal(
     "fetch",
     vi.fn(async (path: string, init?: RequestInit) => {
       if (path === "/api/v1/board" || path === "/api/v1/projects/p/board") {
         events.push("board");
-        return Response.json(
-          board(state.revision, state.section, path.endsWith("p/board") ? "p" : "@all"),
-        );
+        return boardRead(path.endsWith("p/board") ? "p" : "@all");
       }
       if (path === `/api/v1/cases/${id}/evidences`) {
         events.push("evidences");
@@ -109,15 +110,20 @@ function transport(revision = 3, section: Section = "awaiting_action") {
       throw new Error("Unexpected path: " + path);
     }),
   );
-  return { state, events, evidence, decide };
+  return { state, events, evidence, decide, boardRead };
 }
 
-function mount(revision = 3, section: Section = "awaiting_action") {
+function mount(revision = 3, section: Section = "awaiting_action", emptyProject = false) {
   const store = new BoardStore("p");
   store.refresh = vi.fn(async () => {});
+  const project = board(revision, section, "p");
+  if (emptyProject) {
+    project.sections = project.sections.map((s) => ({ ...s, cards: [] }));
+    project.action_required_total = 0;
+  }
   render(
     <CaseBoard
-      project={parseBoard(board(revision, section, "p"))}
+      project={parseBoard(project)}
       store={store}
       visible
       stale={false}
@@ -244,6 +250,180 @@ test("409 re-reads both versions and requires a new explicit decision", async ()
   expect(settled.getByText("rev.5")).toBeTruthy();
   expect(settled.getByText("#7 · R2")).toBeTruthy();
   expect(settled.queryByRole("button", { name: "承認" })).toBeNull();
+});
+
+test("REV-04 waits for the parent refresh and the new Row's bound display", async () => {
+  const m = transport();
+  mount();
+  const button = await approval();
+  const parent = deferred();
+  const child = deferred();
+  m.decide.mockImplementationOnce(async () => {
+    m.state.revision = 4;
+    m.state.evidence = snapshot(4, [pack(2)]);
+    return Response.json({ error: "revision_conflict", current_revision: 4 }, { status: 409 });
+  });
+  m.boardRead
+    .mockImplementationOnce(async (project) => Response.json(board(4, "awaiting_action", project)))
+    .mockReturnValueOnce(parent.promise);
+  m.evidence
+    .mockImplementationOnce(async () => Response.json(snapshot(4, [pack(2)])))
+    .mockReturnValueOnce(child.promise);
+  fireEvent.click(button);
+  await waitFor(() => expect(m.boardRead).toHaveBeenCalledTimes(3));
+  expect(m.events.slice(0, 6)).toEqual([
+    "board",
+    "evidences",
+    "decide",
+    "board",
+    "evidences",
+    "board",
+  ]);
+  expect(screen.getByText("表示は未更新です。")).toBeTruthy();
+  expect(screen.queryByText("最新の状態に更新しました")).toBeNull();
+  expect(screen.queryByText("要点2")).toBeNull();
+  expect(screen.queryByRole("button", { name: "承認" })).toBeNull();
+
+  await act(async () => {
+    parent.resolve(Response.json(board(4, "awaiting_action")));
+    await parent.promise;
+  });
+  await waitFor(() => expect(m.evidence).toHaveBeenCalledTimes(3));
+  expect(screen.getByText("表示は未更新です。")).toBeTruthy();
+  expect(screen.queryByText("最新の状態に更新しました")).toBeNull();
+  expect(screen.queryByText("要点2")).toBeNull();
+  await act(async () => {
+    child.resolve(Response.json(snapshot(4, [pack(2)])));
+    await child.promise;
+  });
+  await screen.findByText("要点2");
+  expect(await screen.findByText("最新の状態に更新しました")).toBeTruthy();
+  expect(screen.queryByText("表示は未更新です。")).toBeNull();
+  const panel = await openEvidence();
+  expect(panel.getByText("rev.4")).toBeTruthy();
+  expect(m.decide).toHaveBeenCalledTimes(1);
+});
+
+test.each(["failed", "old"] as const)(
+  "REV-04 leaves the display unupdated when only the parent refresh is %s",
+  async (mode) => {
+    const m = transport();
+    mount();
+    const button = await approval();
+    const parent = deferred();
+    m.decide.mockImplementationOnce(async () => {
+      m.state.revision = 4;
+      m.state.evidence = snapshot(4, [pack(2)]);
+      return Response.json({ error: "revision_conflict", current_revision: 4 }, { status: 409 });
+    });
+    m.boardRead
+      .mockImplementationOnce(async (project) =>
+        Response.json(board(4, "awaiting_action", project)),
+      )
+      .mockReturnValueOnce(parent.promise);
+    fireEvent.click(button);
+    await waitFor(() => expect(m.boardRead).toHaveBeenCalledTimes(3));
+    await act(async () => {
+      parent.resolve(
+        mode === "failed"
+          ? new Response(null, { status: 503 })
+          : Response.json(board(3, "awaiting_action")),
+      );
+      await parent.promise;
+    });
+    if (mode === "failed") await screen.findByText("最新の情報を取得できませんでした。");
+    expect(screen.getByText("表示は未更新です。")).toBeTruthy();
+    expect(screen.queryByText("最新の状態に更新しました")).toBeNull();
+    expect(screen.queryByText("要点2")).toBeNull();
+    expect(screen.queryByRole("button", { name: "承認" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "ボードを再取得" }));
+    await screen.findByText("要点2");
+    expect(await screen.findByText("最新の状態に更新しました")).toBeTruthy();
+    expect(screen.queryByText("表示は未更新です。")).toBeNull();
+    expect(m.decide).toHaveBeenCalledTimes(1);
+  },
+);
+
+test("REV-04 discards the old scope's receipt while the parent refresh is pending", async () => {
+  const m = transport();
+  mount(3, "awaiting_action", true);
+  const button = await approval();
+  const parent = deferred();
+  m.decide.mockImplementationOnce(async () => {
+    m.state.revision = 4;
+    m.state.evidence = snapshot(4, [pack(2)]);
+    return Response.json({ error: "revision_conflict", current_revision: 4 }, { status: 409 });
+  });
+  m.boardRead
+    .mockImplementationOnce(async (project) => Response.json(board(4, "awaiting_action", project)))
+    .mockReturnValueOnce(parent.promise);
+  fireEvent.click(button);
+  await waitFor(() => expect(m.boardRead).toHaveBeenCalledTimes(3));
+  expect(screen.getByText("表示は未更新です。")).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "このPJ" }));
+  expect(screen.queryByText("案件例")).toBeNull();
+  await act(async () => {
+    parent.resolve(Response.json(board(4, "awaiting_action")));
+    await parent.promise;
+  });
+  expect(screen.queryByText("最新の状態に更新しました")).toBeNull();
+  expect(screen.queryByText("案件例")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "全案件" }));
+  await screen.findByText("要点2");
+  expect(screen.queryByText("最新の状態に更新しました")).toBeNull();
+  expect(m.decide).toHaveBeenCalledTimes(1);
+});
+
+test("REV-04 also discards an inner reconciliation interrupted by a scope switch", async () => {
+  const m = transport();
+  mount(3, "awaiting_action", true);
+  const button = await approval();
+  const inner = deferred();
+  m.decide.mockImplementationOnce(async () => {
+    m.state.revision = 4;
+    m.state.evidence = snapshot(4, [pack(2)]);
+    return Response.json({ error: "revision_conflict", current_revision: 4 }, { status: 409 });
+  });
+  m.evidence.mockReturnValueOnce(inner.promise);
+  fireEvent.click(button);
+  await waitFor(() => expect(m.evidence).toHaveBeenCalledTimes(2));
+  fireEvent.click(screen.getByRole("button", { name: "このPJ" }));
+  await act(async () => {
+    inner.resolve(Response.json(snapshot(4, [pack(2)])));
+    await inner.promise;
+  });
+  expect(screen.queryByText("案件例")).toBeNull();
+  expect(screen.queryByText("最新の状態に更新しました")).toBeNull();
+  expect(screen.queryByText("表示は未更新です。")).toBeNull();
+  expect(m.decide).toHaveBeenCalledTimes(1);
+});
+
+test("REV-04 cannot report completion from a Row in a collapsed completed section", async () => {
+  const m = transport();
+  mount();
+  const button = await approval();
+  const fold = screen.getByRole("button", { name: /完了・中止 0件/ });
+  fireEvent.click(fold);
+  fireEvent.click(fold);
+  expect(fold.getAttribute("aria-expanded")).toBe("false");
+  m.decide.mockImplementationOnce(async () => {
+    m.state.revision = 4;
+    m.state.section = "completed";
+    m.state.evidence = snapshot(4, [pack(2)]);
+    return Response.json({ error: "revision_conflict", current_revision: 4 }, { status: 409 });
+  });
+  fireEvent.click(button);
+  const terminal = await screen.findByRole("button", { name: /完了・中止 1件/ });
+  await waitFor(() => expect(m.evidence).toHaveBeenCalledTimes(3));
+  expect(terminal.getAttribute("aria-expanded")).toBe("false");
+  expect(screen.getByText("表示は未更新です。")).toBeTruthy();
+  expect(screen.queryByText("最新の状態に更新しました")).toBeNull();
+  fireEvent.click(terminal);
+  expect(await screen.findByText("最新の状態に更新しました")).toBeTruthy();
+  const panel = await openEvidence();
+  expect(panel.getByText("rev.4")).toBeTruthy();
+  expect(panel.queryByRole("button", { name: "承認" })).toBeNull();
+  expect(m.decide).toHaveBeenCalledTimes(1);
 });
 
 test.each([

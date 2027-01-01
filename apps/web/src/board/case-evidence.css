@@ -61,6 +61,11 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.w13-recovery-retry {
+  margin-inline-start: 8px;
+  color: inherit;
+  text-decoration: underline;
+}
 .w13-choices {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));

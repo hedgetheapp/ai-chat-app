@@ -1,6 +1,13 @@
 import type { FactoryEvidenceResponse } from "@ai-chat-app/shared";
 import { Check, ChevronRight, ExternalLink, X } from "lucide-react";
-import { type ReactNode, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import {
+  type ReactNode,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { ApiHttpError, isRecord } from "../lib/api-client";
 import { fetchBoard } from "./api";
 import {
@@ -142,6 +149,21 @@ function EvidencePanel({
 type EvidenceSnapshot = Awaited<ReturnType<typeof readCaseEvidence>>;
 type BoundEvidence = { row: SectionCard; snapshot: EvidenceSnapshot; epoch: number };
 
+export type RecoveryNotice = {
+  operation: symbol;
+  caseId: string;
+  revision: number;
+  epoch: number;
+  target?: BoundEvidence;
+};
+
+export type RecoveryEvents = {
+  begin: (operation: symbol) => void;
+  pending: (notice: RecoveryNotice) => void;
+  displayed: (notice: RecoveryNotice, row: SectionCard) => (() => void) | undefined;
+  finish: (operation: symbol, message: string) => void;
+};
+
 // Reconciliation fences survive a row moving to another section or a scope
 // change. A read started during an unresolved write cannot authorize another
 // write after that operation has settled.
@@ -189,7 +211,7 @@ function revisionOf(row?: SectionCard) {
   return isCaseRevision(revision) ? revision : undefined;
 }
 
-function sameRow(a: SectionCard, b: SectionCard) {
+export function sameRow(a: SectionCard, b: SectionCard) {
   return (
     a.card_type === "case" &&
     b.card_type === "case" &&
@@ -252,17 +274,21 @@ async function reconcile(
 export function CaseEvidenceCard({
   card,
   stale,
+  displayed,
   scope,
   refresh,
-  announce,
+  recovery,
+  recoveryEvents,
   source,
   children,
 }: {
   card: SectionCard;
   stale: boolean;
+  displayed: boolean;
   scope: string;
   refresh: () => void;
-  announce: (message: string) => void;
+  recovery: RecoveryNotice | null;
+  recoveryEvents: RecoveryEvents;
   source?: ReactNode;
   children: ReactNode;
 }) {
@@ -312,6 +338,35 @@ export function CaseEvidenceCard({
       ? entry
       : null;
   const pack = bound?.snapshot.evidences[0];
+  const reportDisplayed = recoveryEvents.displayed;
+  // Do not acknowledge a recovery from the read promise. Only a committed,
+  // visible Row with a bound post-write snapshot can prove display convergence.
+  useLayoutEffect(() => {
+    if (
+      !recovery ||
+      recovery.caseId !== id ||
+      !bound ||
+      !pack ||
+      !displayed ||
+      stale ||
+      busy ||
+      gate.writing ||
+      bound.epoch !== recovery.epoch ||
+      bound.snapshot.revision < recovery.revision
+    )
+      return;
+    const target = recovery.target;
+    if (
+      target &&
+      (bound.snapshot.revision < target.snapshot.revision ||
+        (bound.snapshot.revision === target.snapshot.revision &&
+          (!sameRow(bound.row, target.row) || pack.id !== target.snapshot.evidences[0]?.id)))
+    )
+      return;
+    // A higher revision is acceptable only as an independently bound new pair.
+    return reportDisplayed(recovery, bound.row);
+  }, [recovery, id, bound, pack, displayed, stale, busy, gate.writing, reportDisplayed]);
+
   async function send(decision: CaseDecision) {
     const ctrl = owner.current;
     if (
@@ -327,9 +382,12 @@ export function CaseEvidenceCard({
     )
       return;
     const shownRevision = bound.snapshot.revision;
+    const operation = Symbol();
+    recoveryEvents.begin(operation);
     setBusy(true);
     setNotice("");
     let message: string;
+    let conflict: RecoveryNotice | undefined;
     try {
       try {
         observeRevision(id, await decideCase(id, shownRevision, decision));
@@ -342,7 +400,14 @@ export function CaseEvidenceCard({
             id,
             isCaseRevision(current) ? Math.max(current, shownRevision + 1) : shownRevision + 1,
           );
-          message = "最新の状態に更新しました";
+          conflict = {
+            operation,
+            caseId: id,
+            revision: gateFor(id).revision,
+            epoch: gateFor(id).epoch + 1,
+          };
+          if (!ctrl.signal.aborted) recoveryEvents.pending(conflict);
+          message = "";
         } else {
           // A malformed 200 receipt is not proof of a decision result either.
           // Reacquire the row and evidence without guessing the state.
@@ -357,15 +422,21 @@ export function CaseEvidenceCard({
       setEntry(next);
       setFailed(false);
       if (!sameRow(next.row, card) || !next.snapshot.evidences.length) setOpen(false);
-      setNotice(message);
-      announce(message);
+      if (conflict) {
+        // Reconciliation alone is not display completion. The parent keeps
+        // this target across the normal version/section-driven Row remount.
+        recoveryEvents.pending({ ...conflict, target: next });
+      } else {
+        setNotice(message);
+        recoveryEvents.finish(operation, message);
+      }
     } catch {
       if (!ctrl.signal.aborted) {
         setEntry(null);
         setFailed(true);
         setOpen(false);
         setNotice("再取得できませんでした");
-        announce("再取得できませんでした");
+        recoveryEvents.finish(operation, "再取得できませんでした");
       }
     } finally {
       endWrite(id);
