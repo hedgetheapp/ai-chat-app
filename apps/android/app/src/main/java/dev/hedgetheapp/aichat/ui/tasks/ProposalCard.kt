@@ -96,6 +96,7 @@ fun ProposalCard(
         proposal, displaySelection, appliedKeys, failures, knownMemberIds
     )
     val blockedKeys = nonRetryableBlockedKeys(proposal, failures, appliedKeys, knownMemberIds)
+    val hasAdjustableItems = hasAdjustableProposalItems(proposal, appliedKeys, blockedKeys)
     val allApplied = proposal.allItemKeys().isNotEmpty() &&
         appliedKeys.containsAll(proposal.allItemKeys().toSet())
     // S16 review (required 1): the apply button and the adjusting hint
@@ -108,6 +109,7 @@ fun ProposalCard(
         applying -> "反映中"
         pendingSelection != null -> "未確定の${pendingSelection.size}件を再送して確認"
         allApplied && failures.isEmpty() -> "反映済み"
+        !hasAdjustableItems -> "反映できる項目はありません"
         else -> approvalCopy.action
     }
     // S16 review (required 2): with no adjustable item left (e.g. every
@@ -115,8 +117,7 @@ fun ProposalCard(
     // disabled, like the Web (proposal-card.tsx). A user who merely
     // unchecked everything still has adjustable items, so 調整 stays
     // enabled for them.
-    val adjustEnabled = !applying && !selectionLocked &&
-        hasAdjustableProposalItems(proposal, appliedKeys)
+    val adjustEnabled = !applying && !selectionLocked && hasAdjustableItems
 
     Surface(
         modifier = Modifier.fillMaxWidth(),
@@ -229,7 +230,8 @@ fun ProposalCard(
 
             if (failures.isNotEmpty()) {
                 val retryable = failures.values.any {
-                    isRetryableApplyFailure(proposal, it, appliedKeys, knownMemberIds)
+                    it.item_key !in blockedKeys && it.item_key !in appliedKeys &&
+                        isRetryableApplyFailure(proposal, it, appliedKeys, knownMemberIds)
                 }
                 val nonRetryable = failures.values.any {
                     isNonRetryableApplyFailure(proposal, it, appliedKeys, knownMemberIds)
@@ -254,7 +256,7 @@ fun ProposalCard(
                 )
             }
 
-            if (shouldShowProposalAdjustHint(adjusting, pendingSelection)) {
+            if (hasAdjustableItems && shouldShowProposalAdjustHint(adjusting, pendingSelection)) {
                 // The Web shows copy.hint in its live region while
                 // adjusting; the count follows the current sendable
                 // selection, so toggling checkboxes updates the text.
@@ -336,7 +338,7 @@ private fun ProposalItemRow(
             Checkbox(
                 checked = checked || applied,
                 onCheckedChange = { onToggle(itemKey, it) },
-                enabled = enabled && !applied,
+                enabled = enabled && !applied && !blockedByNonRetryable,
                 colors = CheckboxDefaults.colors(
                     checkedColor = ChatColor.Accent,
                     uncheckedColor = ChatColor.BorderStrong,
@@ -796,15 +798,15 @@ internal fun proposalAdjustHint(
 ): String = proposalApprovalCopy(proposal, selectedKeys, todayIso).hint
 
 /**
- * Whether any item can still be adjusted (S16 review, required 2): an
- * item stops being adjustable only once it is APPLIED (its checkbox is
- * locked). Unchecking every item by hand leaves them all adjustable,
- * so this is deliberately NOT derived from the current selection.
+ * Eligibility does not depend on what is currently checked. An applied
+ * item or a non-retryable item (including blocked dependents) cannot be
+ * adjusted in this proposal; deselecting an eligible item never locks it.
  */
 internal fun hasAdjustableProposalItems(
     proposal: TaskOrganizeProposal,
-    appliedKeys: Set<String>
-): Boolean = proposal.allItemKeys().any { it !in appliedKeys }
+    appliedKeys: Set<String>,
+    blockedKeys: Set<String> = emptySet()
+): Boolean = proposal.allItemKeys().any { it !in appliedKeys && it !in blockedKeys }
 
 /** The adjusting hint is never shown while a pending operation exists. */
 internal fun shouldShowProposalAdjustHint(
