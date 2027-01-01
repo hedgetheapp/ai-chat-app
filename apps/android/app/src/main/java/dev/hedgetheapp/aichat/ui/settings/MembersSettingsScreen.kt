@@ -1445,9 +1445,9 @@ private fun MemberEditor(
             }
             Text(
                 text = if (member == null) "新しいメンバーを作成" else "メンバーの編集",
-                // U-36必須11: form headings are headings too, and opening the
-                // form moves the screen reader's initial focus here.
-                modifier = Modifier.screenHeading(member?.id ?: "new-member"),
+                // The editor has its own focusable heading; on disposal
+                // the frame title requests focus again for the returned list.
+                modifier = Modifier.screenHeading(focusKey = member?.id ?: "new-member"),
                 style = MaterialTheme.typography.titleMedium,
                 color = ChatColor.Foreground,
             )
