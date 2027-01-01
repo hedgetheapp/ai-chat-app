@@ -12,6 +12,64 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class BoardHolderTest {
+    private class CaseFixture {
+        var row = FactoryCase("case-a", "Example", "m", "awaiting_action", "判断待ち", 2, "self")
+        var evidence = Evidence("e", "case-a", "t", null, "a".repeat(40), 1, "PASS", "green",
+            listOf("Example"), null, java.time.Instant.EPOCH)
+        val writes = mutableListOf<Pair<Decision, Long>>()
+        var reads = 0
+        var reply: suspend () -> ApiResult<*> = {
+            row = row.copy(status = "completed", revision = 3)
+            ApiResult.Ok(Unit, 200)
+        }
+        private val io = CaseIo(
+            { project -> check(project == "project"); ApiResult.Ok(listOf(row), 200) },
+            { id -> check(id == row.id); reads++; ApiResult.Ok(evidence, 200) },
+            { target, d -> writes.add(d to target.revision); reply() },
+        )
+        val h = CaseBoardHolder(io, "project", CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)) {
+            error("unexpected auth")
+        }.also { it.refresh(); it.load(row.id) }
+    }
+    @Test fun caseCardSendsApproveOnceAtDisplayedRevision() {
+        val f = CaseFixture()
+        val started = f.row
+        val response = CompletableDeferred<Unit>()
+        f.reply = { response.await(); f.row = started.copy(status = "completed", revision = 3); ApiResult.Ok(Unit, 200) }
+        f.h.decide(started, Decision.Approve)
+        f.h.decide(started, Decision.Reject)
+        assertTrue(f.h.flow.value.busy)
+        assertEquals(started, f.h.flow.value.rows.single())
+        response.complete(Unit)
+        assertEquals(listOf(Decision.Approve to 2L), f.writes)
+        assertEquals("completed", f.h.flow.value.rows.single().status)
+        assertFalse(f.h.flow.value.ready(started))
+    }
+    @Test fun caseDetailRejectUsesSameDecisionPathAsCard() {
+        val f = CaseFixture()
+        f.h.show(f.row.id)
+        val s = f.h.flow.value
+        f.h.decide(s.rows.single { it.id == s.selected }, Decision.Reject)
+        assertEquals(listOf(Decision.Reject to 2L), f.writes)
+        assertEquals(2, f.reads)
+    }
+    @Test fun caseConflictRereadsRevisionAndEvidenceWithoutResubmission() {
+        val f = CaseFixture()
+        val old = f.row
+        f.reply = {
+            f.row = old.copy(revision = 4)
+            f.evidence = f.evidence.copy(round = 2, lines = listOf("Updated"))
+            ApiResult.Err(HttpKind.CONFLICT, 409, null)
+        }
+        f.h.decide(old, Decision.Approve)
+        val s = f.h.flow.value
+        assertEquals(4L, s.rows.single().revision)
+        assertEquals(listOf("Updated"), s.packs[old.id]!!.lines)
+        assertEquals("最新の状態に更新しました", s.notice)
+        assertFalse(s.ready(old)); assertTrue(s.ready(f.row))
+        f.h.decide(old, Decision.Approve)
+        assertEquals(listOf(Decision.Approve to 2L), f.writes)
+    }
     private fun card(id: String, title: String = id) = Card(
         status = "running", status_label = "実行中", created_at = "2026-01-01T00:00:00Z",
         updated_at = "2026-01-01T00:00:00Z", card_type = "job", card_key = id,

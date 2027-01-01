@@ -42,6 +42,9 @@ fun BoardScreen(services: AppServices, projectId: String, onAuthExpired: () -> U
         val screenScope = rememberCoroutineScope()
         val holder = remember { BoardHolder(BoardIo(services.boardJobsApi), projectId, services.boardWriteGuard, screenScope) { auth() } }
         val state by holder.flow.collectAsState()
+        val cases = remember { CaseBoardHolder(CaseIo(CaseEvidenceApi(services.apiClient)), projectId, screenScope) { auth() } }
+        val caseState by cases.flow.collectAsState()
+        LaunchedEffect(cases) { cases.refresh() }
         val pending by services.boardWriteGuard.pending.collectAsState()
         var member by rememberSaveable { mutableStateOf<String?>(null) }
         LaunchedEffect(holder) { holder.refresh() }
@@ -55,7 +58,8 @@ fun BoardScreen(services: AppServices, projectId: String, onAuthExpired: () -> U
         val navigation: (String) -> Unit = { id ->
             if (!state.writing && usableId(id)) { holder.close(); onOpenJobConversation(id) }
         }
-        val mayRefresh = !state.boardLoading && !state.writing
+        val mayRefresh = !state.boardLoading && !state.writing && !caseState.busy && !caseState.loading
+        Box(Modifier.fillMaxSize()) {
         Column(
             Modifier.fillMaxSize().background(ChatColor.Background).padding(12.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp),
@@ -77,7 +81,7 @@ fun BoardScreen(services: AppServices, projectId: String, onAuthExpired: () -> U
                             ))))
                     }
                 }
-                IconButton(onClick = holder::refresh, enabled = mayRefresh) {
+                IconButton(onClick = { holder.refresh(); cases.refresh() }, enabled = mayRefresh) {
                     Icon(imageVector = LucideIcons.RefreshCw, contentDescription = "ボードを再取得",
                         modifier = Modifier.size(22.dp))
                 }
@@ -107,9 +111,18 @@ fun BoardScreen(services: AppServices, projectId: String, onAuthExpired: () -> U
                 BoardPill("再試行", enabled = mayRefresh, action = holder::refresh)
             }
             if (state.boardLoading) LinearProgressIndicator(Modifier.fillMaxWidth())
-            if (state.loaded && !state.boardLoading && lanes.values.none { it.cards.isNotEmpty() || it.more || it.error != null })
+            if (caseState.selected == null) caseState.notice?.let { Text(it) }
+            if (state.loaded && !state.boardLoading && !caseState.stale && caseState.rows.none { current == null || it.member == current.member_id } && lanes.values.none { it.cards.isNotEmpty() || it.more || it.error != null })
                 Text("表示するカードはありません")
             LazyColumn(Modifier.fillMaxWidth().weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                caseState.rows.filter { current == null || it.member == current.member_id }.forEach { row ->
+                    item(key = "factory-case:" + row.id) {
+                        LaunchedEffect(row, caseState.epoch, caseState.stale, caseState.busy) {
+                            if (row.needsDecision) cases.load(row.id)
+                        }
+                        FactoryCaseCard(row, caseState, cases)
+                    }
+                }
                 sections.forEach { (section, groups) ->
                     val targets = groups.flatMap { g -> visible.map { Lane(it.member_id, g) } }
                     val data = targets.mapNotNull { k -> lanes[k]?.let { k to it } }
@@ -153,6 +166,16 @@ fun BoardScreen(services: AppServices, projectId: String, onAuthExpired: () -> U
         if (state.selected != null) {
             JobDetailSheet(state, state.selected?.let { BoardWriteGuard.Key(projectId, it) in pending } == true,
                 holder::close, holder::reread, holder::perform, navigation)
+        }
+        androidx.compose.animation.AnimatedVisibility(
+            visible = caseState.selected != null,
+            enter = androidx.compose.animation.slideInHorizontally { it },
+            exit = androidx.compose.animation.slideOutHorizontally { it },
+        ) {
+            caseState.rows.find { it.id == caseState.selected }?.let { row ->
+                FactoryEvidenceSheet(row, caseState, cases)
+            }
+        }
         }
     }
 }
