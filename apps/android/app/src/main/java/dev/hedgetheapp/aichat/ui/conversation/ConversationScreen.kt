@@ -184,7 +184,11 @@ internal fun ConversationScreenActions(
     var noteCandidates by remember(conversationId) { mutableStateOf<List<NoteCandidate>>(emptyList()) }
     // Required 29 (round 7): the conversation's project, which is the
     // Worker's default for delegate candidates whose project_id is
-    // omitted. [conversationProjectKnown] distinguishes "the binding
+    // omitted. Round 8 (E29): ADD candidates resolve against the SAME
+    // default - the round-7 wiring passed it only to the delegate
+    // side, so an omitted add project_id rendered as unknown even in
+    // a conversation whose project was known.
+    // [conversationProjectKnown] distinguishes "the binding
     // was read" (projectId may then legitimately be null) from "not
     // read yet / unreadable", in which case the card must not assert
     // any affiliation for an omitted project_id.
@@ -423,6 +427,8 @@ internal fun ConversationScreenActions(
                                     knownMemberIds = cardState.knownMemberIds,
                                     delegateDefaultProjectId = conversationProjectId,
                                     delegateDefaultProjectKnown = conversationProjectKnown,
+                                    addDefaultProjectId = conversationProjectId,
+                                    addDefaultProjectKnown = conversationProjectKnown,
                                     selection = proposalStore.effectiveSelection(storeKey, parsed),
                                     onToggle = { itemKey, checked ->
                                         proposalStore.toggle(storeKey, parsed, itemKey, checked)
