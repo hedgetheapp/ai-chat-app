@@ -241,6 +241,7 @@ export async function sendPush(
   let skipped = 0;
   let failed = 0;
   let unsent = 0;
+  let unreserved = 0;
   let rejected = 0;
   let unknown = 0;
   let expired = 0;
@@ -299,6 +300,8 @@ export async function sendPush(
     // Reserve before the queue's final generation check. A stale device
     // list cannot bypass another request's retirement, even across workers.
     if (!(await guard.reserve())) {
+      // We never started a POST to this device. Other owners' guards still apply.
+      unreserved++;
       failed++;
       continue;
     }
@@ -354,6 +357,7 @@ export async function sendPush(
     skipped,
     failed,
     unsent,
+    unreserved,
     rejected,
     retirementUnconfirmed,
     unknown,

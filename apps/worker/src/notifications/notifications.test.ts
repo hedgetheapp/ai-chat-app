@@ -1510,6 +1510,134 @@ describe("pending subscription retirement", () => {
     },
   );
 
+  const currentToken = "refreshed-registration";
+
+  async function expireWebPushAndRotateFcmToken() {
+    configureFcm();
+    await subscribe(fcm);
+    fetchMock.mockImplementation(async (url) => {
+      if (url === web.endpoint) return new Response(null, { status: 410 });
+      if (url === env.FCM_TOKEN_URI) {
+        // Authorization runs between the subscription read and reserve in either device order.
+        sqlite
+          .prepare("UPDATE push_subscriptions SET endpoint = ? WHERE endpoint = ?")
+          .run(currentToken, fcm.endpoint);
+        return Response.json({ access_token: "dummy-access" });
+      }
+      return Response.json({ name: "dummy" });
+    });
+  }
+
+  it.each(["exception", "ignored", "committed"] as const)(
+    "recovers only the current FCM token after a deleted 410, failed reservation and lost retry move (%s)",
+    async (mode) => {
+      await expireWebPushAndRotateFcmToken();
+      failRetryMove(mode);
+      let original: ReturnType<typeof queue>[number] | undefined;
+      afterSubscriptionDelete.mockImplementationOnce(async () => {
+        [original] = queue();
+      });
+
+      const first = await dispatchOwnerNotification(env, owner, event, now);
+      expect(first).toEqual({
+        status: "failed",
+        sent: 0,
+        skipped: 0,
+        failed: 1,
+        expiryObserved: 1,
+        expired: 1,
+      });
+      expect(sqlite.prepare("SELECT endpoint FROM push_subscriptions").all()).toEqual([
+        { endpoint: currentToken },
+      ]);
+      expect(fetchMock.mock.calls.map(([url]) => url).sort()).toEqual([
+        env.FCM_TOKEN_URI,
+        web.endpoint,
+      ]);
+      const due = new Date(later).toISOString();
+      const [row] = queue();
+      expect(original?.deliver_after).toMatch(/^sending:/);
+      expect(row).toMatchObject({ id: original?.id, sent_at: null });
+      if (mode === "committed") {
+        expect(afterQueueWrite).toHaveBeenCalledTimes(2);
+        expect(row).toMatchObject({ deliver_after: `retry:${due}`, created_at: stamp });
+      } else {
+        expect(row?.deliver_after).toBe(original?.deliver_after);
+        expect(JSON.parse(String(row?.created_at).slice(stamp.length + 1)).recovery).toEqual({
+          owner: [original?.id, original?.deliver_after],
+          outcome: "reservation_failed",
+          due,
+        });
+      }
+
+      sqlite.exec("DROP TRIGGER IF EXISTS fail_retry");
+      expect((await deliverDueNotifications(env, owner, later - 1)).status).toBe("empty");
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(await deliverDueNotifications(env, owner, later + 1)).toMatchObject({
+        status: "sent",
+        notifications: 1,
+        sent: 1,
+      });
+      expect((await deliverDueNotifications(env, owner, end)).status).toBe("empty");
+      expect(fetchMock.mock.calls.slice(2).map(([url]) => url)).toEqual([
+        env.FCM_TOKEN_URI,
+        "https://fcm.example.invalid/v1/projects/test-project/messages:send",
+      ]);
+      expect(JSON.parse(String(fetchMock.mock.calls[3]?.[1].body)).message.token).toBe(
+        currentToken,
+      );
+      expect(queue()).toMatchObject([
+        {
+          id: original?.id,
+          dedupe_key: event.dedupe_key,
+          sent_at: new Date(later + 1).toISOString(),
+        },
+      ]);
+    },
+  );
+
+  it("holds a failed FCM reservation when the 410 retirement is unconfirmed", async () => {
+    await expireWebPushAndRotateFcmToken();
+    afterSubscriptionDelete.mockRejectedValueOnce(new Error("lost DELETE response"));
+    afterRetirementRead.mockRejectedValueOnce(new Error("read unavailable"));
+    expect(await dispatchOwnerNotification(env, owner, event, now)).toEqual({
+      status: "unknown",
+      sent: 0,
+      skipped: 0,
+      failed: 2,
+      expiryObserved: 1,
+      retirementPending: 1,
+    });
+    expect(queue()).toMatchObject([{ deliver_after: "unknown", created_at: stamp, sent_at: null }]);
+    expect((await deliverDueNotifications(env, owner, end)).status).toBe("empty");
+    expect(fetchMock.mock.calls.map(([url]) => url).sort()).toEqual([
+      env.FCM_TOKEN_URI,
+      web.endpoint,
+    ]);
+  });
+
+  it("recovers a thrown reservation update after a deleted 410 and an ignored retry move", async () => {
+    addSecond();
+    sqlite.exec(`CREATE TRIGGER fail_reserve BEFORE UPDATE OF created_at ON push_subscriptions
+      WHEN OLD.id = 'second' AND NEW.created_at GLOB '*#posting:*'
+      BEGIN SELECT RAISE(ABORT, 'reservation unavailable'); END`);
+    fetchMock.mockImplementation(
+      async (url) => new Response(null, { status: url === web.endpoint ? 410 : 201 }),
+    );
+    failRetryMove("ignored");
+    expect(await dispatchOwnerNotification(env, owner, event, now)).toMatchObject({
+      status: "failed",
+      failed: 1,
+      expired: 1,
+    });
+    sqlite.exec("DROP TRIGGER fail_retry; DROP TRIGGER fail_reserve");
+    expect((await deliverDueNotifications(env, owner, later - 1)).status).toBe("empty");
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([web.endpoint]);
+    expect((await deliverDueNotifications(env, owner, later)).status).toBe("sent");
+    expect((await deliverDueNotifications(env, owner, end)).status).toBe("empty");
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([web.endpoint, second]);
+  });
+
   it("recovers a 503 after a lost retry move while the 410 guard still requires DELETE", async () => {
     failDelete();
     mixedRetryFailure("ignored");

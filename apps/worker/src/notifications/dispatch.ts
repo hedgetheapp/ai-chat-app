@@ -122,12 +122,12 @@ export async function deliverDueNotifications(
   }
 
   // Only a beforeSend abort can recover immediately from either claim.
-  // Once a POST started, even a different device's preparation failure
-  // must keep the sending token and the original retry deadline.
+  // Once a POST started, failures before another device's POST must
+  // keep the sending token and the original retry deadline.
   async function recordRecovery(
     rows: DueRow[],
     sending: string,
-    outcome: "unsent" | "rejected" | "preparation_failed",
+    outcome: "unsent" | "rejected" | "preparation_failed" | "reservation_failed",
   ) {
     const due = outcome === "unsent" ? stamp : deadline;
     const ids = JSON.stringify(rows.map((row) => row.id));
@@ -194,7 +194,8 @@ export async function deliverDueNotifications(
              OR deliver_after BETWEEN 'retry:' AND ?
              OR deliver_after BETWEEN 'lease:' AND ?
              OR ((deliver_after GLOB 'sending:*' OR deliver_after GLOB 'lease:*')
-               AND ${ownsRecovery} AND ${recoveryOutcome} IN ('unsent', 'rejected', 'preparation_failed')
+               AND ${ownsRecovery}
+               AND ${recoveryOutcome} IN ('unsent', 'rejected', 'preparation_failed', 'reservation_failed')
                AND ${recoveryDue} <= ?)
            ) AND ${currentPreferences}
            RETURNING id, kind, title, body, target_path`,
@@ -302,10 +303,16 @@ export async function deliverDueNotifications(
       }
       return { status: "sent", notifications: active.length, ...counts } as const;
     }
-    // Neither a rejection nor a preparation failure permits replay until
-    // each expired generation was deleted, replaced or marked for DELETE.
+    // Retry a rejection or known pre-POST failure only once each expired
+    // generation is confirmed absent, replaced or marked for DELETE.
     const retryOutcome =
-      delivery.rejected > 0 ? "rejected" : delivery.unsent > 0 ? "preparation_failed" : null;
+      delivery.rejected > 0
+        ? "rejected"
+        : delivery.unsent > 0
+          ? "preparation_failed"
+          : delivery.unreserved > 0
+            ? "reservation_failed"
+            : null;
     const hold = unknown > 0 || (retryOutcome !== null && delivery.retirementUnconfirmed);
     const status = hold ? "unknown" : failed ? "failed" : "noop";
     let next = expired ? "expired" : "noop";
