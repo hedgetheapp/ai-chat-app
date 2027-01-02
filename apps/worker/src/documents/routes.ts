@@ -4,6 +4,7 @@ import {
   defaultWebCryptoSha256Hex,
   generateUuidV7,
   isUuidV7,
+  SUMMARY_ALGO_VERSION,
   toUtcIsoString,
 } from "@ai-chat-app/shared";
 import type { Hono } from "hono";
@@ -61,6 +62,29 @@ const SELECT_DOCUMENT_WITH_AUTHOR = `
   FROM documents d
   LEFT JOIN ai_members m ON m.id = d.author_member_id
 `;
+
+// The opt-in list must not fetch content_md from SQLite, even transiently.
+// Keep the existing default/detail projection unchanged. The summary is
+// public only in this new list representation, and only if it is current.
+const SELECT_DOCUMENT_METADATA_WITH_AUTHOR = `
+  SELECT d.id, d.project_id, d.doc_kind, d.title, '' AS content_md,
+         d.author_type, d.author_member_id, d.author_model_snapshot, d.author_effort_snapshot,
+         d.doc_status, d.base_document_id, d.base_document_revision, d.is_pinned_context,
+         d.is_favorite, d.revision, d.created_at, d.updated_at,
+         CASE WHEN d.summary_source_sha256 = d.content_sha256
+                   AND d.summary_algo_version = ${SUMMARY_ALGO_VERSION}
+              THEN d.summary_cache ELSE NULL END AS summary_cache,
+         m.name AS author_member_name
+  FROM documents d
+  LEFT JOIN ai_members m ON m.id = d.author_member_id
+`;
+
+type DocumentListRow = DocumentRowWithMemberName & { summary_cache?: string | null };
+
+function listDocument(row: DocumentListRow, includeBody: boolean) {
+  const document = attachAuthor(row);
+  return includeBody ? document : { ...document, summary_cache: row.summary_cache ?? null };
+}
 
 function validationError(details: Detail[]): never {
   throw new HTTPException(400, {
@@ -355,6 +379,7 @@ export function registerDocumentRoutes(
   app.get("/api/v1/projects/:projectId/documents", async (c) => {
     const projectId = c.req.param("projectId");
     const includeArchived = c.req.query("include_archived") === "true";
+    const includeBody = c.req.query("include_body") !== "false";
     const db = c.env.APP_DB;
 
     if (!(await projectExists(db, projectId))) {
@@ -364,34 +389,35 @@ export function registerDocumentRoutes(
     const statusFilter = includeArchived ? "" : "AND d.doc_status != 'archived'";
     const result = await db
       .prepare(
-        `${SELECT_DOCUMENT_WITH_AUTHOR}
+        `${includeBody ? SELECT_DOCUMENT_WITH_AUTHOR : SELECT_DOCUMENT_METADATA_WITH_AUTHOR}
          WHERE d.project_id = ? ${statusFilter}
          ORDER BY d.is_pinned_context DESC, d.updated_at DESC, d.id ASC`,
       )
       .bind(projectId)
-      .all<DocumentRowWithMemberName>();
+      .all<DocumentListRow>();
 
     return c.json({
-      documents: (result.results ?? []).map(attachAuthor),
+      documents: (result.results ?? []).map((row) => listDocument(row, includeBody)),
     });
   });
 
   // 2. GET /api/v1/documents/unaffiliated（:id より先に登録する）
   app.get("/api/v1/documents/unaffiliated", async (c) => {
     const includeArchived = c.req.query("include_archived") === "true";
+    const includeBody = c.req.query("include_body") !== "false";
     const db = c.env.APP_DB;
 
     const statusFilter = includeArchived ? "" : "AND d.doc_status != 'archived'";
     const result = await db
       .prepare(
-        `${SELECT_DOCUMENT_WITH_AUTHOR}
+        `${includeBody ? SELECT_DOCUMENT_WITH_AUTHOR : SELECT_DOCUMENT_METADATA_WITH_AUTHOR}
          WHERE d.project_id IS NULL ${statusFilter}
          ORDER BY d.is_pinned_context DESC, d.updated_at DESC, d.id ASC`,
       )
-      .all<DocumentRowWithMemberName>();
+      .all<DocumentListRow>();
 
     return c.json({
-      documents: (result.results ?? []).map(attachAuthor),
+      documents: (result.results ?? []).map((row) => listDocument(row, includeBody)),
     });
   });
 

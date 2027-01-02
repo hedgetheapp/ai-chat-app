@@ -3,7 +3,9 @@ export type UnauthFailure =
   | "origin_rejected"
   | "unauthenticated"
   | "single_user_rejected"
-  | "sign_in_rate_limited";
+  | "sign_in_rate_limited"
+  | "factory_ingest_unauthorized"
+  | "factory_ingest_rate_limited";
 
 export const unauthFailureWindowMs = 5 * 60 * 1_000;
 

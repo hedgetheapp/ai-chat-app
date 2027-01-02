@@ -48,11 +48,63 @@ type AppOptions = {
   now?: () => number;
   failures?: UnauthFailureCounter;
   signInCounter?: FixedWindowCounter;
+  factoryCounter?: FixedWindowCounter;
   authFor?: (env: WorkerEnv) => Auth;
   connectionCheckPort?: ConnectionCheckPort;
   budget?: BudgetTracker;
   denials?: DenialAggregator;
 };
+
+const JSON_BODY_MAX_BYTES = 2 * 1024 * 1024;
+
+function needsJsonBodyLimit(method: string, path: string): boolean {
+  // All current mutating routes in these namespaces parse JSON, including
+  // avatar/project icons (data URLs with their own, smaller validation limit).
+  // Match the route rather than a caller-controlled Content-Type: the JSON
+  // parsers also accept a missing or non-JSON Content-Type.
+  return (
+    (method === "POST" || method === "PUT" || method === "PATCH") &&
+    (path.startsWith("/api/v1/") || path === "/mcp" || path.startsWith("/api/auth/"))
+  );
+}
+
+async function exceedsJsonBodyLimit(request: Request): Promise<boolean> {
+  const declared = request.headers.get("Content-Length")?.trim();
+  if (declared && /^[0-9]+$/.test(declared) && Number(declared) > JSON_BODY_MAX_BYTES) {
+    // Do not wait for an unneeded body. A cancellation may be asynchronous.
+    void request.body?.cancel().catch(() => undefined);
+    return true;
+  }
+  if (!request.body) return false;
+
+  // Check the actual bytes even with a small/missing Content-Length. Read a
+  // tee of the stream so existing Request.json(), Hono json(), Better Auth,
+  // and raw-body consumers see exactly the original data and request metadata.
+  const body = request.clone().body;
+  if (!body) return false;
+  const reader = body.getReader();
+  try {
+    let bytes = 0;
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) return false;
+      bytes += value.byteLength;
+      if (bytes > JSON_BODY_MAX_BYTES) {
+        // Cancel both arms without awaiting the first tee arm (it may wait for
+        // the other arm). No route handler or JSON parser is invoked on 413.
+        void reader.cancel().catch(() => undefined);
+        void request.body?.cancel().catch(() => undefined);
+        return true;
+      }
+    }
+  } catch (error) {
+    void reader.cancel().catch(() => undefined);
+    void request.body?.cancel().catch(() => undefined);
+    throw error;
+  } finally {
+    reader.releaseLock();
+  }
+}
 
 export function createScheduledHandler({
   budget,
@@ -118,6 +170,7 @@ export function createApp({
   now = Date.now,
   failures = createUnauthFailureCounter(now),
   signInCounter = createFixedWindowCounter(),
+  factoryCounter = createFixedWindowCounter(),
   authFor = createAuth,
   connectionCheckPort,
   budget = createBudgetTracker(now),
@@ -137,12 +190,14 @@ export function createApp({
 
   worker.use("*", async (c, next) => {
     await next();
-    // 全 API 応答へ MIME スニッフィング防止ヘッダーを付ける（共通経路で1箇所）。
+    // 全 HTTP 応答へ共通のセキュリティヘッダーを付ける（共通経路で1箇所）。
     // WebSocket の 101 応答はヘッダーを書き換えられないため対象外にする。
     // 対象外の判定は要求ヘッダーではなく実際の応答で行う：Upgrade を要求しても
     // 切り替わらなかった通常 HTTP 応答（認証失敗の 401 等）には付ける。
     if (c.res.status !== 101) {
       c.header("X-Content-Type-Options", "nosniff");
+      c.header("X-Frame-Options", "DENY");
+      c.header("Referrer-Policy", "no-referrer");
     }
   });
 
@@ -163,6 +218,42 @@ export function createApp({
   });
 
   worker.use("*", requirePublicHost(failures));
+
+  // Rate-limit the exact POST entrances before reading even oversized bodies.
+  // Sign-in retains the existing Origin-before-limiter ordering. The factory
+  // endpoint is token-authenticated (no UI session/Origin); the registration
+  // helper inserts it before the /api/v1/* gate, but after these middleware.
+  worker.post("/api/auth/sign-in/email", verifyOrigin, limitSignIn(failures, signInCounter, now));
+  worker.post("/api/auth/sign-in/social", verifyOrigin, limitSignIn(failures, signInCounter, now));
+  worker.post(
+    "/api/v1/factory/board-cards",
+    async (c, next) => {
+      c.header("Cache-Control", "private, no-store");
+      await next();
+      // Only count failed credential checks, not blocked IPs or invalid input.
+      // The exact factory handler returns 401 on a missing/invalid Bearer or
+      // an unconfigured token. Other API routes never pass this middleware.
+      if (c.res.status === 401) failures.record("factory_ingest_unauthorized");
+    },
+    limitSignIn(failures, factoryCounter, now, "factory_ingest"),
+  );
+
+  worker.use("*", async (c, next) => {
+    if (needsJsonBodyLimit(c.req.method, c.req.path)) {
+      let tooLarge: boolean;
+      try {
+        tooLarge = await exceedsJsonBodyLimit(c.req.raw);
+      } catch {
+        c.header("Cache-Control", "private, no-store");
+        return c.json({ error: "invalid_body" }, 400);
+      }
+      if (tooLarge) {
+        c.header("Cache-Control", "private, no-store");
+        return c.json({ error: "payload_too_large" }, 413);
+      }
+    }
+    return next();
+  });
 
   // Fixed instance only. Forward no arbitrary route; auth is checked in the DO.
   worker.on(
@@ -199,12 +290,7 @@ export function createApp({
     return response;
   };
 
-  worker.post(
-    "/api/auth/sign-in/email",
-    verifyOrigin,
-    limitSignIn(failures, signInCounter, now),
-    handleAuth,
-  );
+  worker.post("/api/auth/sign-in/email", handleAuth);
   // Public capability is deliberately one boolean, no binding/credential diagnostics.
   const googleEnabled = (env: WorkerEnv) => !!googleConfig(env) && googlePublicationReady(env);
   worker.get("/api/auth/google-capability", verifyOrigin, (c) => {
@@ -212,7 +298,7 @@ export function createApp({
     c.header("Cache-Control", "no-store");
     return c.json({ enabled: googleEnabled(c.env) });
   });
-  worker.post("/api/auth/sign-in/social", verifyOrigin, async (c) => {
+  worker.post("/api/auth/sign-in/social", async (c) => {
     c.header("Cache-Control", "no-store");
     if (!googleEnabled(c.env)) return c.json({ error: "unavailable" }, 503);
     let b: unknown;

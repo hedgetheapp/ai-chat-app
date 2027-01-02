@@ -20,6 +20,7 @@ beforeEach(() => {
     "0001_phase1_initial.sql",
     "0004_runner_heartbeats.sql",
     "0014_job_adapter_observability.sql",
+    "0041_quota_perf_index.sql",
   ]) {
     const url = new URL(`../../../../migrations/app/${migration}`, import.meta.url);
     db.exec(readFileSync(url.pathname, "utf8"));
@@ -32,14 +33,16 @@ afterEach(() => {
 });
 
 // Only adapt D1's batch interface. SQLite executes the production aggregation.
-async function summary() {
+async function summary(explain?: (sql: string, values: string[]) => void) {
   const adapter = {
     prepare(sql: string) {
       return {
         bind:
           (...values: string[]) =>
-          () =>
-            db.prepare(sql).all(...values),
+          () => {
+            if (sql.includes("WITH periods(")) explain?.(sql, values);
+            return db.prepare(sql).all(...values);
+          },
       };
     },
     async batch(queries: (() => unknown[])[]) {
@@ -93,6 +96,56 @@ function heartbeat(id: string, health: string, ageMs = 0) {
 }
 
 describe("GET /api/v1/quota/summary", () => {
+  it("applies 0041 idempotently and searches completed time windows without changing totals", async () => {
+    const name = "idx_ai_jobs_completed_ended";
+    const migration: string = readFileSync(
+      new URL("../../../../migrations/app/0041_quota_perf_index.sql", import.meta.url).pathname,
+      "utf8",
+    );
+    // Compare the exact production API aggregation before and after installing
+    // the index, with a ledger containing old and non-completed jobs.
+    db.exec("DROP INDEX idx_ai_jobs_completed_ended");
+    seed();
+    for (let i = 0; i < 128; i += 1) {
+      const older = new Date(Date.parse("2026-01-01T00:00:00Z") + i * 86_400_000).toISOString();
+      job(`old-${i}`, older, 500);
+      job(`failed-${i}`, now, 100);
+    }
+    db.exec("UPDATE ai_jobs SET status = 'failed' WHERE id LIKE 'failed-%'");
+    job("current", now, 7);
+    const before = await summary();
+    db.exec(migration);
+    db.exec(migration);
+    db.exec("ANALYZE");
+
+    expect(db.prepare("PRAGMA index_list(ai_jobs)").all()).toEqual(
+      expect.arrayContaining([expect.objectContaining({ name, unique: 0, partial: 1 })]),
+    );
+    expect(
+      db
+        .prepare("PRAGMA index_info(idx_ai_jobs_completed_ended)")
+        .all()
+        .map((row) => row.name),
+    ).toEqual(["ended_at", "provider_id", "target_member_id"]);
+    const definition = db.prepare("SELECT sql FROM sqlite_master WHERE name = ?").get(name);
+    expect(definition?.sql).toMatch(/WHERE\s+status\s*=\s*'completed'/i);
+
+    const details: string[] = [];
+    const after = await summary((sql, values) => {
+      for (const row of db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...values)) {
+        details.push(String(row.detail));
+      }
+    });
+    expect(after).toEqual(before);
+    expect(
+      after.find(
+        (entry) =>
+          entry.provider === "alpha" && entry.seat_id === null && entry.period_kind === "month",
+      )?.totals[0]?.used,
+    ).toBe(7);
+    expect(details.some((line) => line.includes("SEARCH j") && line.includes(name))).toBe(true);
+  });
+
   it("returns an empty list for an empty ledger", async () => {
     expect(await summary()).toEqual([]);
   });
