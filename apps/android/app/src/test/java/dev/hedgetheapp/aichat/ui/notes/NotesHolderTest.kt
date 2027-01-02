@@ -2,6 +2,10 @@ package dev.hedgetheapp.aichat.ui.notes
 
 import dev.hedgetheapp.aichat.core.model.DocumentAuthor
 import dev.hedgetheapp.aichat.core.model.NoteDocument
+import dev.hedgetheapp.aichat.core.model.NoteHistoryPage
+import dev.hedgetheapp.aichat.core.model.NoteRevisionAuthor
+import dev.hedgetheapp.aichat.core.model.NoteRevisionRow
+import dev.hedgetheapp.aichat.core.model.NoteRevisionText
 import dev.hedgetheapp.aichat.core.model.ProjectSummary
 import dev.hedgetheapp.aichat.core.network.ApiResult
 import dev.hedgetheapp.aichat.core.network.HttpKind
@@ -36,7 +40,30 @@ class NotesHolderTest {
         var created: NoteDocument? = null
         val patches = mutableListOf<Triple<String, Long, Pair<String?, String?>>>()
         var patchResult: (NoteDocument) -> ApiResult<NoteDocument> = { ApiResult.Ok(it, 200) }
+        val author = NoteRevisionAuthor("user", null, null)
+        val versions = mutableMapOf<Long, NoteRevisionText>()
+        val reads = mutableListOf<String>()
+        val restores = mutableListOf<Pair<Long, Long>>()
+        var onRestore: (String, Long, Long) -> ApiResult<NoteDocument> = { id, target, expected ->
+            val version = versions.getValue(target)
+            val next = details.getValue(id).copy(revision = expected + 1, title = version.title, content_md = version.content_md)
+            details[id] = next
+            ApiResult.Ok(next, 200)
+        }
         val io = NotesIo(
+            history = { id, _ ->
+                reads += "list"
+                val d = details.getValue(id)
+                versions[d.revision] = NoteRevisionText(d.revision, d.title, d.content_md, author, null, d.updated_at)
+                ApiResult.Ok(NoteHistoryPage(id, d.revision, versions.values.sortedByDescending { it.revision }.map {
+                    NoteRevisionRow(it.revision, it.title, 1, 0, it.author, null, it.created_at)
+                }, null), 200)
+            },
+            version = { _, rev ->
+                reads += "v$rev"
+                versions[rev]?.let { ApiResult.Ok(it, 200) } ?: ApiResult.Err(HttpKind.NOT_FOUND, 404, null)
+            },
+            restore = { id, target, expected -> restores += target to expected; onRestore(id, target, expected) },
             projects = { projects },
             listProject = { ApiResult.Ok(byProject[it] ?: emptyList(), 200) },
             listUnaffiliated = { ApiResult.Ok(unaffiliated, 200) },
@@ -64,6 +91,100 @@ class NotesHolderTest {
             if (System.currentTimeMillis() - start > timeoutMs) fail("condition not met in time")
             delay(25)
         }
+    }
+
+    @Test fun oneVersionFullOnlyAndArchivedHistoryCannotWrite() = runBlocking {
+        val fake = Fake()
+        fake.details["n"] = doc("n", content = "only").copy(doc_status = "archived")
+        val scope = CoroutineScope(coroutineContext + SupervisorJob())
+        try {
+            val holder = NotesHolder(fake.io, scope) {}
+            holder.open("n"); awaitTrue { holder.flow.value.detail != null }
+            holder.openHistory(); awaitTrue { holder.flow.value.history?.busy == false }
+            holder.selectVersion(1)
+            val only = holder.flow.value.history!!
+            assertEquals("only", only.fullVersion?.content_md)
+            assertNull(only.before)
+            assertFalse(only.canRestore(holder.flow.value.detail))
+            holder.leaveHistory(); holder.leaveHistory()
+            fake.details["n"] = fake.details.getValue("n").copy(revision = 2, content_md = "new")
+            holder.openHistory(); awaitTrue { holder.flow.value.history?.busy == false }
+            holder.selectVersion(1); awaitTrue { holder.flow.value.history?.before != null }
+            holder.restoreVersion(1, 2)
+            assertTrue(fake.restores.isEmpty())
+            assertFalse(holder.flow.value.history!!.canRestore(holder.flow.value.detail))
+        } finally { scope.cancel() }
+    }
+
+    @Test fun historyFlushRequiresConfirmedSaveAndDoesNotDiscardText() = runBlocking {
+        val fake = Fake()
+        fake.details["n"] = doc("n", content = "first")
+        val scope = CoroutineScope(coroutineContext + SupervisorJob())
+        try {
+            val holder = NotesHolder(fake.io, scope) {}
+            holder.open("n"); awaitTrue { holder.flow.value.detail != null }
+            fake.patchResult = { ApiResult.Err(HttpKind.CONFLICT, 409, null) }
+            holder.editContent("local"); holder.openHistory()
+            awaitTrue { holder.flow.value.saveState == NoteSaveState.Failed }
+            assertEquals("local", holder.flow.value.content)
+            assertNull(holder.flow.value.history)
+            assertTrue(fake.reads.isEmpty())
+            fake.patchResult = { fake.details["n"] = it; ApiResult.Ok(it, 200) }
+            holder.retrySave(); awaitTrue { holder.flow.value.saveState == NoteSaveState.Saved }
+            holder.editContent("confirmed"); holder.openHistory()
+            awaitTrue { holder.flow.value.history?.busy == false }
+            assertEquals("confirmed", holder.flow.value.history!!.current!!.content_md)
+            assertEquals(listOf("list", "v3"), fake.reads)
+        } finally { scope.cancel() }
+    }
+
+    @Test fun currentVsPreviousAnd409ReloadWithoutReposting() = runBlocking {
+        val fake = Fake()
+        fake.details["n"] = doc("n", content = "head", revision = 2)
+        fake.versions[1L] = NoteRevisionText(1, "past", "earlier", fake.author, null, "2026-01-01T00:00:00Z")
+        val scope = CoroutineScope(coroutineContext + SupervisorJob())
+        try {
+            val holder = NotesHolder(fake.io, scope) {}
+            holder.open("n"); awaitTrue { holder.flow.value.detail != null }
+            holder.openHistory(); awaitTrue { holder.flow.value.history?.busy == false }
+            holder.selectVersion(2); awaitTrue { holder.flow.value.history?.before != null }
+            val current = holder.flow.value.history!!
+            assertEquals(1L, current.before?.revision)
+            assertEquals("head", current.fullVersion?.content_md)
+            assertFalse(current.canRestore(holder.flow.value.detail))
+            holder.leaveHistory(); holder.selectVersion(1); awaitTrue { holder.flow.value.history?.before != null }
+            assertTrue(holder.flow.value.history!!.canRestore(holder.flow.value.detail))
+            val success = fake.onRestore
+            fake.onRestore = { id, _, _ ->
+                fake.details[id] = fake.details.getValue(id).copy(revision = 3, content_md = "remote")
+                ApiResult.Err(HttpKind.CONFLICT, 409, null)
+            }
+            holder.restoreVersion(1, 2); awaitTrue { holder.flow.value.history?.banner != null }
+            assertEquals("他の更新があったため最新を読み込みました", holder.flow.value.history?.banner)
+            assertEquals("remote", holder.flow.value.content)
+            assertEquals(listOf("list", "v3"), fake.reads.takeLast(2))
+            assertEquals(listOf(1L to 2L), fake.restores)
+            fake.onRestore = success
+            holder.selectVersion(1); awaitTrue { holder.flow.value.history?.before != null }
+            holder.restoreVersion(1, 2)
+            assertEquals(1, fake.restores.size)
+            holder.restoreVersion(1, 3); awaitTrue { holder.flow.value.history == null }
+            assertEquals(4L, holder.flow.value.detail?.revision)
+            assertEquals("earlier", holder.flow.value.content)
+            assertEquals("past", holder.flow.value.title)
+            assertEquals(listOf(1L to 2L, 1L to 3L), fake.restores)
+        } finally { scope.cancel() }
+    }
+
+    @Test fun historyDiffIsLosslessAndFoldsOnlyLongUnchangedRuns() {
+        val before = (1..6).joinToString("\n") + "\nold\n\nx"
+        val after = (1..6).joinToString("\n") + "\nnew\n\nx"
+        val groups = historyRuns(before, after)
+        assertEquals(6, groups.single { it.collapsible }.lines.size)
+        val all = groups.flatMap { it.lines }
+        assertEquals(before, all.filter { it.prefix != '+' }.joinToString("\n") { it.text })
+        assertEquals(after, all.filter { it.prefix != '-' }.joinToString("\n") { it.text })
+        assertFalse(historyRuns("1\n2\n3\n4\n5", "1\n2\n3\n4\n5").any { it.collapsible })
     }
 
     @Test fun refreshMergesSortsFavoritesFirst() = runBlocking {

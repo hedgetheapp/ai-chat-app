@@ -1,5 +1,5 @@
 import { Link, useNavigate, useParams, useSearch } from "@tanstack/react-router";
-import { ChevronRight, List, Sparkles } from "lucide-react";
+import { ChevronRight, History, List, Sparkles } from "lucide-react";
 import {
   type MouseEvent,
   type ReactNode,
@@ -18,6 +18,7 @@ import { useWindows, type WindowContentProps } from "../windows";
 import { Actions, Dialog } from "./document-actions";
 import { CreateForm, useDocumentLeave } from "./document-create-form";
 import { Editor, type Position } from "./document-editor";
+import { DocumentHistoryModal } from "./document-history-modal";
 import { DocumentMarkdown as Markdown } from "./document-markdown";
 import {
   authorText,
@@ -420,6 +421,7 @@ function DetailView({
     if (sessionKey !== undefined) scopedSessions.set(sessionKey, next);
     return next;
   });
+  const [history, setHistory] = useState(false);
   const [editOpen, setEditOpen] = useState(true);
   const metaHeld = useRef(false);
   const [metadataHeld, setMetadataHeld] = useState(false);
@@ -1119,6 +1121,33 @@ function DetailView({
     ) : (
       <h1 title={doc.title}>{doc.title}</h1>
     );
+  const historyVisible =
+    history && !data.error && (!scopedEditor || (panelReadOK && (!central || centralCanDisplay)));
+  const historyButton = (
+    <button
+      type="button"
+      aria-label="変更履歴"
+      title="変更履歴"
+      className="s18-note-nav-icon"
+      style={{ color: "#1a73e8", order: 10 }}
+      disabled={
+        busy ||
+        metadataHeld ||
+        composing ||
+        !!data.error ||
+        data.loading ||
+        !!conflict ||
+        !!(savedDraft && archived)
+      }
+      onClick={async () => {
+        if (lock.current || metaHeld.current || inComposition.current || transfer.current) return;
+        if (session.draft && !(await save())) return;
+        if (live.current && !session.draft && !transfer.current) setHistory(true);
+      }}
+    >
+      <History size={17} aria-hidden="true" />
+    </button>
+  );
   const saveStatus =
     draft?.state === "unknown"
       ? "保存結果未確認"
@@ -1242,10 +1271,56 @@ function DetailView({
           )}
 
           {headingTitle}
-          <div className="s18-note-toggles" ref={setActionSlot} />
+          <div className="s18-note-toggles" ref={setActionSlot}>
+            {historyButton}
+          </div>
         </header>
       )}
-      {!noteChrome && <div className="s18-note-toggles" ref={setActionSlot} />}
+      {!noteChrome && (
+        <div className="s18-note-toggles" ref={setActionSlot}>
+          {historyButton}
+        </div>
+      )}
+      {historyVisible && (
+        <DocumentHistoryModal
+          id={id}
+          readOnly={!!readOnly}
+          close={() => {
+            setHistory(false);
+            void data.refresh();
+          }}
+          canWrite={() =>
+            !readOnly &&
+            !session.draft &&
+            !lock.current &&
+            !metaHeld.current &&
+            (!scopedEditor || panelCurrent.current)
+          }
+          accept={(next) => {
+            if (
+              !live.current ||
+              session.draft ||
+              next.id !== id ||
+              next.project_id !== doc.project_id ||
+              next.revision < (confirmed.current?.revision ?? doc.revision) ||
+              (bound &&
+                (boundProject === undefined ||
+                  !isMovableNote(next, { id, project: boundProject }))) ||
+              (scopedEditor && (!panelReadOK || (central && !centralCurrent.current)))
+            )
+              return false;
+            confirmed.current = next;
+            data.adopt(next);
+            return true;
+          }}
+          restored={() => {
+            setHistory(false);
+            M("新しい版として復元しました");
+            window.dispatchEvent(new CustomEvent("notes:document-updated", { detail: { id } }));
+          }}
+        />
+      )}
+
       {!scopedEditor && (
         <nav>
           {(!noteChrome || panelList) && <Back project={doc.project_id} content={content} />}{" "}

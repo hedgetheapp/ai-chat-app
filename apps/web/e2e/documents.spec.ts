@@ -10,6 +10,7 @@ const make = (id: string, x: Partial<Detail> = {}): Detail => ({
   content_md: "最初の段落\n\n次の段落",
   revision: 1,
   is_pinned_context: 0,
+  is_favorite: 0,
   base_document_id: null,
   base_document_revision: null,
   base_document: null,
@@ -251,6 +252,161 @@ function deferred() {
   return { promise, resolve };
 }
 const body = (p: Page) => p.getByRole("textbox", { name: "本文" });
+
+// Keep the existing proposal-approval routes in mock() independent from /revisions.
+async function noteHistoryFixture(page: Page, archives = false, single = false) {
+  const shared = Array.from({ length: 6 }, (_, i) => `行${i + 1}`).join("\n");
+  const first = make("history-note", {
+    is_favorite: 0,
+    content_md: `${shared}\n前`,
+    title: "旧題",
+  });
+  const second = single
+    ? first
+    : { ...first, revision: 2, content_md: `${shared}\n後`, title: "現題" };
+  const a = await mock(page, [{ ...second, doc_status: archives ? "archived" : "draft" }]);
+  const versions = new Map<number, Detail>([[1, first]]);
+  const traffic: string[] = [];
+  const posts: unknown[] = [];
+  let concurrent = false;
+  const current = () => a.docs.get(first.id) as Detail;
+  await page.route(/\/api\/v1\/documents\/history-note\/revisions(?:\/|\?|$)/, async (r) => {
+    const path = new URL(r.request().url()).pathname.split("/revisions")[1];
+    const head = current();
+    versions.set(head.revision, head);
+    traffic.push(path || "list");
+    const meta = (v: Detail) => ({
+      revision: v.revision,
+      title: v.title,
+      author: { type: "user", member_id: null, display_name: "編集者" },
+      restored_from_revision: null,
+      created_at: v.updated_at,
+    });
+    if (!path)
+      return r.fulfill({
+        json: {
+          document_id: head.id,
+          current_revision: head.revision,
+          next_before_revision: null,
+          revisions: [...versions.values()]
+            .sort((x, y) => y.revision - x.revision)
+            .map((v) => ({ ...meta(v), added_lines: 1, removed_lines: 1 })),
+        },
+      });
+    const rev = Number(path.split("/")[1]);
+    const v = versions.get(rev);
+    if (!v) return r.fulfill({ status: 404, json: { error: "not_found" } });
+    if (r.request().method() === "GET")
+      return r.fulfill({ json: { ...meta(v), content_md: v.content_md } });
+    const payload = r.request().postDataJSON();
+    posts.push(payload);
+    if (concurrent) {
+      concurrent = false;
+      a.docs.set(head.id, { ...head, revision: head.revision + 1, content_md: "別の更新" });
+      return r.fulfill({
+        status: 409,
+        json: { error: "revision_conflict", current_revision: head.revision + 1 },
+      });
+    }
+    if (path !== `/${rev}/restore` || payload.expected_revision !== head.revision || archives)
+      return r.fulfill({ status: 409, json: { error: "revision_conflict" } });
+    const next = { ...head, revision: head.revision + 1, title: v.title, content_md: v.content_md };
+    a.docs.set(head.id, next);
+    return r.fulfill({ json: next });
+  });
+  await goto(page, first.id);
+  return {
+    first,
+    a,
+    posts,
+    traffic,
+    race: () => {
+      concurrent = true;
+    },
+    current,
+  };
+}
+test.describe("ノート変更履歴", () => {
+  const history = (p: Page) => p.getByRole("dialog", { name: "変更履歴" });
+  const open = (p: Page) => p.getByRole("button", { name: "変更履歴", exact: true }).click();
+  test("最新版・旧版比較、展開、確認キャンセルと新しい版として復元", async ({ page }) => {
+    const f = await noteHistoryFixture(page);
+    await open(page);
+    const modal = history(page);
+    await expect(modal.getByText("v1 → v2（現在）の差分")).toBeVisible();
+    await expect(modal.getByRole("button", { name: /へ復元/ })).toHaveCount(0);
+    await modal.getByText("⋯ 6 行を省略").click();
+    await expect(modal.getByText("行1", { exact: true })).toBeVisible();
+    await modal.getByRole("button", { name: "v1", exact: true }).click();
+    await modal.getByRole("button", { name: "全文", exact: true }).click();
+    await expect(modal.locator("pre")).toHaveText(f.first.content_md);
+    const restore = modal.getByRole("button", { name: "v1 へ復元" });
+    page.once("dialog", (d) => d.dismiss());
+    await restore.click();
+    expect(f.posts).toEqual([]);
+    page.once("dialog", async (d) => {
+      expect(d.message()).toBe("v1 の内容で新しい版（v3）を作成して復元しますか？");
+      await d.accept();
+    });
+    await restore.click();
+    await expect(modal).toHaveCount(0);
+    await expect(body(page)).toHaveValue(f.first.content_md);
+    expect(f.current().revision).toBe(3);
+    expect(f.posts).toEqual([{ expected_revision: 2 }]);
+    expect(f.a.writes).toHaveLength(0);
+  });
+  test("409 は自動再送せず、一覧と最新本文を取得してから通知する", async ({ page }) => {
+    const f = await noteHistoryFixture(page);
+    await open(page);
+    const modal = history(page);
+    await modal.getByRole("button", { name: "v1", exact: true }).click();
+    f.race();
+    page.once("dialog", (d) => d.accept());
+    await modal.getByRole("button", { name: "v1 へ復元" }).click();
+    await expect(modal.getByText("他の更新があったため最新を読み込みました")).toBeVisible();
+    await expect(modal.getByText("v2 → v3（現在）の差分")).toBeVisible();
+    expect(f.traffic.filter((s) => s === "list")).toHaveLength(2);
+    expect(f.traffic).toContain("/3");
+    expect(f.posts).toEqual([{ expected_revision: 2 }]);
+    await page.keyboard.press("Escape");
+    await expect(body(page)).toHaveValue("別の更新");
+  });
+  test("1版では全文のみ、編集中は保存成功後に履歴を開く", async ({ page }) => {
+    const f = await noteHistoryFixture(page, false, true);
+    await open(page);
+    const modal = history(page);
+    await expect(modal.locator("pre")).toHaveText(f.first.content_md);
+    await expect(modal.getByRole("button", { name: "差分" })).toBeDisabled();
+    await expect(modal.getByRole("button", { name: /へ復元/ })).toHaveCount(0);
+    await modal.getByRole("button", { name: "閉じる" }).click();
+    await body(page).fill("保存待ちの本文");
+    await open(page);
+    await expect(modal.getByText("v1 → v2（現在）の差分")).toBeVisible();
+    expect(f.a.writes).toHaveLength(1);
+    await modal.getByRole("button", { name: "全文" }).click();
+    await expect(modal.locator("pre")).toHaveText("保存待ちの本文");
+  });
+  test("アーカイブ済みの旧版は閲覧のみ", async ({ page }) => {
+    const f = await noteHistoryFixture(page, true);
+    await open(page);
+    const modal = history(page);
+    await modal.getByRole("button", { name: "v1", exact: true }).click();
+    await expect(modal.getByRole("button", { name: "v1 へ復元" })).toBeDisabled();
+    await expect(modal.getByText("v1 → v2（現在）の差分")).toBeVisible();
+    expect(f.posts).toEqual([]);
+  });
+  test("フラッシュ失敗では原稿を保持し、履歴を取得しない", async ({ page }) => {
+    const f = await noteHistoryFixture(page, false, true);
+    f.a.fault.code = "revision_conflict";
+    await body(page).fill("原稿を保持");
+    await open(page);
+    await expect(body(page)).toHaveValue("原稿を保持");
+    await expect(history(page)).toHaveCount(0);
+    await expect.poll(() => f.a.writes.length).toBe(1);
+    expect(f.traffic).toEqual([]);
+  });
+});
+
 for (const [label, width, height] of [
   ["PC", 1280, 900],
   ["Android幅", 390, 844],
@@ -276,7 +432,7 @@ for (const [label, width, height] of [
         ...x,
       });
     for (const side of ["task", "note"] as const) {
-      test("FIX1 M1 current status, cancel, accept / " + side, async ({ page }) => {
+      test(`FIX1 M1 current status, cancel, accept / ${side}`, async ({ page }) => {
         const a = await mock(page, [make("linked")]);
         a.taskLinks.add("linked");
         if (side === "task") {
@@ -306,7 +462,7 @@ for (const [label, width, height] of [
           { path: "tasks/t/document-links/linked", body: { expected_revision: 1 } },
         ]);
       });
-      test("FIX1 M1 unreadable preflight then active unlink / " + side, async ({ page }) => {
+      test(`FIX1 M1 unreadable preflight then active unlink / ${side}`, async ({ page }) => {
         const a = await mock(page, [make("linked")]);
         a.taskLinks.add("linked");
         if (side === "task") {

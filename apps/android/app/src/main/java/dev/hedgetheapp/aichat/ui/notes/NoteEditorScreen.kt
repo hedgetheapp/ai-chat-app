@@ -59,7 +59,17 @@ internal fun NoteEditorScreen(
     holder: NotesHolder,
     onBack: () -> Unit
 ) {
-    BackHandler { onBack() }
+    val tier = if (state.history == null) 0 else if (state.history.selected == null) 1 else 2
+    BackHandler { if (tier == 0) onBack() else holder.leaveHistory() }
+    HistorySlide(tier) { layer ->
+        if (layer == 0) NoteEditorBody(state, holder, onBack)
+        else state.history?.let { NoteHistoryScreen(state, it, holder, layer == 2) }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun NoteEditorBody(state: NotesState, holder: NotesHolder, onBack: () -> Unit) {
 
     val detail = state.detail
     val detailError = state.detailError
@@ -108,10 +118,10 @@ internal fun NoteEditorScreen(
         return
     }
 
-    var contentField by remember(state.openId) {
+    var contentField by remember(state.openId, state.editorEpoch) {
         mutableStateOf(TextFieldValue(state.content, TextRange(state.content.length)))
     }
-    var titleField by remember(state.openId) {
+    var titleField by remember(state.openId, state.editorEpoch) {
         mutableStateOf(state.title)
     }
 
@@ -170,9 +180,14 @@ internal fun NoteEditorScreen(
                     color = tint
                 )
             }
+            IconButton(onClick = { keyboard?.hide(); holder.openHistory() },
+                enabled = state.saveState == NoteSaveState.Saved) {
+                Icon(NoteHistoryIcon, "変更履歴", tint = ChatColor.Accent)
+            }
         }
 
         BasicTextField(
+            readOnly = detail.doc_status == "archived",
             value = titleField,
             onValueChange = {
                 titleField = it
@@ -249,6 +264,7 @@ internal fun NoteEditorScreen(
                     }
 
                     BasicTextField(
+                        readOnly = detail.doc_status == "archived",
                         value = contentField,
                         onValueChange = {
                             contentField = it
@@ -276,7 +292,7 @@ internal fun NoteEditorScreen(
             }
         }
 
-        if (imeVisible) {
+        if (imeVisible && detail.doc_status != "archived") {
             Row(
                 Modifier
                     .fillMaxWidth()

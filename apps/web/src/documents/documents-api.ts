@@ -110,6 +110,9 @@ export function validPending(value: unknown, base: string): value is PendingRevi
 }
 export async function detail(key: string, signal?: AbortSignal) {
   const { document: d } = await request(docPath(key), signal);
+  return decodeDetail(key, d);
+}
+function decodeDetail(key: string, d: unknown) {
   if (
     !row(d) ||
     d.id !== key ||
@@ -363,6 +366,101 @@ export async function createLinkedNote(taskId: string, payload: CreateLinkedRequ
     return invalid();
   return { ...linkResult(x, taskId), document: x.document };
 }
+
+type RevisionAuthor = Pick<Doc["author"], "type" | "member_id" | "display_name">;
+type RevisionMeta = {
+  revision: number;
+  title: string;
+  author: RevisionAuthor;
+  restored_from_revision: number | null;
+  created_at: string;
+};
+export type RevisionItem = RevisionMeta & { added_lines: number; removed_lines: number };
+export type RevisionText = RevisionMeta & { content_md: string };
+export type RevisionPage = {
+  document_id: string;
+  current_revision: number;
+  revisions: RevisionItem[];
+  next_before_revision: number | null;
+};
+const revisionMeta = (v: unknown): v is RevisionMeta =>
+  object(v) &&
+  positive(v.revision) &&
+  typeof v.title === "string" &&
+  object(v.author) &&
+  (v.author.type === "user" || v.author.type === "ai_member") &&
+  nullable(v.author.display_name) &&
+  nullable(v.author.member_id) &&
+  (v.restored_from_revision === null || positive(v.restored_from_revision)) &&
+  nonempty(v.created_at);
+const count = (v: unknown) => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
+const revisionItem = (v: unknown): v is RevisionItem =>
+  object(v) && count(v.added_lines) && count(v.removed_lines) && revisionMeta(v);
+const revisionBody = (v: unknown): v is RevisionText =>
+  object(v) && typeof v.content_md === "string" && revisionMeta(v);
+const historyPath = (key: string) => `${docPath(key)}/revisions`;
+export async function historyPage(
+  key: string,
+  before?: number,
+  signal?: AbortSignal,
+): Promise<RevisionPage> {
+  const x = await request(
+    `${historyPath(key)}${before ? `?before_revision=${before}` : ""}`,
+    signal,
+  );
+  const rows = x.revisions;
+  if (
+    x.document_id !== key ||
+    !positive(x.current_revision) ||
+    !Array.isArray(rows) ||
+    !rows.every(revisionItem)
+  )
+    return invalid();
+  const first = rows[0];
+  const last = rows.at(-1);
+  const cursor = x.next_before_revision;
+  if (
+    !first ||
+    !last ||
+    (before ? first.revision >= before : first.revision !== x.current_revision) ||
+    rows.some((r, i) => i > 0 && (rows[i - 1]?.revision ?? 0) <= r.revision) ||
+    !(
+      cursor === null ||
+      (positive(cursor) && cursor <= last.revision && (!before || cursor < before))
+    )
+  )
+    return invalid();
+  return {
+    document_id: key,
+    current_revision: x.current_revision,
+    revisions: rows,
+    next_before_revision: cursor,
+  };
+}
+export async function revisionText(
+  key: string,
+  rev: number,
+  signal?: AbortSignal,
+): Promise<RevisionText> {
+  const x = await request(`${historyPath(key)}/${rev}`, signal);
+  if (!revisionBody(x) || x.revision !== rev) return invalid();
+  return { ...x, content_md: x.content_md };
+}
+export async function restoreRevision(key: string, revision: RevisionText, expected: number) {
+  if (revision.revision >= expected) return invalid();
+  const x = await request(`${historyPath(key)}/${revision.revision}/restore`, undefined, "POST", {
+    expected_revision: expected,
+  });
+  const d = decodeDetail(key, x.document ?? x);
+  if (
+    d.revision !== expected + 1 ||
+    d.title !== revision.title ||
+    d.content_md !== revision.content_md
+  )
+    return invalid();
+  return d;
+}
+
 export type Comparison = { proposal: Doc; base: Doc };
 export async function comparison(key: string, signal?: AbortSignal): Promise<Comparison> {
   const x = await request(`${docPath(key)}/revision-comparison`, signal);
