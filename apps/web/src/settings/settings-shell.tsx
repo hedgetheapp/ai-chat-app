@@ -5,10 +5,20 @@ import {
   useRouter,
   useRouterState,
 } from "@tanstack/react-router";
-import { Activity, CircleUserRound, ContactRound, PlugZap, Send, Users } from "lucide-react";
+import {
+  Activity,
+  Bell,
+  CircleUserRound,
+  ContactRound,
+  PlugZap,
+  Send,
+  Users,
+  X,
+} from "lucide-react";
 import { type ReactNode, useLayoutEffect, useRef, useSyncExternalStore } from "react";
 import { useOutboxPendingCount } from "../frame";
 import { cn } from "../lib/utils";
+import "./settings.css";
 
 /** 設定のトップ（カテゴリ一覧）を表すパス。狭い画面ではこのパスのときだけ一覧を出す。 */
 const SETTINGS_INDEX_PATH = "/settings";
@@ -24,6 +34,7 @@ const SETTINGS_CATEGORIES = [
   { to: "/settings/members", label: "メンバー", Icon: Users },
   { to: "/settings/roles", label: "役割", Icon: ContactRound },
   { to: "/settings/providers", label: "AI接続", Icon: PlugZap },
+  { to: "/settings/notifications", label: "通知", Icon: Bell },
   { to: "/outbox", label: "送信箱", Icon: Send },
   { to: "/settings/account", label: "アカウント", Icon: CircleUserRound },
   { to: "/settings/account", label: "稼働情報", Icon: Activity, hash: "account-system" },
@@ -254,10 +265,23 @@ function isSecretField(source: HTMLInputElement | HTMLTextAreaElement) {
   );
 }
 
-function copyPaneVisual(source: Node, doc: Document, scroll: PaneSnapshot["scroll"]): Node | null {
+function copyPaneVisual(
+  source: Node,
+  doc: Document,
+  scroll: PaneSnapshot["scroll"],
+  chatBackdrop = false,
+): Node | null {
   if (source.nodeType === 3) return doc.createTextNode(source.textContent ?? "");
   if (!(source instanceof Element)) return null;
   const tag = source.localName;
+  if (chatBackdrop) {
+    // Exclude draft/secret controls and unpainted conversation history.
+    if (source.matches("form, input, textarea, select, [contenteditable], img, canvas, dialog"))
+      return null;
+    const box = source.getBoundingClientRect();
+    if (box.height && (box.bottom < 0 || box.top > (doc.defaultView?.innerHeight ?? 0)))
+      return null;
+  }
   // コピー元がすでに隠しているサブツリーや、別レイヤーを開く中身は複製しない。
   if (
     source.hasAttribute("hidden") ||
@@ -338,7 +362,7 @@ function copyPaneVisual(source: Node, doc: Document, scroll: PaneSnapshot["scrol
     copy.value = isSecretField(source) ? (source.value ? "••••••••" : "") : source.value;
   } else {
     for (const child of Array.from(source.childNodes)) {
-      const visual = copyPaneVisual(child, doc, scroll);
+      const visual = copyPaneVisual(child, doc, scroll, chatBackdrop);
       if (visual) copy.appendChild(visual);
     }
   }
@@ -536,6 +560,30 @@ const activePane = "visible opacity-100";
 const inactivePane =
   "pointer-events-none invisible absolute inset-0 overflow-clip opacity-0 min-[960px]:pointer-events-auto min-[960px]:visible min-[960px]:static min-[960px]:overflow-visible min-[960px]:opacity-100";
 
+// A presentation-only copy lives for one visit. No handlers, active forms,
+// durable storage or additional chat fetches are attached to the backdrop.
+const origins = new WeakMap<object, { href: string; visual: Node | null }>();
+const inSettings = (path: string) => /^\/settings(?:\/|$)/.test(path);
+export function rememberSettingsOrigin(
+  router: object,
+  from: ParsedLocation | undefined,
+  to: ParsedLocation,
+) {
+  if (!inSettings(to.pathname)) {
+    origins.delete(router);
+    return;
+  }
+  if (!from || inSettings(from.pathname)) return;
+  origins.delete(router);
+  if (from.pathname !== "/" && !/^\/projects\/[^/]+$/.test(from.pathname)) return;
+  let visual: Node | null = null;
+  if (typeof document !== "undefined" && desktopQuery()?.matches) {
+    const main = document.querySelector("main");
+    if (main) visual = copyPaneVisual(main, document, [], true);
+  }
+  origins.set(router, { href: from.href, visual });
+}
+
 export function SettingsShell({
   children,
   testId,
@@ -549,65 +597,118 @@ export function SettingsShell({
   });
   const desktop = useSyncExternalStore(subscribeDesktop, readDesktop, readDesktopServer);
   const { groupRef, exitHostRef } = usePaneGroup(isDetailActive, standalone);
+  const router = useRouter();
+  const dialog = useRef<HTMLDialogElement>(null);
+  const backdrop = useRef<HTMLDivElement>(null);
+  const origin = origins.get(router);
+  useLayoutEffect(() => {
+    const el = dialog.current;
+    if (!el) return;
+    if (desktop && el.showModal) el.showModal();
+    else el.setAttribute("open", "");
+    const parent = backdrop.current;
+    if (desktop && origin?.visual && parent) parent.replaceChildren(origin.visual);
+    return () => {
+      if (el.open && typeof el.close === "function") el.close();
+      else el.removeAttribute("open");
+      parent?.replaceChildren();
+    };
+  }, [desktop, origin]);
+  function closeSettings() {
+    void router.navigate({ href: origin?.href ?? "/", replace: true });
+  }
   const listInert = !desktop && isDetailActive;
   const detailInert = !desktop && !isDetailActive;
   const duration = isDetailActive ? "duration-[180ms]" : "duration-[140ms]";
 
   return (
-    <div
-      data-testid={testId ?? "settings-shell"}
-      className="mx-auto w-full max-w-[var(--settings-content-max-width)]"
-    >
-      {!standalone && (
-        <header className="mb-6 border-b border-border pb-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <h2 className="hidden text-lg font-semibold text-foreground min-[960px]:block">設定</h2>
-            {headerAction}
-          </div>
-        </header>
+    <>
+      {desktop && (
+        <div aria-hidden="true" inert ref={backdrop} className="settings-backdrop-chat" />
       )}
-      {standalone ? (
-        <div>{children}</div>
-      ) : (
+      <dialog
+        ref={dialog}
+        aria-label={desktop ? "設定" : undefined}
+        role={desktop ? undefined : "presentation"}
+        className="settings-window"
+        onCancel={(event) => {
+          if (event.target !== event.currentTarget) return;
+          event.preventDefault();
+          if (
+            desktop &&
+            !dialog.current?.querySelector('[role="dialog"][aria-modal="true"], dialog[open]')
+          )
+            closeSettings();
+        }}
+      >
+        {desktop && (
+          <button
+            className="settings-dismiss"
+            type="button"
+            aria-label="設定を閉じる"
+            onClick={closeSettings}
+          >
+            <X size={18} />
+          </button>
+        )}
         <div
-          ref={groupRef}
-          className="relative min-[960px]:static min-[960px]:grid min-[960px]:grid-cols-[minmax(180px,240px)_minmax(0,1fr)] min-[960px]:items-start min-[960px]:gap-6"
+          data-testid={testId ?? "settings-shell"}
+          className="mx-auto w-full max-w-[var(--settings-content-max-width)]"
         >
-          <div
-            data-testid="settings-category-list"
-            data-settings-active={!isDetailActive}
-            aria-hidden={listInert || undefined}
-            ref={(node) => {
-              node?.toggleAttribute("inert", listInert);
-            }}
-            className={cn(paneTransition, duration, isDetailActive ? inactivePane : activePane)}
-          >
-            <SettingsTabs />
-          </div>
-          <div
-            data-testid="settings-detail"
-            data-settings-active={isDetailActive}
-            aria-hidden={detailInert || undefined}
-            ref={(node) => {
-              node?.toggleAttribute("inert", detailInert);
-            }}
-            className={cn(
-              "min-w-0",
-              paneTransition,
-              duration,
-              isDetailActive ? activePane : inactivePane,
-            )}
-          >
-            {children}
-          </div>
-          <div
-            ref={exitHostRef}
-            aria-hidden="true"
-            inert
-            className="pointer-events-none contents"
-          />
+          {!standalone && (
+            <header className="mb-6 border-b border-border pb-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h2 className="hidden text-lg font-semibold text-foreground min-[960px]:block">
+                  設定
+                </h2>
+                {headerAction}
+              </div>
+            </header>
+          )}
+          {standalone ? (
+            <div>{children}</div>
+          ) : (
+            <div
+              ref={groupRef}
+              className="relative min-[960px]:static min-[960px]:grid min-[960px]:grid-cols-[minmax(180px,240px)_minmax(0,1fr)] min-[960px]:items-start min-[960px]:gap-6"
+            >
+              <div
+                data-testid="settings-category-list"
+                data-settings-active={!isDetailActive}
+                aria-hidden={listInert || undefined}
+                ref={(node) => {
+                  node?.toggleAttribute("inert", listInert);
+                }}
+                className={cn(paneTransition, duration, isDetailActive ? inactivePane : activePane)}
+              >
+                <SettingsTabs />
+              </div>
+              <div
+                data-testid="settings-detail"
+                data-settings-active={isDetailActive}
+                aria-hidden={detailInert || undefined}
+                ref={(node) => {
+                  node?.toggleAttribute("inert", detailInert);
+                }}
+                className={cn(
+                  "min-w-0",
+                  paneTransition,
+                  duration,
+                  isDetailActive ? activePane : inactivePane,
+                )}
+              >
+                {children}
+              </div>
+              <div
+                ref={exitHostRef}
+                aria-hidden="true"
+                inert
+                className="pointer-events-none contents"
+              />
+            </div>
+          )}
         </div>
-      )}
-    </div>
+      </dialog>
+    </>
   );
 }
