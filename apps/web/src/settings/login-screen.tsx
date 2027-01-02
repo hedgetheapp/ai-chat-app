@@ -1,5 +1,5 @@
 import { Link, useNavigate, useSearch } from "@tanstack/react-router";
-import { type FormEvent, useEffect, useRef, useState } from "react";
+import { type FormEvent, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { StatusBanner } from "../components/anomaly";
 import { Button } from "../components/ui/button";
 import { useOutboxEngine } from "../frame";
@@ -49,6 +49,7 @@ export function LoginScreen() {
   const [passwordError, setPasswordError] = useState<string | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const [passwordFocusGeneration, setPasswordFocusGeneration] = useState<number | null>(null);
 
   // 本人認可後の有効接続数照会に失敗した状態（認証は成立済み）
   const [providersCheckFailed, setProvidersCheckFailed] = useState(false);
@@ -91,9 +92,7 @@ export function LoginScreen() {
     setFormError(presentation.message);
     if (presentation.clearPasswordAndFocus) {
       setPassword("");
-      requestAnimationFrame(() => {
-        passwordInputRef.current?.focus();
-      });
+      setPasswordFocusGeneration(generation.current);
     }
   };
 
@@ -365,6 +364,13 @@ export function LoginScreen() {
 
   // 認証成立後（行き先照会の失敗表示中）はフォームをロックする（I-4）
   const formLocked = submitting || providersCheckFailed;
+
+  // 401 を返した送信に限り、disabled の解除が DOM に反映された直後に戻す。
+  useLayoutEffect(() => {
+    if (!formLocked && passwordFocusGeneration === generation.current) {
+      passwordInputRef.current?.focus();
+    }
+  }, [formLocked, passwordFocusGeneration]);
 
   return (
     <main
