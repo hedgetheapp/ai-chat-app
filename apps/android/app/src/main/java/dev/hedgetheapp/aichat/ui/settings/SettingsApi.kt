@@ -4,6 +4,8 @@ import dev.hedgetheapp.aichat.core.network.ApiClient
 import dev.hedgetheapp.aichat.core.network.ApiResult
 import dev.hedgetheapp.aichat.core.network.HttpKind
 import java.net.URLEncoder
+import java.time.OffsetDateTime
+import java.time.format.DateTimeParseException
 import kotlin.math.floor
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
@@ -573,7 +575,180 @@ private fun roleEchoes(role: RoleDto, body: JsonObject): Boolean {
     return true
 }
 
-internal class SettingsApi(private val client: ApiClient) {
+private const val notificationsPath = "/api/v1/notifications"
+// Only explicit rejections rule out a late write. A timeout, 5xx or malformed
+// success response is inconclusive even when a subsequent GET succeeds.
+internal fun ApiResult.Err.isNotificationRejection(): Boolean = when (status) {
+    400, 401, 403, 404, 409, 422, 429 -> true
+    else -> false
+}
+
+private val hhmm = Regex("""(?:[01][0-9]|2[0-3]):[0-5][0-9]""")
+
+internal fun isQuietTime(value: String) = hhmm.matches(value)
+
+internal data class NotificationPreferencesDto(
+    val quietHoursEnabled: Boolean,
+    val quietStartHhmm: String,
+    val quietEndHhmm: String,
+    val timezone: String,
+    val notifyApprovalWaiting: Boolean,
+    val notifyCriticalError: Boolean,
+) {
+    val valid: Boolean get() = isQuietTime(quietStartHhmm) && isQuietTime(quietEndHhmm) &&
+        timezone.isNotBlank()
+}
+
+internal data class NotificationPreferencesResponseDto(
+    val preferences: NotificationPreferencesDto,
+    val userId: String,
+    val updatedAt: String,
+)
+
+internal data class PushSubscriptionDto(
+    val id: String,
+    val channel: String,
+    val deviceLabel: String?,
+    val createdAt: String,
+    val lastUsedAt: String?,
+)
+
+private fun String.isNotificationTimestamp(): Boolean = try {
+    OffsetDateTime.parse(this)
+    true
+} catch (_: DateTimeParseException) {
+    false
+}
+
+internal fun parseNotificationPreferences(raw: JsonElement): NotificationPreferencesResponseDto? {
+    val obj = raw as? JsonObject ?: return null
+    val preferences = NotificationPreferencesDto(
+        quietHoursEnabled = obj["quiet_hours_enabled"].wireBooleanLiteral() ?: return null,
+        quietStartHhmm = obj["quiet_start_hhmm"].wireString() ?: return null,
+        quietEndHhmm = obj["quiet_end_hhmm"].wireString() ?: return null,
+        timezone = obj["timezone"].wireNonEmptyString()?.trim() ?: return null,
+        notifyApprovalWaiting = obj["notify_approval_waiting"].wireBooleanLiteral() ?: return null,
+        notifyCriticalError = obj["notify_critical_error"].wireBooleanLiteral() ?: return null,
+    )
+    if (!preferences.valid) return null
+    return NotificationPreferencesResponseDto(
+        preferences = preferences,
+        userId = obj["user_id"].wireNonEmptyString() ?: return null,
+        updatedAt = obj["updated_at"].wireString()?.takeIf { it.isNotificationTimestamp() } ?: return null,
+    )
+}
+
+internal fun parseFcmSubscription(raw: JsonElement): PushSubscriptionDto? {
+    val obj = raw as? JsonObject ?: return null
+    if ("error" in obj) return null
+    val label = obj.nullableStringField("device_label", allowMissing = true)
+    val lastUsed = obj.nullableStringField("last_used_at", allowMissing = false)
+    if (!label.valid || label.value?.isBlank() == true ||
+        !lastUsed.valid || lastUsed.value?.isNotificationTimestamp() == false) return null
+    return PushSubscriptionDto(
+        id = obj["id"].wireId() ?: return null,
+        channel = obj["channel"].wireString()?.takeIf { it == "fcm" } ?: return null,
+        deviceLabel = label.value,
+        createdAt = obj["created_at"].wireString()?.takeIf { it.isNotificationTimestamp() } ?: return null,
+        lastUsedAt = lastUsed.value,
+    )
+}
+
+internal enum class TestPushStatus(val wireName: String) {
+    Sent("sent"), Failed("failed"), Noop("noop"),
+}
+
+internal data class TestPushResult(
+    val status: TestPushStatus,
+    val sent: Int,
+    val skipped: Int,
+    val failed: Int,
+)
+
+private fun parseTestPush(raw: JsonElement): TestPushResult? {
+    val obj = raw as? JsonObject ?: return null
+    if ("error" in obj) return null
+    val sent = obj["sent"].wireNonNegativeInt() ?: return null
+    val skipped = obj["skipped"].wireNonNegativeInt() ?: return null
+    val failed = obj["failed"].wireNonNegativeInt() ?: return null
+    // W1-2 gives accepted sends precedence, including for partial failures.
+    val expected = when {
+        sent > 0 -> TestPushStatus.Sent
+        failed > 0 -> TestPushStatus.Failed
+        else -> TestPushStatus.Noop
+    }
+    if (obj["status"].wireString() != expected.wireName) return null
+    return TestPushResult(expected, sent, skipped, failed)
+}
+
+// ApiClient classifies a bodyless DELETE 204 as a JSON error.
+private fun ApiResult<JsonElement>.subscriptionDeletion(): ApiResult<Unit> = when (this) {
+    is ApiResult.Err -> if (status == 204 && rawBody == "" && !cookiePersistenceFailed)
+        ApiResult.Ok(Unit, status) else this
+    is ApiResult.Ok -> ApiResult.Err(HttpKind.UNKNOWN, status, null)
+}
+
+// Keep the HTTP boundary injectable so JVM tests can inspect the actual JSON without sockets.
+internal class SettingsJsonClient(
+    val getJson: suspend (String) -> ApiResult<JsonElement>,
+    val putJson: suspend (String, JsonElement?) -> ApiResult<JsonElement>,
+    val postJson: suspend (String, JsonElement?) -> ApiResult<JsonElement>,
+    val patchJson: suspend (String, JsonElement?) -> ApiResult<JsonElement>,
+    val deleteJson: suspend (String) -> ApiResult<JsonElement>,
+)
+
+internal class SettingsApi(private val client: SettingsJsonClient) {
+    constructor(client: ApiClient) : this(SettingsJsonClient(
+        getJson = client::getJson,
+        putJson = client::putJson,
+        postJson = client::postJson,
+        patchJson = client::patchJson,
+        deleteJson = client::deleteJson,
+    ))
+
+    suspend fun notificationPreferences(): ApiResult<NotificationPreferencesResponseDto> =
+        client.getJson("$notificationsPath/preferences").decodeBody(::parseNotificationPreferences)
+
+    suspend fun putNotificationPreferences(
+        preferences: NotificationPreferencesDto,
+    ): ApiResult<NotificationPreferencesResponseDto> {
+        if (!preferences.valid) return ApiResult.Err(HttpKind.CLIENT_ERROR, -1, null)
+        val body = buildJsonObject {
+            put("quiet_hours_enabled", preferences.quietHoursEnabled)
+            put("quiet_start_hhmm", preferences.quietStartHhmm)
+            put("quiet_end_hhmm", preferences.quietEndHhmm)
+            put("timezone", preferences.timezone)
+            put("notify_approval_waiting", preferences.notifyApprovalWaiting)
+            put("notify_critical_error", preferences.notifyCriticalError)
+        }
+        return client.putJson("$notificationsPath/preferences", body).decodeBody(::parseNotificationPreferences)
+    }
+
+    suspend fun registerFcmSubscription(token: String, deviceLabel: String? = null): ApiResult<PushSubscriptionDto> {
+        if (token.isBlank() || deviceLabel?.isBlank() == true) return ApiResult.Err(HttpKind.CLIENT_ERROR, -1, null)
+        val body = buildJsonObject {
+            put("channel", "fcm")
+            put("endpoint", token.trim())
+            deviceLabel?.let { put("device_label", it.trim()) }
+        }
+        val result = client.postJson("$notificationsPath/subscriptions", body)
+        return result.decodeBody { raw ->
+            if (result is ApiResult.Ok && result.status in 200..201) parseFcmSubscription(raw) else null
+        }
+    }
+
+    suspend fun deleteSubscription(id: String): ApiResult<Unit> {
+        val segment = encodeSegment(id) ?: return ApiResult.Err(HttpKind.UNKNOWN, -1, null)
+        return client.deleteJson("$notificationsPath/subscriptions/$segment").subscriptionDeletion()
+    }
+
+    suspend fun testNotification(): ApiResult<TestPushResult> {
+        val result = client.postJson("$notificationsPath/test", buildJsonObject { })
+        return result.decodeBody { raw ->
+            if (result is ApiResult.Ok && result.status == 200) parseTestPush(raw) else null
+        }
+    }
+
     suspend fun roles(): ApiResult<List<RoleDto>> =
         client.getJson("/api/v1/roles").decodeBody(::parseRoleList)
 
