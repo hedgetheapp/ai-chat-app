@@ -36,6 +36,27 @@ data class NoteDocument(
 )
 
 @Serializable
+data class NoteRevisionAuthor(val type: String, val member_id: String?, val display_name: String?)
+
+@Serializable
+data class NoteRevisionRow(
+    val revision: Long, val title: String, val added_lines: Int, val removed_lines: Int,
+    val author: NoteRevisionAuthor, val restored_from_revision: Long?, val created_at: String,
+)
+
+@Serializable
+data class NoteRevisionText(
+    val revision: Long, val title: String, val content_md: String, val author: NoteRevisionAuthor,
+    val restored_from_revision: Long?, val created_at: String,
+)
+
+@Serializable
+data class NoteHistoryPage(
+    val document_id: String, val current_revision: Long, val revisions: List<NoteRevisionRow>,
+    val next_before_revision: Long?,
+)
+
+@Serializable
 data class NoteListResponse(
     val documents: List<NoteDocument>
 )
