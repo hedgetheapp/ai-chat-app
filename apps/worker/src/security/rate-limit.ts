@@ -45,9 +45,13 @@ export function limitSignIn(
   failures: UnauthFailureCounter,
   fallback: FixedWindowCounter,
   now: () => number,
+  scope: "sign_in" | "factory_ingest" = "sign_in",
 ): MiddlewareHandler<AppEnv> {
   return async (c, next) => {
-    const key = c.req.header("CF-Connecting-IP")?.trim() || "unknown";
+    const ip = c.req.header("CF-Connecting-IP")?.trim() || "unknown";
+    // Keep the original sign-in key. Factory traffic from the same IP has its
+    // own budget in both the Cloudflare binding and the local fallback.
+    const key = scope === "factory_ingest" ? `factory_ingest:${ip}` : ip;
     const binding = c.env.SIGNIN_RATE_LIMITER;
     let allowed: boolean;
 
@@ -61,7 +65,9 @@ export function limitSignIn(
     }
 
     if (!allowed) {
-      failures.record("sign_in_rate_limited");
+      failures.record(
+        scope === "factory_ingest" ? "factory_ingest_rate_limited" : "sign_in_rate_limited",
+      );
       return c.json({ error: "too_many_requests" }, 429);
     }
 

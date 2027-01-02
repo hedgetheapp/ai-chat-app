@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { Auth } from "../auth";
 import type { WorkerEnv } from "../env";
 import { createApp } from "../index";
+import { createUnauthFailureCounter } from "../observability/unauth-failures";
 import { newId } from "../settings/members";
 
 const path = "/api/v1/factory/board-cards";
@@ -69,19 +70,19 @@ describe("factory cards and owner decisions", () => {
   let sqlite: DatabaseSync;
   let appDb: D1Database;
   let bindings: WorkerEnv & { FACTORY_INGEST_TOKEN: string };
+  let app: ReturnType<typeof createApp>;
   const owner = newId(Date.now());
-  const app = createApp({
-    authFor: () =>
-      ({
-        api: {
-          getSession: ({ headers }: { headers: Headers }) => ({
-            response: headers.get("Cookie") === cookie ? { user: { id: "subject" } } : null,
-          }),
-        },
-      }) as unknown as Auth,
-  });
+  const authFor = () =>
+    ({
+      api: {
+        getSession: ({ headers }: { headers: Headers }) => ({
+          response: headers.get("Cookie") === cookie ? { user: { id: "subject" } } : null,
+        }),
+      },
+    }) as unknown as Auth;
 
   beforeEach(() => {
+    app = createApp({ authFor });
     sqlite = new DatabaseSync(":memory:");
     for (const name of [
       "0001_phase1_initial",
@@ -105,6 +106,10 @@ describe("factory cards and owner decisions", () => {
       PUBLIC_ORIGIN,
       RUNNER_AUTH_TOKEN,
       FACTORY_INGEST_TOKEN: token,
+      // Regression tests issue batches of validation/replay requests. Give
+      // each isolated fixture its own allowance; the limit itself is tested
+      // below with deliberately low settings.
+      SIGNIN_RATE_LIMIT_MAX: 100,
     };
   });
 
@@ -171,6 +176,88 @@ describe("factory cards and owner decisions", () => {
     expect((await submit({}, null)).status).toBe(401);
     expect((await submit({}, RUNNER_AUTH_TOKEN)).status).toBe(401);
     expect((await submit({}, token, "")).status).toBe(401);
+  });
+
+  it("records real factory auth failures, throttles the same IP, and isolates other IPs", async () => {
+    let now = 0;
+    const failures = createUnauthFailureCounter(() => now);
+    app = createApp({ authFor, failures, now: () => now });
+    const env = { ...bindings, SIGNIN_RATE_LIMIT_MAX: 2, SIGNIN_RATE_LIMIT_WINDOW_SEC: 60 };
+    const post = (ip: string, bearer?: string, configured = token, change: object = {}) =>
+      app.request(
+        PUBLIC_ORIGIN + path,
+        {
+          method: "POST",
+          headers: {
+            "CF-Connecting-IP": ip,
+            ...(bearer ? { Authorization: `Bearer ${bearer}` } : {}),
+          },
+          body: JSON.stringify({ ...sample, ...change }),
+        },
+        { ...env, FACTORY_INGEST_TOKEN: configured },
+      );
+    const a = "203.0.113.10";
+    const b = "203.0.113.11";
+    const before = snapshot();
+    expect((await post(a)).status).toBe(401);
+    expect((await post(a, RUNNER_AUTH_TOKEN)).status).toBe(401);
+    const limited = await post(a, token);
+    expect(limited.status).toBe(429);
+    expect(await limited.json()).toEqual({ error: "too_many_requests" });
+    expect(limited.headers.get("Cache-Control")).toBe("private, no-store");
+    expect(limited.headers.get("X-Frame-Options")).toBe("DENY");
+    expect(snapshot()).toEqual(before);
+    expect((await post(b, token, "")).status).toBe(401);
+    expect((await post(b, token, token, { round: undefined })).status).toBe(400);
+    expect(snapshot()).toEqual(before);
+    expect(failures.snapshot()).toEqual([
+      {
+        windowStart: 0,
+        counts: { factory_ingest_unauthorized: 3, factory_ingest_rate_limited: 1 },
+      },
+    ]);
+    // Factory has not exhausted the sign-in allowance for the same IP.
+    const signIn = await app.request(
+      `${PUBLIC_ORIGIN}/api/auth/sign-in/social`,
+      { method: "POST", headers: { Origin: PUBLIC_ORIGIN, "CF-Connecting-IP": a } },
+      env,
+    );
+    expect(signIn.status).toBe(503); // Fixture intentionally has no Google config.
+    now += 60_000;
+    const accepted = await post(a, token);
+    expect(accepted.status).toBe(201);
+    expect(snapshot().packs).toHaveLength(1);
+    expect(failures.snapshot()[0]?.counts.factory_ingest_unauthorized).toBe(3);
+  });
+
+  it("uses the production rate-limit binding with a separate factory IP key", async () => {
+    const keys: string[] = [];
+    const failures = createUnauthFailureCounter(() => 0);
+    app = createApp({ authFor, failures, now: () => 0 });
+    const before = snapshot();
+    const response = await app.request(
+      PUBLIC_ORIGIN + path,
+      {
+        method: "POST",
+        headers: { "CF-Connecting-IP": "203.0.113.12", Authorization: `Bearer ${token}` },
+        body: JSON.stringify(sample),
+      },
+      {
+        ...bindings,
+        SIGNIN_RATE_LIMITER: {
+          async limit({ key }: { key: string }) {
+            keys.push(key);
+            return { success: false };
+          },
+        },
+      },
+    );
+    expect(response.status).toBe(429);
+    expect(keys).toEqual(["factory_ingest:203.0.113.12"]);
+    expect(failures.snapshot()).toEqual([
+      { windowStart: 0, counts: { factory_ingest_rate_limited: 1 } },
+    ]);
+    expect(snapshot()).toEqual(before);
   });
 
   it("allows only the exact factory POST with its token, retaining host checks", async () => {

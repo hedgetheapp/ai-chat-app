@@ -10,6 +10,12 @@ const env = {
   RUNNER_AUTH_TOKEN_NEXT: "dummy-next-runner-token",
 } satisfies Partial<WorkerEnv>;
 
+function expectSecurityHeaders(response: Response) {
+  expect(response.headers.get("X-Content-Type-Options")).toBe("nosniff");
+  expect(response.headers.get("X-Frame-Options")).toBe("DENY");
+  expect(response.headers.get("Referrer-Policy")).toBe("no-referrer");
+}
+
 describe("worker /health", () => {
   it("returns 200 with ok json payload", async () => {
     const response = await app.request("/health");
@@ -20,11 +26,11 @@ describe("worker /health", () => {
     });
   });
 
-  it("sets X-Content-Type-Options: nosniff on API responses", async () => {
+  it("sets all common security headers on normal and error responses", async () => {
     const health = await app.request("/health");
-    expect(health.headers.get("X-Content-Type-Options")).toBe("nosniff");
+    expectSecurityHeaders(health);
     const missing = await app.request("/api/v1/no-such-route");
-    expect(missing.headers.get("X-Content-Type-Options")).toBe("nosniff");
+    expectSecurityHeaders(missing);
   });
 });
 
@@ -102,6 +108,107 @@ describe("worker request guards", () => {
     expect(handlerCalls).toBe(0);
   });
 
+  it("limits social sign-in with the existing binding, after Origin and before auth", async () => {
+    const keys: string[] = [];
+    const failures = createUnauthFailureCounter(() => 0);
+    let handlerCalls = 0;
+    const authFor = (() => ({
+      handler: async () => {
+        handlerCalls += 1;
+        return Response.json({ ok: true });
+      },
+    })) as unknown as (env: WorkerEnv) => Auth;
+    const worker = createApp({ failures, authFor, now: () => 0 });
+    const bindings = {
+      ...env,
+      GOOGLE_CLIENT_ID: "dummy-google-id",
+      GOOGLE_CLIENT_SECRET: "dummy-google-secret",
+      SIGNIN_RATE_LIMITER: {
+        async limit({ key }: { key: string }) {
+          keys.push(key);
+          return { success: false };
+        },
+      },
+    };
+    const send = (origin?: string) =>
+      worker.request(
+        `${env.PUBLIC_ORIGIN}/api/auth/sign-in/social`,
+        {
+          method: "POST",
+          headers: {
+            ...(origin ? { Origin: origin } : {}),
+            "CF-Connecting-IP": "203.0.113.8",
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ provider: "google" }),
+        },
+        bindings,
+      );
+    expect((await send()).status).toBe(403);
+    expect(keys).toEqual([]);
+    const response = await send(env.PUBLIC_ORIGIN);
+    expect(response.status).toBe(429);
+    expect(await response.json()).toEqual({ error: "too_many_requests" });
+    expectSecurityHeaders(response);
+    expect(keys).toEqual(["203.0.113.8"]);
+    expect(handlerCalls).toBe(0);
+    expect(failures.snapshot()).toEqual([
+      { windowStart: 0, counts: { origin_rejected: 1, sign_in_rate_limited: 1 } },
+    ]);
+  });
+
+  it("shares the email/social sign-in allowance per IP, not across IPs", async () => {
+    let now = 0;
+    const received: unknown[] = [];
+    const authFor = (() => ({
+      handler: async (request: Request) => {
+        received.push(await request.json());
+        return Response.json({ ok: true });
+      },
+    })) as unknown as (env: WorkerEnv) => Auth;
+    const worker = createApp({ now: () => now, authFor });
+    const bindings = {
+      ...env,
+      GOOGLE_CLIENT_ID: "dummy-google-id",
+      GOOGLE_CLIENT_SECRET: "dummy-google-secret",
+      SIGNIN_RATE_LIMIT_MAX: 1,
+      SIGNIN_RATE_LIMIT_WINDOW_SEC: 60,
+    };
+    const send = (route: string, ip: string, body: object) =>
+      worker.request(
+        `${env.PUBLIC_ORIGIN}/api/auth/sign-in/${route}`,
+        {
+          method: "POST",
+          headers: { "CF-Connecting-IP": ip, Origin: env.PUBLIC_ORIGIN },
+          body: JSON.stringify(body),
+        },
+        bindings,
+      );
+    const input = { provider: "google" };
+    expect((await send("email", "203.0.113.8", { email: "dummy@example.invalid" })).status).toBe(
+      200,
+    );
+    expect((await send("social", "203.0.113.8", input)).status).toBe(429);
+    expect((await send("social", "203.0.113.9", input)).status).toBe(200);
+    now += 60_000;
+    expect((await send("social", "203.0.113.8", input)).status).toBe(200);
+    expect(received).toEqual([
+      { email: "dummy@example.invalid" },
+      {
+        provider: "google",
+        callbackURL: `${env.PUBLIC_ORIGIN}/login?g=ok`,
+        errorCallbackURL: `${env.PUBLIC_ORIGIN}/login?g=failed`,
+        disableRedirect: true,
+      },
+      {
+        provider: "google",
+        callbackURL: `${env.PUBLIC_ORIGIN}/login?g=ok`,
+        errorCallbackURL: `${env.PUBLIC_ORIGIN}/login?g=failed`,
+        disableRedirect: true,
+      },
+    ]);
+  });
+
   it("does not expose sign-up or dispatch HEAD to Better Auth get-session", async () => {
     const signUp = await app.request(
       `${env.PUBLIC_ORIGIN}/api/auth/sign-up/email`,
@@ -166,6 +273,7 @@ describe("worker /api/v1/me", () => {
     const response = await worker.request(`${env.PUBLIC_ORIGIN}/api/v1/me`, {}, env);
 
     expect(response.status).toBe(401);
+    expectSecurityHeaders(response);
     expect(response.headers.getSetCookie()).toContain(cookie);
   });
 
@@ -182,6 +290,7 @@ describe("worker /api/v1/me", () => {
     const response = await worker.request(`${env.PUBLIC_ORIGIN}/api/v1/me`, {}, env);
 
     expect(response.status).toBe(500);
+    expectSecurityHeaders(response);
     expect(response.headers.getSetCookie()).toContain(cookie);
   });
 });

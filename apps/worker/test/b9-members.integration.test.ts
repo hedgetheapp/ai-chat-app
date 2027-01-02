@@ -414,3 +414,41 @@ test("プロンプト対応の接続に切り替えて既定プロンプトを�
     applied: true,
   });
 }, 60_000);
+
+test("image data URLs retain their validation boundary behind the JSON guard", async () => {
+  // Largest valid base64 payload under the existing 262144 character limit.
+  const atLimit = `data:image/png;base64,${"A".repeat(262120)}`;
+  const overLimit = `${atLimit}AAAA`;
+  const member = await api<{ id: string; avatar_image_data: string }>(membersPath, 201, "POST", {
+    name: "Image fixture",
+    provider_id: "muse",
+    avatar_image_data: atLimit,
+  });
+  expect(member.avatar_image_data).toBe(atLimit);
+  const memberPath = `${membersPath}/${member.id}`;
+  expect(await api(memberPath, 400, "PATCH", { avatar_image_data: overLimit })).toEqual({
+    error: "validation_error",
+    details: [{ field: "avatar_image_data", reason: "invalid_avatar_image_data" }],
+  });
+  expect(await api(memberPath, 200)).toMatchObject({ avatar_image_data: atLimit });
+  expect(await api(memberPath, 200, "PATCH", { avatar_image_data: null })).toMatchObject({
+    avatar_image_data: null,
+  });
+
+  const project = await api<{ id: string; icon_image_data: string }>(
+    "/api/v1/projects",
+    201,
+    "POST",
+    { name: "Icon fixture", icon_image_data: atLimit },
+  );
+  expect(project.icon_image_data).toBe(atLimit);
+  const projectPath = `/api/v1/projects/${project.id}`;
+  expect(await api(projectPath, 400, "PATCH", { icon_image_data: overLimit })).toEqual({
+    error: "validation_error",
+    details: [{ field: "icon_image_data", reason: "image_data_too_long" }],
+  });
+  expect(await api(projectPath, 200)).toMatchObject({ icon_image_data: atLimit });
+  expect(await api(projectPath, 200, "PATCH", { icon_image_data: null })).toMatchObject({
+    icon_image_data: null,
+  });
+}, 60_000);

@@ -135,17 +135,21 @@ describe("seat push / public Worker and real Miniflare DO alarms", () => {
   );
 
   test(
-    "01b nosniff is set on a rejected handshake but not on a successful 101",
+    "01b common security headers are set on a rejected handshake but not on a successful 101",
     () =>
       isolated(async (h) => {
         // Upgrade を要求したが認証で拒否された通常 HTTP 応答には付く。
         const denied = await h.dispatchFetch(seatUrl, { headers: { Upgrade: "websocket" } });
         expect(denied.status).toBe(401);
         expect(denied.headers.get("X-Content-Type-Options")).toBe("nosniff");
+        expect(denied.headers.get("X-Frame-Options")).toBe("DENY");
+        expect(denied.headers.get("Referrer-Policy")).toBe("no-referrer");
         // 実際に 101 へ切り替わった応答は加工しない。
         const ok = await upgrade(h);
         expect(ok.status).toBe(101);
         expect(ok.headers.get("X-Content-Type-Options")).toBeNull();
+        expect(ok.headers.get("X-Frame-Options")).toBeNull();
+        expect(ok.headers.get("Referrer-Policy")).toBeNull();
         ok.webSocket?.accept();
         ok.webSocket?.close();
       }),

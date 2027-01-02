@@ -213,6 +213,103 @@ test(
 );
 
 test(
+  "both note lists opt in at the SQL projection, preserving default body and author",
+  async () => {
+    const db = harness.appDb;
+    const content = "Synthetic long note body.\n".repeat(1800);
+    type ListItem = DocumentWithAuthor & { summary_cache?: string | null };
+    for (const { path, projectId } of [
+      { path: "/api/v1/projects/proj-2/documents", projectId: "proj-2" },
+      { path: "/api/v1/documents/unaffiliated", projectId: null },
+    ]) {
+      const { document: fresh } = await api<{ document: DocumentWithAuthor }>(
+        "/api/v1/documents",
+        201,
+        "POST",
+        {
+          operation_id: nextId(),
+          title: "Fresh fixture",
+          content_md: content,
+          project_id: projectId,
+        },
+      );
+      const { document: stale } = await api<{ document: DocumentWithAuthor }>(
+        "/api/v1/documents",
+        201,
+        "POST",
+        {
+          operation_id: nextId(),
+          title: "Stale fixture",
+          content_md: content,
+          project_id: projectId,
+        },
+      );
+      await db
+        .prepare("UPDATE documents SET summary_cache = ? WHERE id = ?")
+        .bind("Current cached summary", fresh.id)
+        .run();
+      await db
+        .prepare("UPDATE documents SET summary_cache = ? WHERE id = ?")
+        .bind("Stale summary must not be exposed", stale.id)
+        .run();
+      // The existing 0028 trigger invalidates the source hash; no recompute
+      // or body load should happen in a metadata-only query.
+      await db
+        .prepare("UPDATE documents SET content_md = ?, doc_status = 'archived' WHERE id = ?")
+        .bind(`${content}new`, stale.id)
+        .run();
+      const queries: string[] = [];
+      const traced = {
+        prepare(sql: string) {
+          if (sql.includes("FROM documents d")) queries.push(sql);
+          return db.prepare(sql);
+        },
+      } as D1Database;
+      async function list(query: string) {
+        const response = await app.request(
+          PUBLIC_ORIGIN + path + query,
+          { headers: { Cookie: cookie, Origin: PUBLIC_ORIGIN } },
+          { ...harness.env, APP_DB: traced },
+        );
+        expect(response.status).toBe(200);
+        return ((await response.json()) as { documents: ListItem[] }).documents;
+      }
+      const full = await list("?include_archived=true");
+      expectPublic(full); // Existing default still hides all storage fields.
+      expect(full.find((row) => row.id === fresh.id)?.content_md).toBe(content);
+      expect(full.find((row) => row.id === stale.id)?.content_md).toBe(`${content}new`);
+      expect(await list("?include_archived=true&include_body=true")).toEqual(full);
+      expect(await list("?include_archived=true&include_body=unexpected")).toEqual(full);
+      queries.length = 0;
+      const lightweight = await list("?include_archived=true&include_body=false");
+      expect(queries).toHaveLength(1);
+      expect(queries[0]).not.toMatch(/\bd\.(?:content_md|\*)/i);
+      expect(queries[0]).toContain("'' AS content_md");
+      expect(lightweight).toEqual(
+        full.map((document) => ({
+          ...document,
+          content_md: "",
+          summary_cache: document.id === fresh.id ? "Current cached summary" : null,
+        })),
+      );
+      expect(JSON.stringify(lightweight).length).toBeLessThan(JSON.stringify(full).length / 10);
+      expect(JSON.stringify(lightweight)).not.toContain("Stale summary must not be exposed");
+      expect(await list("?include_body=false")).toEqual(
+        lightweight.filter((document) => document.doc_status !== "archived"),
+      );
+      // Detail is not a light projection, even with the query string.
+      const detail = await api<{ document: DocumentDetail }>(
+        `/api/v1/documents/${fresh.id}?include_body=false`,
+        200,
+      );
+      expectPublic(detail);
+      expect(detail.document.content_md).toBe(content);
+    }
+  },
+  testTimeout,
+);
+
+test(
   "both comparison records and the approval response keep author but omit storage columns",
   async () => {
     const { document: base } = await api<{ document: DocumentWithAuthor }>(

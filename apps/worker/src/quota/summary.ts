@@ -52,7 +52,9 @@ const usageSql = `
            SUM(j.usage_thinking_tokens) AS thinking_tokens,
            SUM(j.usage_cached_tokens) AS cached_tokens,
            SUM(j.usage_total_tokens) AS total_tokens
-    FROM ai_jobs j CROSS JOIN periods w
+    -- Keep each time window outermost so both ended_at bounds are available
+    -- to the completed-only time-range index from migration 0041.
+    FROM periods w CROSS JOIN ai_jobs j
     WHERE j.status = 'completed' AND j.ended_at <= ?
       AND j.ended_at >= w.period_start AND j.ended_at < w.period_end
     GROUP BY j.provider_id, j.target_member_id, w.period_kind
