@@ -5,6 +5,7 @@ import { memberThemeColor } from "../components/member/member-theme-color";
 import { OngoingElapsed } from "../components/time";
 import { useOutboxEngine } from "../frame";
 import type { ConfirmedMessage } from "../lib/outbox";
+import { useSharedClock } from "../lib/shared-clock";
 import { publicMilestoneLabel } from "./api";
 import { getJobStatusPresentation } from "./labels";
 import { conversationSession } from "./sync-session";
@@ -111,11 +112,7 @@ function PublicLongProgressStrip({
   readonly progress: PublicLongProgress;
   readonly name: string;
 }) {
-  const [nowMs, setNowMs] = useState(() => Date.now());
-  useEffect(() => {
-    const timer = window.setInterval(() => setNowMs(Date.now()), 1_000);
-    return () => window.clearInterval(timer);
-  }, []);
+  const nowMs = useSharedClock();
   return (
     <section
       data-cv-running="true"

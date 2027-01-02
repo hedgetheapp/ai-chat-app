@@ -11,6 +11,7 @@ import {
 import { MemberIcon } from "../components/member/member-icon";
 import { ActualDuration, OngoingElapsed } from "../components/time";
 import type { ConfirmedMessage, ConversationDisplayRow } from "../lib/outbox";
+import { useSharedClock } from "../lib/shared-clock";
 import { fetchConversationDetail, publicMilestoneLabel, syncConversationApi } from "./api";
 import { getJobStatusPresentation } from "./labels";
 import type {
@@ -205,12 +206,7 @@ function OriginJobFact({
     (job.status === "running" || job.status === "handoff") &&
     job.ended_at === null &&
     Number.isFinite(start);
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    if (!running || stale) return;
-    const timer = window.setInterval(() => setNow(Date.now()), 1000);
-    return () => window.clearInterval(timer);
-  }, [running, stale]);
+  const now = useSharedClock(running && !stale);
   const member = members?.get(job.target_member_id ?? "");
   const clock = stale ? frozenNowMs : now;
   return (
@@ -548,13 +544,7 @@ export function LiveMembers({
   ) => void;
 }) {
   const tick = !stale && jobs.some((j) => j.status === "running" && !!j.started_at);
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    if (!tick) return;
-    setNow(Date.now());
-    const handle = window.setInterval(() => setNow(Date.now()), 1000);
-    return () => window.clearInterval(handle);
-  }, [tick]);
+  const now = useSharedClock(tick);
   if (!members.length) return null;
   return (
     <>

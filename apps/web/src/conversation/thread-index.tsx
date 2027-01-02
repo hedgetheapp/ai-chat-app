@@ -1,7 +1,8 @@
 import { useSearch } from "@tanstack/react-router";
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { MemberIcon } from "../components/member/member-icon";
 import { ContextualDateTime } from "../components/time";
+import { useSharedClock } from "../lib/shared-clock";
 import { toPlainTextExcerpt } from "./labels";
 import {
   affiliation,
@@ -30,12 +31,7 @@ export function ThreadIndex({
     [scope, setScope] = useState(() => initialScope(origin)),
     [tab, setTab] = useState<Bucket>("active");
   useIndexConsumer(visible);
-  const [now, setNow] = useState(Date.now);
-  useEffect(() => {
-    if (!visible) return;
-    const id = window.setInterval(() => setNow(Date.now()), 1000);
-    return () => window.clearInterval(id);
-  }, [visible]);
+  const now = useSharedClock(visible);
   const snapshot = c?.snapshot,
     data = snapshot?.items,
     groups = groupCards(data ?? [], scope, project);

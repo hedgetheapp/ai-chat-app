@@ -79,10 +79,18 @@ function row(x: unknown): x is Doc {
 }
 const id = encodeURIComponent;
 export const docPath = (key: string) => `documents/${id(key)}`;
-export async function listing(project: string | null, archived: boolean, signal: AbortSignal) {
+export async function listing(
+  project: string | null,
+  archived: boolean,
+  signal: AbortSignal,
+  { includeBody = true }: { includeBody?: boolean } = {},
+) {
+  const query = new URLSearchParams();
+  if (!includeBody) query.set("include_body", "false");
+  if (archived) query.set("include_archived", "true");
   const x = await request(
     (project === null ? "documents/unaffiliated" : `projects/${id(project)}/documents`) +
-      (archived ? "?include_archived=true" : ""),
+      (query.size ? `?${query}` : ""),
     signal,
   );
   if (
