@@ -669,6 +669,22 @@ describe("B6 ドキュメント領域・改訂案承認・双方向リンク・A
         expected_base_revision: 2,
         approval_message_id: "msg-approve-v2",
       });
+      const proposalBefore = await api<{ content_md: string; author: { display_name: string } }>(
+        `/api/v1/documents/${proposalV2Id}/revisions/1`,
+        200,
+      );
+      expect(proposalBefore.content_md).toBe(comparison.proposal.content_md);
+      expect(proposalBefore.author.display_name).toBe("Neon");
+      const baseHistory = await api<{ current_revision: number }>(
+        `/api/v1/documents/${baseId}/revisions`,
+        200,
+      );
+      expect(baseHistory.current_revision).toBe(3);
+      expect(
+        await api(`/api/v1/documents/${baseId}/revisions/2/restore`, 409, "POST", {
+          expected_revision: 3,
+        }),
+      ).toEqual({ error: "archived_document_readonly" });
       expect(approved.document.doc_status).toBe("canonical");
       expect(approved.document.is_pinned_context).toBe(1);
       expect(approved.document.revision).toBe(2);
@@ -2432,6 +2448,191 @@ describe("B6 ドキュメント領域・改訂案承認・双方向リンク・A
         expect(await readTaskRev(loser.task.id)).toBe(loser.task.revision);
         expect(await getTaskListVersion(db, "user", loser.date)).toBe(loser.verBefore);
       }
+    },
+    testTimeout,
+  );
+});
+
+describe("W2-N1 authenticated note history", () => {
+  async function note() {
+    const res = await api<{ document: DocumentWithAuthor }>("/api/v1/documents", 201, "POST", {
+      operation_id: nextOpId("history"),
+      title: "Memo",
+      content_md: "alpha\nbeta",
+    });
+    return { path: `/api/v1/documents/${res.document.id}`, id: res.document.id };
+  }
+  type Page = {
+    document_id: string;
+    current_revision: number;
+    next_before_revision: number | null;
+    revisions: Array<{
+      revision: number;
+      title: string;
+      added_lines: number;
+      removed_lines: number;
+      restored_from_revision: number | null;
+    }>;
+  };
+
+  test(
+    "identical full/partial autosave never adds a revision; stale no-op still conflicts",
+    async () => {
+      const { path } = await note();
+      for (const fields of [
+        { title: "Memo", content_md: "alpha\nbeta" },
+        { title: "Memo" },
+        { content_md: "alpha\nbeta" },
+      ]) {
+        const same = await api<{ document: DocumentWithAuthor }>(path, 200, "PATCH", {
+          expected_revision: 1,
+          ...fields,
+        });
+        expect(same.document.revision).toBe(1);
+      }
+      expect((await api<Page>(`${path}/revisions`, 200)).revisions).toHaveLength(1);
+      expect(await api(path, 409, "PATCH", { expected_revision: 2, title: "Memo" })).toEqual({
+        error: "revision_conflict",
+        current_revision: 1,
+      });
+    },
+    testTimeout,
+  );
+
+  test(
+    "API pages metadata only, reads full snapshots, restores non-destructively and refuses stale writes",
+    async () => {
+      const { path, id } = await note();
+      const edited = await api<{ document: DocumentWithAuthor }>(path, 200, "PATCH", {
+        expected_revision: 1,
+        title: "Next",
+        content_md: "beta\ngamma",
+      });
+      expect(edited.document.revision).toBe(2);
+      const page = await api<Page>(`${path}/revisions?limit=1`, 200);
+      expect(page).toMatchObject({
+        document_id: id,
+        current_revision: 2,
+        next_before_revision: 2,
+        revisions: [{ revision: 2, title: "Next", added_lines: 1, removed_lines: 1 }],
+      });
+      expect(page.revisions[0]).not.toHaveProperty("content_md");
+      const previous = await api<Page>(`${path}/revisions?limit=1&before_revision=2`, 200);
+      expect(previous).toMatchObject({
+        next_before_revision: null,
+        revisions: [{ revision: 1, title: "Memo", added_lines: 2, removed_lines: 0 }],
+      });
+      expect(await api(`${path}/revisions/1`, 200)).toMatchObject({
+        revision: 1,
+        content_md: "alpha\nbeta",
+        author: { type: "user" },
+      });
+      await api(`${path}/revisions/99`, 404);
+      await api(`${path}/revisions/99/restore`, 404, "POST", { expected_revision: 2 });
+      await api(`${path}/revisions/1/restore`, 400, "POST", {});
+      await api(`${path}/revisions?limit=0`, 400);
+      const restore = await api<{ document: DocumentDetail }>(
+        `${path}/revisions/1/restore`,
+        200,
+        "POST",
+        { expected_revision: 2 },
+      );
+      expect(restore.document).toMatchObject({
+        id,
+        revision: 3,
+        title: "Memo",
+        content_md: "alpha\nbeta",
+        base_document: null,
+      });
+      const conflict = await api(`${path}/revisions/1/restore`, 409, "POST", {
+        expected_revision: 2,
+      });
+      expect(conflict).toEqual({ error: "revision_conflict", current_revision: 3 });
+      const after = await api<Page>(`${path}/revisions`, 200);
+      expect(after.revisions.map((r) => [r.revision, r.restored_from_revision])).toEqual([
+        [3, 1],
+        [2, null],
+        [1, null],
+      ]);
+      expect(await api(`${path}/revisions/2`, 200)).toMatchObject({ content_md: "beta\ngamma" });
+    },
+    testTimeout,
+  );
+
+  test(
+    "two saves for one revision leave exactly one new snapshot matching the winner",
+    async () => {
+      const { path } = await note();
+      const responses = await Promise.all(
+        ["A", "B"].map((title) => rawApi(path, "PATCH", { expected_revision: 1, title })),
+      );
+      expect(responses.map((r) => r.status).sort()).toEqual([200, 409]);
+      const winner = await api<{ document: DocumentDetail }>(path, 200);
+      const page = await api<Page>(`${path}/revisions`, 200);
+      expect(page.revisions.map((r) => r.revision)).toEqual([2, 1]);
+      expect(page.revisions[0]?.title).toBe(winner.document.title);
+    },
+    testTimeout,
+  );
+
+  test(
+    "a failing document update rolls back its staged snapshot",
+    async () => {
+      const { path, id } = await note();
+      const db = harness.appDb;
+      // Only reject this fixture's CAS. Failure happens *after* staging history.
+      await db
+        .prepare(`CREATE TRIGGER w2n1_fixture_abort BEFORE UPDATE OF revision ON documents
+      WHEN NEW.id = '${id}' BEGIN SELECT RAISE(ABORT,'fixture rollback'); END`)
+        .run();
+      try {
+        const res = await app.request(
+          PUBLIC_ORIGIN + path,
+          {
+            method: "PATCH",
+            headers: { Cookie: cookie, Origin: PUBLIC_ORIGIN, "Content-Type": "application/json" },
+            body: JSON.stringify({ expected_revision: 1, title: "should not persist" }),
+          },
+          harness.env,
+        );
+        expect(res.status).toBe(500);
+        expect(
+          (await api<Page>(`${path}/revisions`, 200)).revisions.map((r) => r.revision),
+        ).toEqual([1]);
+        expect((await api<{ document: DocumentDetail }>(path, 200)).document).toMatchObject({
+          title: "Memo",
+          revision: 1,
+        });
+      } finally {
+        await db.prepare("DROP TRIGGER w2n1_fixture_abort").run();
+      }
+    },
+    testTimeout,
+  );
+
+  test(
+    "a legacy document exposes only its current version and retains it on first edit",
+    async () => {
+      const { path, id } = await note();
+      // Construct the pre-0040 shape in the isolated fixture only.
+      await harness.appDb.prepare("UPDATE documents SET revision = 7 WHERE id = ?").bind(id).run();
+      await harness.appDb
+        .prepare("DELETE FROM document_revisions WHERE document_id = ?")
+        .bind(id)
+        .run();
+      const before = await api<Page>(`${path}/revisions`, 200);
+      expect(before.revisions.map((r) => r.revision)).toEqual([7]);
+      expect(before.revisions[0]).not.toHaveProperty("content_md");
+      expect(await api(`${path}/revisions/7`, 200)).toMatchObject({
+        title: "Memo",
+        content_md: "alpha\nbeta",
+      });
+      await api(`${path}/revisions/6`, 404);
+      await api(path, 200, "PATCH", { expected_revision: 7, title: "New" });
+      expect((await api<Page>(`${path}/revisions`, 200)).revisions.map((r) => r.revision)).toEqual([
+        8, 7,
+      ]);
+      expect(await api(`${path}/revisions/7`, 200)).toMatchObject({ title: "Memo" });
     },
     testTimeout,
   );

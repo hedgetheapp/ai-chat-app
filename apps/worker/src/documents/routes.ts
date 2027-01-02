@@ -16,6 +16,7 @@ import {
   selectTaskListVersionStatement,
 } from "../tasks/list-versions";
 import type { TaskRow } from "../tasks/routes";
+import { changeDocumentText, listRevisions, readRevision } from "./revisions";
 import {
   attachAuthor,
   type BaseDocumentInfo,
@@ -347,6 +348,44 @@ async function resolveSuccessors(
   };
 }
 
+async function detailFromRow(
+  db: D1Database,
+  id: string,
+  row: DocumentRowWithMemberName,
+): Promise<DocumentDetail> {
+  const doc = attachAuthor(row);
+
+  let baseDocument: BaseDocumentInfo | null = null;
+  if (doc.base_document_id !== null) {
+    const baseRow = await db
+      .prepare("SELECT id, revision, doc_status FROM documents WHERE id = ?")
+      .bind(doc.base_document_id)
+      .first<{ id: string; revision: number; doc_status: DocumentStatus }>();
+    if (baseRow) {
+      baseDocument = {
+        id: baseRow.id,
+        revision: baseRow.revision,
+        base_document_revision: doc.base_document_revision,
+        doc_status: baseRow.doc_status,
+      };
+    }
+  }
+
+  const successors = await resolveSuccessors(db, id);
+  const detail: DocumentDetail = {
+    ...doc,
+    base_document: baseDocument,
+    ...successors,
+  };
+  return detail;
+}
+
+function positiveParam(value: string, field: string) {
+  if (!/^[1-9][0-9]*$/.test(value) || !Number.isSafeInteger(Number(value)))
+    return invalid(field, "expected_positive_integer");
+  return Number(value);
+}
+
 export function registerDocumentRoutes(
   app: Hono<AppEnv>,
   { now = Date.now }: DocumentRouteOptions = {},
@@ -550,32 +589,58 @@ export function registerDocumentRoutes(
     if (!row) {
       return c.json({ error: "document_not_found" }, 404);
     }
-    const doc = attachAuthor(row);
+    return c.json({ document: await detailFromRow(db, id, row) });
+  });
 
-    let baseDocument: BaseDocumentInfo | null = null;
-    if (doc.base_document_id !== null) {
-      const baseRow = await db
-        .prepare("SELECT id, revision, doc_status FROM documents WHERE id = ?")
-        .bind(doc.base_document_id)
-        .first<{ id: string; revision: number; doc_status: DocumentStatus }>();
-      if (baseRow) {
-        baseDocument = {
-          id: baseRow.id,
-          revision: baseRow.revision,
-          base_document_revision: doc.base_document_revision,
-          doc_status: baseRow.doc_status,
-        };
-      }
+  app.get("/api/v1/documents/:id/revisions", async (c) => {
+    const id = c.req.param("id");
+    const limit = Math.min(100, positiveParam(c.req.query("limit") ?? "50", "limit"));
+    const cursor = c.req.query("before_revision");
+    const before = cursor === undefined ? null : positiveParam(cursor, "before_revision");
+    const page = await listRevisions(c.env.APP_DB, id, before, limit);
+    return page ? c.json(page) : c.json({ error: "document_not_found" }, 404);
+  });
+
+  app.get("/api/v1/documents/:id/revisions/:rev", async (c) => {
+    const rev = positiveParam(c.req.param("rev"), "rev");
+    const row = await readRevision(c.env.APP_DB, c.req.param("id"), rev);
+    return row ? c.json(row) : c.json({ error: "revision_not_found" }, 404);
+  });
+
+  app.post("/api/v1/documents/:id/revisions/:rev/restore", async (c) => {
+    const id = c.req.param("id");
+    const rev = positiveParam(c.req.param("rev"), "rev");
+    const expected = requiredPositiveInt(await readInput(c.req.raw), "expected_revision");
+    const db = c.env.APP_DB;
+    const current = await getDocumentWithAuthor(db, id);
+    if (!current) return c.json({ error: "document_not_found" }, 404);
+    if (current.doc_status === "archived")
+      return c.json({ error: "archived_document_readonly" }, 409);
+    if (current.revision !== expected)
+      return c.json({ error: "revision_conflict", current_revision: current.revision }, 409);
+    const target = await readRevision(db, id, rev);
+    if (!target) return c.json({ error: "revision_not_found" }, 404);
+    const updated = await changeDocumentText(
+      db,
+      current,
+      target.title,
+      target.content_md,
+      rev,
+      toUtcIsoString(now()),
+    );
+    if (!updated) {
+      const latest = await getDocumentWithAuthor(db, id);
+      if (!latest) return c.json({ error: "document_not_found" }, 404);
+      if (latest.doc_status === "archived")
+        return c.json({ error: "archived_document_readonly" }, 409);
+      return c.json({ error: "revision_conflict", current_revision: latest.revision }, 409);
     }
-
-    const successors = await resolveSuccessors(db, id);
-    const detail: DocumentDetail = {
-      ...doc,
-      base_document: baseDocument,
-      ...successors,
-    };
-
-    return c.json({ document: detail });
+    return c.json({
+      document: await detailFromRow(db, id, {
+        ...updated,
+        author_member_name: current.author_member_name,
+      }),
+    });
   });
 
   // 5. PATCH /api/v1/documents/:id
@@ -590,36 +655,8 @@ export function registerDocumentRoutes(
       return invalid("body", "at_least_one_field_required");
     }
 
-    const updates: Array<
-      readonly [
-        (
-          | "title"
-          | "content_md"
-          | "content_sha256"
-          | "summary_cache"
-          | "summary_source_sha256"
-          | "summary_algo_version"
-        ),
-        string | number | null,
-      ]
-    > = [];
-    if (hasTitle) {
-      updates.push(["title", requiredString(input, "title")]);
-    }
-    if (hasContent) {
-      const contentMd = optionalString(input, "content_md");
-      if (contentMd === undefined) {
-        return invalid("content_md", "expected_string");
-      }
-      const [hash, summary, source, version] = await documentCacheBinds(contentMd);
-      updates.push(
-        ["content_md", contentMd],
-        ["content_sha256", hash],
-        ["summary_cache", summary],
-        ["summary_source_sha256", source],
-        ["summary_algo_version", version],
-      );
-    }
+    const title = hasTitle ? requiredString(input, "title") : undefined;
+    const content = hasContent ? optionalString(input, "content_md") : undefined;
 
     const db = c.env.APP_DB;
     const current = await getDocumentWithAuthor(db, id);
@@ -633,23 +670,19 @@ export function registerDocumentRoutes(
       return c.json({ error: "revision_conflict", current_revision: current.revision }, 409);
     }
 
-    const nowIso = toUtcIsoString(now());
-    const setSql = [
-      ...updates.map(([col]) => `${col} = ?`),
-      "revision = revision + 1",
-      "updated_at = ?",
-    ].join(", ");
-    const setBinds = [...updates.map(([, val]) => val), nowIso];
-
-    const updated = await db
-      .prepare(
-        `UPDATE documents
-         SET ${setSql}
-         WHERE id = ? AND doc_status != 'archived' AND revision = ?
-         RETURNING *`,
-      )
-      .bind(...setBinds, id, expectedRevision)
-      .first<DocumentRow>();
+    const nextTitle = title ?? current.title;
+    const nextContent = content ?? current.content_md;
+    if (nextTitle === current.title && nextContent === current.content_md) {
+      return c.json({ document: attachAuthor(current) });
+    }
+    const updated = await changeDocumentText(
+      db,
+      current,
+      nextTitle,
+      nextContent,
+      null,
+      toUtcIsoString(now()),
+    );
 
     if (!updated) {
       const latest = await getDocumentWithAuthor(db, id);
@@ -986,8 +1019,8 @@ export function registerDocumentRoutes(
 
     if (
       auditResult?.meta.changes !== 1 ||
-      proposalResult?.meta.changes !== 1 ||
-      baseResult?.meta.changes !== 1 ||
+      // RETURNING proves these two primary-key updates. meta.changes can
+      // also count history rows inserted by triggers.
       !updatedProposal ||
       !updatedBase
     ) {
@@ -1458,7 +1491,8 @@ export function registerDocumentRoutes(
     const updatedTask = results[batch.taskUpdateIndex]?.results[0] as TaskRow | undefined;
 
     if (
-      results[batch.docInsertIndex]?.meta.changes !== 1 ||
+      // One guarded document INSERT can also trigger its initial snapshot.
+      (results[batch.docInsertIndex]?.meta.changes ?? 0) < 1 ||
       results[batch.linkInsertIndex]?.meta.changes !== 1 ||
       !updatedTask
     ) {
