@@ -2,6 +2,10 @@ import {
   type NotificationPreferences,
   NotificationPreferencesResponseSchema,
   NotificationPreferencesSchema,
+  type PushFenceBegin,
+  type PushFenceGuard,
+  PushFenceResponseSchema,
+  PushFingerprintLookupResponseSchema,
   type PushSubscriptionInput,
   PushSubscriptionResponseSchema,
 } from "@ai-chat-app/shared";
@@ -42,9 +46,25 @@ export async function registerDevice(input: PushSubscriptionInput) {
   return PushSubscriptionResponseSchema.parse(await request("/subscriptions", "POST", input));
 }
 
-export async function removeDevice(id: string) {
+export async function lookupDevice(fingerprint: string) {
+  return PushFingerprintLookupResponseSchema.parse(
+    await request("/subscriptions/lookup", "POST", { fingerprint }),
+  );
+}
+
+export async function beginDeviceFence(input: PushFenceBegin) {
+  return PushFenceResponseSchema.parse(await request("/subscriptions/fence", "POST", input));
+}
+
+export async function finishDeviceFence(guard: PushFenceGuard) {
+  return PushFenceResponseSchema.parse(
+    await request("/subscriptions/fence/complete", "POST", guard),
+  );
+}
+
+export async function removeDevice(id: string, guard: PushFenceGuard) {
   try {
-    await request(`/subscriptions/${encodeURIComponent(id)}`, "DELETE");
+    await request(`/subscriptions/${encodeURIComponent(id)}`, "DELETE", guard);
   } catch (error) {
     if (!(error instanceof ApiHttpError && error.status === 404)) throw error;
   }

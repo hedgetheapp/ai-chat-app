@@ -1,6 +1,9 @@
 import { describe, expect, it } from "vitest";
 import {
   NotificationPreferencesSchema,
+  PushFenceBeginSchema,
+  PushFenceGuardSchema,
+  PushFingerprintLookupResponseSchema,
   PushSubscriptionInputSchema,
   PushSubscriptionResponseSchema,
 } from "./index.js";
@@ -25,6 +28,47 @@ describe("push subscriptions", () => {
     expect(PushSubscriptionInputSchema.parse(fcm)).toEqual(fcm);
     expect(PushSubscriptionInputSchema.safeParse({ ...fcm, endpoint: "" }).success).toBe(false);
     expect(PushSubscriptionInputSchema.safeParse({ ...fcm, channel: "other" }).success).toBe(false);
+  });
+
+  it("accepts only integer nonnegative fence generations on Web Push", () => {
+    expect(PushSubscriptionInputSchema.safeParse({ ...web, fence_generation: 2 }).success).toBe(
+      true,
+    );
+    for (const fence_generation of [-1, 0.5, Infinity, "2"]) {
+      expect(PushSubscriptionInputSchema.safeParse({ ...web, fence_generation }).success).toBe(
+        false,
+      );
+    }
+    const fingerprint = "a".repeat(64);
+    const token = "01234567-89ab-4def-8123-456789abcdef";
+    expect(
+      PushFenceBeginSchema.safeParse({ fingerprint, token, expected_generation: 0 }).success,
+    ).toBe(true);
+    expect(PushFenceGuardSchema.safeParse({ fingerprint, token, generation: 1 }).success).toBe(
+      true,
+    );
+    expect(
+      PushFenceBeginSchema.safeParse({ fingerprint: "A".repeat(64), token, expected_generation: 0 })
+        .success,
+    ).toBe(false);
+  });
+  it("allows an opaque ID only on an exact match and rejects secret or extra fields", () => {
+    const matched = { status: "matched", id: "opaque", generation: 1, phase: "closing" };
+    expect(PushFingerprintLookupResponseSchema.parse(matched)).toEqual(matched);
+    for (const invalid of [
+      { ...matched, endpoint: web.endpoint },
+      { ...matched, auth: web.auth },
+      { ...matched, p256dh: web.p256dh },
+      { ...matched, status: "ambiguous" },
+      { ...matched, status: "missing" },
+      { ...matched, id: undefined },
+    ])
+      expect(PushFingerprintLookupResponseSchema.safeParse(invalid).success).toBe(false);
+    for (const status of ["missing", "ambiguous"])
+      expect(
+        PushFingerprintLookupResponseSchema.safeParse({ status, generation: 0, phase: "ready" })
+          .success,
+      ).toBe(true);
   });
 
   it("does not expose credentials in registration receipts", () => {

@@ -1,3 +1,5 @@
+import { createHash, webcrypto } from "node:crypto";
+import type { PushSubscriptionResponse } from "@ai-chat-app/shared";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { afterEach, expect, it, vi } from "vitest";
@@ -33,6 +35,9 @@ function api(rows: unknown[], listStatus = 200) {
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
+  localStorage.clear();
 });
 
 it("loads real device labels and sends only preferences, including the unchanged timezone", async () => {
@@ -144,11 +149,234 @@ it("shows the pending OFF cleanup on re-entry and retries it instead of creating
 
 it("exposes explicit recovery choices instead of treating an unknown registration as OFF", async () => {
   api([]);
-  vi.spyOn(push, "currentDevice").mockResolvedValue({ kind: "unknown", recoverable: true });
+  vi.spyOn(push, "currentDevice").mockResolvedValue({
+    kind: "unknown",
+    recoverable: true,
+    cleanup: true,
+    lookup: "matched",
+  });
   const recover = vi.spyOn(push, "reconcileAndDisablePush").mockResolvedValue(undefined);
   render(<NotificationsScreen />);
   expect(await screen.findByRole("button", { name: "照合・登録" })).toBeEnabled();
   expect(screen.getByRole("switch", { name: "この端末" })).toBeDisabled();
   fireEvent.click(screen.getByRole("button", { name: "照合・解除" }));
   await waitFor(() => expect(recover).toHaveBeenCalledWith("user"));
+});
+
+const swDescriptor = Object.getOwnPropertyDescriptor(navigator, "serviceWorker");
+function fencedHttp() {
+  const endpoint = "https://example.invalid/old";
+  const replacement = "https://example.invalid/new";
+  const unrelated = "https://example.invalid/other";
+  const fpOf = (ep: string) => createHash("sha256").update(ep).digest("hex");
+  const responseRow = (id: string): PushSubscriptionResponse => ({
+    id,
+    channel: "web_push",
+    device_label: "同じ端末名",
+    created_at: initial.updated_at,
+    last_used_at: null,
+  });
+  const rows = new Map([[unrelated, responseRow("other")]]);
+  let current: ReturnType<typeof browser> | null = null;
+  function browser(ep: string) {
+    return {
+      endpoint: ep,
+      toJSON: () => ({ endpoint: ep, keys: { p256dh: "dummy", auth: "dummy" } }),
+      unsubscribe: vi.fn(async () => {
+        current = null;
+        return true;
+      }),
+    };
+  }
+  const old = browser(endpoint);
+  const newer = browser(replacement);
+  const registration = {
+    active: { scriptURL: new URL("/sw-push.js", location.origin).href },
+    pushManager: {
+      getSubscription: async () => current,
+      subscribe: async () => {
+        current = old;
+        return old;
+      },
+    },
+  };
+  Object.defineProperty(navigator, "serviceWorker", {
+    configurable: true,
+    value: {
+      register: async () => registration,
+      getRegistration: async () => registration,
+    },
+  });
+  vi.stubGlobal("crypto", webcrypto);
+  vi.stubGlobal("isSecureContext", true);
+  vi.stubGlobal("PushManager", class {});
+  vi.stubGlobal("Notification", {
+    permission: "granted",
+    requestPermission: async () => "granted",
+  });
+  vi.stubEnv("VITE_VAPID_PUBLIC_KEY", btoa(String.fromCharCode(4) + "x".repeat(64)));
+  const fences = new Map<
+    string,
+    { generation: number; phase: "ready" | "closing"; token: string }
+  >();
+  const epoch = (fp: string) =>
+    fences.get(fp) ?? { generation: 0, phase: "ready" as const, token: "" };
+  const rowFor = (fp: string) => [...rows].find(([ep]) => fpOf(ep) === fp);
+  const conflict = () => Response.json({ error: "subscription_fence_conflict" }, { status: 409 });
+  let lose = false;
+  let gate: Promise<void> | undefined;
+  let entered: (() => void) | undefined;
+  let lateRejected = false;
+  const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+    const path = String(input);
+    if (path === "/api/v1/notifications/preferences") return Response.json(initial);
+    const base = "/api/v1/notifications/subscriptions";
+    if (path === base && init?.method === "GET") return Response.json([...rows.values()]);
+    const body = JSON.parse(String(init?.body ?? "{}")) as {
+      endpoint?: string;
+      fingerprint?: string;
+      fence_generation?: number;
+      expected_generation?: number;
+      generation?: number;
+      token?: string;
+    };
+    if (path === base && init?.method === "POST" && body.endpoint) {
+      const target = body.endpoint;
+      if (gate) {
+        const pending = gate;
+        gate = undefined;
+        entered?.();
+        await pending;
+      }
+      const f = epoch(fpOf(target));
+      if (f.phase !== "ready" || body.fence_generation !== f.generation) {
+        lateRejected = true;
+        return conflict();
+      }
+      const receipt = rows.get(target) ?? responseRow(target === endpoint ? "old" : "new");
+      rows.set(target, receipt);
+      if (lose) {
+        lose = false;
+        throw new Error("applied, response lost");
+      }
+      return Response.json(receipt);
+    }
+    if (!body.fingerprint) return conflict();
+    const fp = body.fingerprint;
+    const f = epoch(fp);
+    const record = rowFor(fp);
+    if (path === `${base}/lookup`)
+      return Response.json({
+        ...(record ? { status: "matched", id: record[1].id } : { status: "missing" }),
+        generation: f.generation,
+        phase: f.phase,
+      });
+    if (path === `${base}/fence`) {
+      if (!body.token || body.expected_generation !== f.generation || f.phase !== "ready")
+        return conflict();
+      const next = { generation: f.generation + 1, phase: "closing" as const, token: body.token };
+      fences.set(fp, next);
+      return Response.json({ generation: next.generation, phase: next.phase });
+    }
+    if (f.phase !== "closing" || body.generation !== f.generation || body.token !== f.token)
+      return conflict();
+    if (path === `${base}/fence/complete`) {
+      if (record) return conflict();
+      fences.set(fp, { ...f, phase: "ready" });
+      return Response.json({ generation: f.generation, phase: "ready" });
+    }
+    if (init?.method === "DELETE" && record && path === `${base}/${record[1].id}`) {
+      rows.delete(record[0]);
+      return new Response(null, { status: 204 });
+    }
+    return conflict();
+  });
+  return {
+    old,
+    newer,
+    rows,
+    endpoint,
+    unrelated,
+    replacement,
+    fetch,
+    loseNext: () => {
+      lose = true;
+    },
+    replace: () => {
+      current = newer;
+      rows.set(replacement, responseRow("new"));
+    },
+    delayNext: () => {
+      let release!: () => void;
+      gate = new Promise<void>((r) => {
+        release = r;
+      });
+      const started = new Promise<void>((r) => {
+        entered = r;
+      });
+      return { release, started };
+    },
+    rejected: () => lateRejected,
+  };
+}
+
+afterEach(() => {
+  if (swDescriptor) Object.defineProperty(navigator, "serviceWorker", swDescriptor);
+  else Reflect.deleteProperty(navigator, "serviceWorker");
+});
+
+it("A-a UI: after a lost applied POST and a browser replacement, finds/deletes only the old fingerprint then registers the current device", async () => {
+  const f = fencedHttp();
+  f.loseNext();
+  const first = render(<NotificationsScreen />);
+  const toggle = screen.getByRole("switch", { name: "この端末" });
+  await waitFor(() => expect(toggle).toBeEnabled());
+  fireEvent.click(toggle);
+  expect(await screen.findByText("指紋に一致する登録あり")).toBeVisible();
+  expect(f.rows.has(f.endpoint)).toBe(true);
+  first.unmount();
+  f.replace();
+  render(<NotificationsScreen />);
+  const recover = await screen.findByRole("button", { name: "照合・解除" });
+  expect(screen.queryByRole("button", { name: "照合・登録" })).toBeNull();
+  fireEvent.click(recover);
+  const register = await screen.findByRole("button", { name: "照合・登録" });
+  expect(f.rows.has(f.endpoint)).toBe(false);
+  expect(f.rows.has(f.unrelated)).toBe(true);
+  expect(f.rows.has(f.replacement)).toBe(true);
+  expect(f.newer.unsubscribe).not.toHaveBeenCalled();
+  fireEvent.click(register);
+  await waitFor(() => expect(screen.getByRole("switch", { name: "この端末" })).toBeChecked());
+  expect(
+    f.fetch.mock.calls.some(
+      ([path, init]) => String(path).endsWith("/subscriptions/old") && init?.method === "DELETE",
+    ),
+  ).toBe(true);
+});
+
+it("A-b UI: unmounts while POST is outstanding, completes missing-row cleanup on re-entry before allowing the old POST to arrive", async () => {
+  const f = fencedHttp();
+  const delayed = f.delayNext();
+  const first = render(<NotificationsScreen />);
+  const toggle = screen.getByRole("switch", { name: "この端末" });
+  await waitFor(() => expect(toggle).toBeEnabled());
+  fireEvent.click(toggle);
+  await delayed.started;
+  try {
+    first.unmount();
+    render(<NotificationsScreen />);
+    expect(await screen.findByText("一致する登録なし（未完了確認）")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "照合・解除" }));
+    await waitFor(() => expect(screen.getByRole("switch", { name: "この端末" })).toBeEnabled());
+    expect(screen.getByRole("switch", { name: "この端末" })).not.toBeChecked();
+    expect(localStorage.getItem("push:receipt:user")).toBeNull();
+    expect(f.old.unsubscribe).toHaveBeenCalledOnce();
+    expect(f.rows.has(f.endpoint)).toBe(false);
+  } finally {
+    delayed.release();
+  }
+  await waitFor(() => expect(f.rejected()).toBe(true));
+  expect(f.rows.has(f.endpoint)).toBe(false);
+  expect(f.rows.has(f.unrelated)).toBe(true);
+  expect(localStorage.getItem("push:receipt:user")).toBeNull();
 });

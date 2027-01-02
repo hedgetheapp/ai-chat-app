@@ -20,6 +20,7 @@ import {
 import { quietUntil } from "./preferences";
 import type { NotificationEnv } from "./providers";
 import { registerNotificationRoutes } from "./routes";
+import { type EndpointHash, sha256Hex } from "./subscription-fence";
 
 // Same SQLite adapter pattern as seat-events/outbox.test.ts. Exercise the real
 // 0039 constraints, RETURNING clauses and conflict handling without network I/O.
@@ -67,6 +68,8 @@ const fetchMock = vi.fn(
 );
 
 const afterPreferenceRead = vi.fn(async () => {});
+const beforeRegistrationWrite = vi.fn(async () => {});
+let testHash: EndpointHash | undefined;
 const afterReservation = vi.fn(async () => {});
 const afterQueueWrite = vi.fn(async () => {});
 const afterSubscriptionDelete = vi.fn(async () => {});
@@ -74,6 +77,8 @@ const afterRetirementRead = vi.fn(async (_row: unknown) => {});
 
 beforeEach(() => {
   afterPreferenceRead.mockReset();
+  beforeRegistrationWrite.mockReset();
+  testHash = undefined;
   afterReservation.mockReset();
   afterQueueWrite.mockReset();
   afterSubscriptionDelete.mockReset();
@@ -98,6 +103,7 @@ beforeEach(() => {
         bind(...args: (string | number | null)[]) {
           return {
             async first() {
+              if (sql.startsWith("INSERT INTO push_subscriptions")) await beforeRegistrationWrite();
               const row = stmt.get(...args) ?? null;
               if (sql.startsWith("SELECT * FROM notification_preferences")) {
                 await afterPreferenceRead();
@@ -137,7 +143,10 @@ beforeEach(() => {
     c.set("appUserId", owner);
     await next();
   });
-  registerNotificationRoutes(app, { now: () => now });
+  registerNotificationRoutes(app, {
+    now: () => now,
+    hashEndpoint: (endpoint) => (testHash ?? sha256Hex)(endpoint),
+  });
   vi.stubGlobal("fetch", fetchMock.mockReset());
 });
 
@@ -161,6 +170,193 @@ function request(path: string, method = "GET", body?: unknown) {
 
 const subscribe = (input: unknown) => request("subscriptions", "POST", input);
 const queue = () => sqlite.prepare("SELECT * FROM notification_queue ORDER BY rowid").all();
+
+const lookup = (fingerprint: string) => request("subscriptions/lookup", "POST", { fingerprint });
+const fpOf = (endpoint: string) => createHash("sha256").update(endpoint, "utf8").digest("hex");
+const guardFor = (fingerprint: string, token: string, generation = 1) => ({
+  fingerprint,
+  token,
+  generation,
+});
+const begin = (fingerprint: string, token: string, expected_generation = 0) =>
+  request("subscriptions/fence", "POST", { fingerprint, token, expected_generation });
+const finish = (guard: ReturnType<typeof guardFor>) =>
+  request("subscriptions/fence/complete", "POST", guard);
+
+describe("Web Push fingerprint recovery and persistent registration fence", () => {
+  it("matches only the owner's Web Push row, exposes only the ID, and cleans it with guarded DELETE", async () => {
+    const browser = (await (await subscribe(web)).json()) as { id: string };
+    const mobile = (await (await subscribe(fcm)).json()) as { id: string };
+    owner = "other";
+    const strangerEndpoint = "https://push.example.invalid/other";
+    const stranger = (await (await subscribe({ ...web, endpoint: strangerEndpoint })).json()) as {
+      id: string;
+    };
+    const fingerprint = fpOf(web.endpoint);
+    const token = crypto.randomUUID();
+    expect(await (await lookup(fingerprint)).json()).toEqual({
+      status: "missing",
+      generation: 0,
+      phase: "ready",
+    });
+    owner = "owner";
+    expect(await (await lookup(fpOf(strangerEndpoint))).json()).toEqual({
+      status: "missing",
+      generation: 0,
+      phase: "ready",
+    });
+    expect(await (await lookup(fpOf(fcm.endpoint))).json()).toEqual({
+      status: "missing",
+      generation: 0,
+      phase: "ready",
+    });
+    expect(await (await lookup(fingerprint)).json()).toEqual({
+      status: "matched",
+      id: browser.id,
+      generation: 0,
+      phase: "ready",
+    });
+    expect((await lookup("not-a-fingerprint")).status).toBe(400);
+    expect(await (await begin(fingerprint, token)).json()).toEqual({
+      generation: 1,
+      phase: "closing",
+    });
+    const guard = guardFor(fingerprint, token);
+    for (const id of [mobile.id, stranger.id]) {
+      expect((await request(`subscriptions/${id}`, "DELETE", guard)).status).toBe(409);
+    }
+    expect((await finish(guard)).status).toBe(409);
+    expect((await request(`subscriptions/${browser.id}`, "DELETE", guard)).status).toBe(204);
+    expect(await (await lookup(fingerprint)).json()).toEqual({
+      status: "missing",
+      generation: 1,
+      phase: "closing",
+    });
+    expect(await (await finish(guard)).json()).toEqual({ generation: 1, phase: "ready" });
+    expect(sqlite.prepare("SELECT id FROM push_subscriptions ORDER BY id").all()).toEqual(
+      [mobile.id, stranger.id].sort().map((id) => ({ id })),
+    );
+    expect(queue()).toEqual([
+      expect.objectContaining({
+        deliver_after: "manual:push-fence",
+        sent_at: stamp,
+        title: "",
+        body: "",
+      }),
+    ]);
+    expect(await deliverDueNotifications(env, owner, now)).toEqual({ status: "empty" });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("distinguishes a collision from absence and never chooses or deletes one candidate", async () => {
+    await subscribe(web);
+    await subscribe({ ...web, endpoint: "https://push.example.invalid/second" });
+    const fingerprint = fpOf(web.endpoint);
+    testHash = async () => fingerprint;
+    expect(await (await lookup(fingerprint)).json()).toEqual({
+      status: "ambiguous",
+      generation: 0,
+      phase: "ready",
+    });
+    const token = crypto.randomUUID();
+    expect((await begin(fingerprint, token)).status).toBe(409);
+    expect((await finish(guardFor(fingerprint, token))).status).toBe(409);
+    expect(sqlite.prepare("SELECT id FROM push_subscriptions").all()).toHaveLength(2);
+    expect(queue()).toHaveLength(0);
+  });
+
+  it("rejects a delayed old SQL write even when the handler read epoch zero before cleanup", async () => {
+    let enter!: () => void;
+    let release!: () => void;
+    const entered = new Promise<void>((r) => {
+      enter = r;
+    });
+    const delayed = new Promise<void>((r) => {
+      release = r;
+    });
+    beforeRegistrationWrite.mockImplementationOnce(async () => {
+      enter();
+      await delayed;
+    });
+    const original = subscribe({ ...web, fence_generation: 0 });
+    await entered;
+    const fingerprint = fpOf(web.endpoint);
+    const token = crypto.randomUUID();
+    const guard = guardFor(fingerprint, token);
+    try {
+      expect(await (await lookup(fingerprint)).json()).toEqual({
+        status: "missing",
+        generation: 0,
+        phase: "ready",
+      });
+      expect(await (await begin(fingerprint, token)).json()).toEqual({
+        generation: 1,
+        phase: "closing",
+      });
+      expect((await subscribe({ ...web, fence_generation: 1 })).status).toBe(409);
+      expect(await (await finish(guard)).json()).toEqual({ generation: 1, phase: "ready" });
+    } finally {
+      release();
+    }
+    expect((await original).status).toBe(409);
+    expect(sqlite.prepare("SELECT id FROM push_subscriptions").all()).toEqual([]);
+    expect((await subscribe(web)).status).toBe(409);
+    const next = await subscribe({ ...web, fence_generation: 1 });
+    expect(next.status).toBe(201);
+    const receipt = (await next.json()) as { id: string };
+    expect(await (await begin(fingerprint, token)).json()).toEqual({
+      generation: 1,
+      phase: "ready",
+    });
+    expect((await request(`subscriptions/${receipt.id}`, "DELETE", guard)).status).toBe(409);
+    expect(await (await lookup(fingerprint)).json()).toEqual({
+      status: "matched",
+      id: receipt.id,
+      generation: 1,
+      phase: "ready",
+    });
+  });
+
+  it("fences ID-only Web Push deletion atomically without changing its 204/404 API", async () => {
+    const created = await subscribe(web);
+    const row = (await created.json()) as { id: string };
+    const path = `subscriptions/${row.id}`;
+    expect((await request(path, "DELETE")).status).toBe(204);
+    expect((await request(path, "DELETE")).status).toBe(404);
+    const fingerprint = fpOf(web.endpoint);
+    expect(await (await lookup(fingerprint)).json()).toEqual({
+      status: "missing",
+      generation: 1,
+      phase: "ready",
+    });
+    expect((await subscribe(web)).status).toBe(409);
+    expect((await subscribe({ ...web, fence_generation: 1 })).status).toBe(201);
+    const [marker] = queue();
+    expect(marker).toMatchObject({ sent_at: stamp, deliver_after: "manual:push-fence" });
+    await expect(
+      dispatchOwnerNotification(
+        env,
+        owner,
+        { ...event, dedupe_key: String(marker?.dedupe_key) },
+        now,
+      ),
+    ).rejects.toThrow("Reserved notification key");
+  });
+
+  it("cannot rewind a completed epoch by replaying a prior fence request", async () => {
+    const fingerprint = fpOf(web.endpoint);
+    const first = crypto.randomUUID();
+    const second = crypto.randomUUID();
+    await begin(fingerprint, first);
+    await finish(guardFor(fingerprint, first));
+    await begin(fingerprint, second, 1);
+    await finish(guardFor(fingerprint, second, 2));
+    expect((await begin(fingerprint, first)).status).toBe(409);
+    expect((await finish(guardFor(fingerprint, first))).status).toBe(409);
+    expect((await subscribe({ ...web, fence_generation: 1 })).status).toBe(409);
+    expect((await subscribe({ ...web, fence_generation: 2 })).status).toBe(201);
+  });
+});
 
 async function configureWebPush() {
   const vapid = generateKeyPairSync("ec", { namedCurve: "prime256v1" });

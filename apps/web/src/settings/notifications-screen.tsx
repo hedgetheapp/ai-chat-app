@@ -174,9 +174,17 @@ export function NotificationsScreen() {
             />
             {state?.kind === "unknown" && (
               <div className="notification-row" role="status">
-                <span>この端末の登録状態を照合できません</span>
-                {state.recoverable && user ? (
-                  <div className="notification-times">
+                <span>
+                  {state.lookup === "ambiguous"
+                    ? "登録端末を一意に特定できません"
+                    : state.cleanup && state.lookup === "matched"
+                      ? "指紋に一致する登録あり"
+                      : state.cleanup && state.lookup === "missing"
+                        ? "一致する登録なし（未完了確認）"
+                        : "この端末の登録状態を照合できません"}
+                </span>
+                <div className="notification-times">
+                  {state.recoverable && user && (
                     <button
                       type="button"
                       disabled={busy}
@@ -184,6 +192,8 @@ export function NotificationsScreen() {
                     >
                       照合・登録
                     </button>
+                  )}
+                  {state.cleanup && user && (
                     <button
                       type="button"
                       disabled={busy}
@@ -191,19 +201,20 @@ export function NotificationsScreen() {
                     >
                       照合・解除
                     </button>
-                  </div>
-                ) : (
-                  <button
-                    type="button"
-                    disabled={busy}
-                    onClick={() => {
-                      setRows(null);
-                      retryList((n) => n + 1);
-                    }}
-                  >
-                    再取得
-                  </button>
-                )}
+                  )}
+                  {!state.recoverable && !state.cleanup && (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => {
+                        setRows(null);
+                        retryList((n) => n + 1);
+                      }}
+                    >
+                      再取得
+                    </button>
+                  )}
+                </div>
               </div>
             )}
             {state?.kind === "cleanup" && user && (
@@ -212,7 +223,11 @@ export function NotificationsScreen() {
                 <button
                   type="button"
                   disabled={busy}
-                  onClick={() => changeDevice(() => disablePush(user, state.id))}
+                  onClick={() =>
+                    changeDevice(() =>
+                      state.id ? disablePush(user, state.id) : reconcileAndDisablePush(user),
+                    )
+                  }
                 >
                   解除を再試行
                 </button>

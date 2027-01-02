@@ -7,6 +7,7 @@ import type { CaseRow } from "../board/cases";
 import { getPreferenceSnapshot, getPreferences, quietUntil } from "./preferences";
 import { type NotificationEnv, type Payload, sendPush } from "./providers";
 import { receipts } from "./retirement";
+import { isPushFenceKey } from "./subscription-fence";
 
 type Kind = ReturnType<typeof NotificationKindSchema.parse>;
 export type OwnerNotification = Payload & { dedupe_key: string } & (
@@ -39,6 +40,7 @@ export async function dispatchOwnerNotification(
   event: OwnerNotification,
   now = Date.now(),
 ) {
+  if (isPushFenceKey(event.dedupe_key)) throw new Error("Reserved notification key");
   const kind = kindFor(event);
   if (!kind) return { status: "ignored" } as const;
   const prefs = await getPreferences(env.APP_DB, userId, now);

@@ -1,5 +1,16 @@
-import type { PushSubscriptionResponse } from "@ai-chat-app/shared";
-import { registerDevice, removeDevice, subscriptions } from "../../settings/notifications-api";
+import type {
+  PushFenceGuard,
+  PushFingerprintLookupResponse,
+  PushSubscriptionResponse,
+} from "@ai-chat-app/shared";
+import {
+  beginDeviceFence,
+  finishDeviceFence,
+  lookupDevice,
+  registerDevice,
+  removeDevice,
+  subscriptions,
+} from "../../settings/notifications-api";
 
 function keyBytes() {
   const value = import.meta.env.VITE_VAPID_PUBLIC_KEY;
@@ -24,20 +35,36 @@ export function canEnablePush() {
   );
 }
 
-// A pending registration is durable before any POST. An old registration's
-// ID remains durable until both sides of its removal have been confirmed.
+// Every registration carries the server's epoch observed BEFORE its POST.
+// The pending identity is durable before any request can create a row.
 type Receipt = {
   phase: "registering" | "registered" | "removing";
   fingerprint: string;
+  generation: number;
   id?: string;
+  revokeToken?: string;
 };
+type LookupStatus = PushFingerprintLookupResponse["status"] | "unavailable";
 export type DeviceState =
   | { kind: "off" }
   | { kind: "registered"; row: PushSubscriptionResponse }
-  | { kind: "unknown"; recoverable: boolean }
-  | { kind: "cleanup"; id: string };
+  | { kind: "unknown"; recoverable: boolean; cleanup?: boolean; lookup?: LookupStatus }
+  | { kind: "cleanup"; id?: string };
 
 const storageKey = (user: string) => `push:receipt:${encodeURIComponent(user)}`;
+// A local action nonce also covers the window BEFORE a POST has acquired its
+// server generation. It contains no receipt ID or endpoint, and intentionally
+// survives ticket removal so an old async action cannot adopt a newer epoch.
+const actionKey = (user: string) => `push:action:${encodeURIComponent(user)}`;
+function requireAction(user: string, action: string) {
+  if (localStorage.getItem(actionKey(user)) !== action) throw new Error("Device changed");
+}
+function startAction(user: string) {
+  const action = JSON.stringify({ nonce: crypto.randomUUID() });
+  localStorage.setItem(actionKey(user), action);
+  requireAction(user, action);
+  return action;
+}
 function receipt(user: string): Receipt | null {
   const raw = localStorage.getItem(storageKey(user));
   if (raw === null) return null;
@@ -51,22 +78,39 @@ function receipt(user: string): Receipt | null {
   )
     throw new Error("Invalid receipt");
   const id = "id" in value && typeof value.id === "string" && value.id ? value.id : undefined;
-  // Migrate the previous shape {id,fingerprint} without changing its identity.
   const phase = "phase" in value ? value.phase : "registered";
-  if (phase === "registering" && id === undefined) return { phase, fingerprint: value.fingerprint };
-  if ((phase === "registered" || phase === "removing") && id)
-    return { phase, id, fingerprint: value.fingerprint };
+  // Previous clients did not send a generation; they belong to epoch zero.
+  const generation = "generation" in value ? value.generation : 0;
+  if (typeof generation !== "number" || !Number.isSafeInteger(generation) || generation < 0)
+    throw new Error("Invalid generation");
+  const revokeToken = "revokeToken" in value ? value.revokeToken : undefined;
+  if (revokeToken !== undefined && (typeof revokeToken !== "string" || phase !== "removing"))
+    throw new Error("Invalid revocation receipt");
+  if (
+    (phase === "registering" && !id) ||
+    (phase === "registered" && id) ||
+    (phase === "removing" && (id || revokeToken))
+  ) {
+    return { phase, fingerprint: value.fingerprint, generation, id, revokeToken };
+  }
   throw new Error("Invalid receipt");
+}
+
+function same(a: Receipt | null, b: Receipt | null) {
+  return a === null || b === null
+    ? a === b
+    : a.phase === b.phase &&
+        a.fingerprint === b.fingerprint &&
+        a.generation === b.generation &&
+        a.id === b.id &&
+        a.revokeToken === b.revokeToken;
+}
+function requireSame(user: string, expected: Receipt | null) {
+  if (!same(receipt(user), expected)) throw new Error("Device changed");
 }
 function save(user: string, value: Receipt) {
   localStorage.setItem(storageKey(user), JSON.stringify(value));
-  const written = receipt(user);
-  if (
-    written?.phase !== value.phase ||
-    written.id !== value.id ||
-    written.fingerprint !== value.fingerprint
-  )
-    throw new Error("Receipt save uncertain");
+  requireSame(user, value);
 }
 async function fingerprint(endpoint: string) {
   const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(endpoint));
@@ -80,21 +124,39 @@ async function browserSubscription() {
   return reg.pushManager.getSubscription();
 }
 
+async function uncertain(user: string, saved: Receipt | null, hash: string): Promise<DeviceState> {
+  const observed = await lookupDevice(saved?.fingerprint ?? hash);
+  requireSame(user, saved);
+  const usable =
+    observed.status !== "ambiguous" &&
+    observed.phase === "ready" &&
+    (!saved || saved.generation === observed.generation);
+  return {
+    kind: "unknown",
+    recoverable:
+      usable &&
+      (!saved || saved.fingerprint === hash) &&
+      Boolean(hash) &&
+      typeof Notification !== "undefined" &&
+      Notification.permission === "granted",
+    cleanup: usable,
+    lookup: observed.status,
+  };
+}
+
 export async function currentDevice(
   user: string,
   rows: PushSubscriptionResponse[],
 ): Promise<DeviceState> {
   try {
     const saved = receipt(user);
+    // An unfinished removal is not OFF, even if its row or browser key is gone.
+    if (saved?.phase === "removing") return { kind: "cleanup", id: saved.id };
     const sub = await browserSubscription();
-    const hash = sub ? await fingerprint(sub.endpoint) : null;
-    const row = saved?.id
-      ? rows.find((r) => r.channel === "web_push" && r.id === saved.id)
-      : undefined;
-    if (saved?.phase === "removing" && saved.id) return { kind: "cleanup", id: saved.id };
-    if (saved?.phase === "registering")
-      return { kind: "unknown", recoverable: hash === saved.fingerprint };
+    const hash = sub ? await fingerprint(sub.endpoint) : "";
+    if (saved?.phase === "registering") return await uncertain(user, saved, hash);
     if (saved?.id) {
+      const row = rows.find((r) => r.channel === "web_push" && r.id === saved.id);
       if (
         row &&
         hash === saved.fingerprint &&
@@ -102,15 +164,13 @@ export async function currentDevice(
         Notification.permission === "granted"
       )
         return { kind: "registered", row };
-      // Even with no current subscription, an identified old row remains
-      // cleanable. Never choose a different row by label or list position.
-      if (row || hash === saved.fingerprint) return { kind: "cleanup", id: saved.id };
+      // A known generation is closed explicitly even if both copies appear absent.
+      return { kind: "cleanup", id: saved.id };
     }
-    if (sub) return { kind: "unknown", recoverable: true };
+    if (sub) return await uncertain(user, null, hash);
     return { kind: "off" };
   } catch {
-    // An unreadable receipt/worker is not proof of the OFF state.
-    return { kind: "unknown", recoverable: false };
+    return { kind: "unknown", recoverable: false, cleanup: false, lookup: "unavailable" };
   }
 }
 
@@ -139,52 +199,56 @@ function label() {
   return [os, browser].filter(Boolean).join(" ");
 }
 
-async function postPending(user: string, subscription: PushSubscription) {
+async function postSubscription(user: string, subscription: PushSubscription, action: string) {
   const { endpoint, keys } = subscription.toJSON();
   if (!endpoint || endpoint !== subscription.endpoint || !keys?.p256dh || !keys.auth)
     throw new Error("Incomplete subscription");
   const hash = await fingerprint(endpoint);
-  // If this write fails, do NOT create a server row. If the POST is applied
-  // but its reply or the final receipt is lost, the pending identity survives.
-  const saved = receipt(user);
-  if (saved?.phase === "removing" || (saved?.phase === "registering" && saved.fingerprint !== hash))
+  requireAction(user, action);
+  const previous = receipt(user);
+  if (previous && (previous.phase !== "registering" || previous.fingerprint !== hash))
     throw new Error("Previous operation needs reconciliation");
-  if (saved?.phase === "registered" && saved.id && saved.fingerprint !== hash) {
-    if ((await subscriptions()).some((item) => item.id === saved.id))
-      throw new Error("Previous device needs cleanup");
-    const latest = receipt(user);
-    if (
-      latest?.phase !== saved.phase ||
-      latest.id !== saved.id ||
-      latest.fingerprint !== saved.fingerprint
-    )
-      throw new Error("Device changed");
-  }
-  if (saved?.phase !== "registering" || saved.fingerprint !== hash)
-    save(user, { phase: "registering", fingerprint: hash });
+  const observed = await lookupDevice(hash);
+  requireAction(user, action);
+  requireSame(user, previous);
+  if (
+    observed.phase !== "ready" ||
+    observed.status === "ambiguous" ||
+    (previous && observed.generation !== previous.generation)
+  )
+    throw new Error("Registration generation changed");
+  const pending: Receipt = previous ?? {
+    phase: "registering",
+    fingerprint: hash,
+    generation: observed.generation,
+  };
+  if (!previous) save(user, pending);
   const row = await registerDevice({
     channel: "web_push",
     endpoint,
     p256dh: keys.p256dh,
     auth: keys.auth,
     device_label: label(),
+    fence_generation: pending.generation,
   });
   if (row.channel !== "web_push") throw new Error("Invalid receipt");
-  return { row, hash };
-}
-async function postSubscription(user: string, subscription: PushSubscription) {
-  const { row, hash } = await postPending(user, subscription);
-  save(user, { phase: "registered", fingerprint: hash, id: row.id });
+  // A delayed response must not recreate an old local receipt after removal or
+  // after a newer browser registration has started.
+  requireAction(user, action);
+  requireSame(user, pending);
+  save(user, { ...pending, phase: "registered", id: row.id });
   return row;
 }
 
 export async function enablePush(user: string) {
   const key = keyBytes();
   if (!canEnablePush() || !key) throw new Error("Push unavailable");
+  const action = startAction(user);
   if ((await Notification.requestPermission()) !== "granted") throw new Error("Permission denied");
   const rows = await subscriptions();
   if ((await currentDevice(user, rows)).kind !== "off")
     throw new Error("Device needs reconciliation");
+  requireAction(user, action);
   // Narrow registration scope; no fetch interception or page control is needed.
   const registration = await navigator.serviceWorker.register("/sw-push.js", { scope: "/push/" });
   const worker = registration.installing ?? registration.waiting;
@@ -205,96 +269,125 @@ export async function enablePush(user: string) {
   // A subscription that appeared after the initial read must be reconciled,
   // not overwritten under the assumption that the device is still OFF.
   if (await manager.getSubscription()) throw new Error("Device changed");
+  requireAction(user, action);
   return postSubscription(
     user,
     await manager.subscribe({ userVisibleOnly: true, applicationServerKey: key }),
+    action,
   );
-}
-
-// Explicit user action. W1-2's POST is idempotent for a same-user/channel
-// endpoint, so this recovers the opaque row ID without exposing or guessing it.
-async function reconcilableSubscription(user: string) {
-  const rows = await subscriptions();
-  const state = await currentDevice(user, rows);
-  if (state.kind !== "unknown" || !state.recoverable) throw new Error("Device is not reconcilable");
-  const saved = receipt(user);
-  const sub = await browserSubscription();
-  if (
-    !sub ||
-    saved?.phase === "removing" ||
-    (saved?.phase === "registering" && (await fingerprint(sub.endpoint)) !== saved.fingerprint)
-  )
-    throw new Error("Device changed");
-  return sub;
 }
 
 export async function reconcilePush(user: string) {
   if (typeof Notification === "undefined" || Notification.permission !== "granted")
     throw new Error("Permission denied");
-  return postSubscription(user, await reconcilableSubscription(user));
+  const action = startAction(user);
+  const state = await currentDevice(user, await subscriptions());
+  if (state.kind !== "unknown" || !state.recoverable) throw new Error("Device is not reconcilable");
+  const sub = await browserSubscription();
+  if (!sub) throw new Error("Device changed");
+  return postSubscription(user, sub, action);
 }
 
-async function unsubscribeMatching(hash: string) {
+async function unsubscribeMatching(hash: string, user: string, action: string) {
   const current = await browserSubscription();
-  if (current && (await fingerprint(current.endpoint)) === hash) {
-    if (!(await current.unsubscribe())) {
-      const remaining = await browserSubscription();
-      if (remaining && (await fingerprint(remaining.endpoint)) === hash)
-        throw new Error("Browser unsubscribe failed");
-    }
+  if (!current || (await fingerprint(current.endpoint)) !== hash) return;
+  requireAction(user, action);
+  if (!(await current.unsubscribe())) {
+    const remaining = await browserSubscription();
+    if (remaining && (await fingerprint(remaining.endpoint)) === hash)
+      throw new Error("Browser unsubscribe failed");
   }
 }
 
-// Explicit OFF recovery when the browser identity survives but its receipt
-// was lost. If the full receipt cannot be stored, keep the endpoint alive
-// until DELETE succeeds, so another attempt can still re-identify the row.
-export async function reconcileAndDisablePush(user: string) {
-  const sub = await reconcilableSubscription(user);
-  const { row, hash } = await postPending(user, sub);
-  try {
-    save(user, { phase: "removing", id: row.id, fingerprint: hash });
-  } catch {
-    const saved = receipt(user);
-    if (saved?.phase === "removing" && saved.id === row.id && saved.fingerprint === hash) {
-      await disablePush(user, row.id);
-      return;
-    }
-    if (saved?.phase !== "registering" || saved.fingerprint !== hash)
-      throw new Error("Removal identity changed");
-    await removeDevice(row.id);
-    const final = receipt(user);
-    if (final?.phase !== "registering" || final.fingerprint !== hash)
-      throw new Error("Removal identity changed");
-    // If this fails, the matching browser endpoint remains available for retry.
-    localStorage.removeItem(storageKey(user));
-    await unsubscribeMatching(hash);
-    return;
+async function cleanup(user: string, original: Receipt | null, createFromBrowser = false) {
+  const action = startAction(user);
+  let saved = original;
+  if (!saved) {
+    if (!createFromBrowser) throw new Error("Device identity missing");
+    const sub = await browserSubscription();
+    if (!sub) throw new Error("Device identity missing");
+    const hash = await fingerprint(sub.endpoint);
+    const observed = await lookupDevice(hash);
+    requireAction(user, action);
+    requireSame(user, null);
+    if (observed.status === "ambiguous" || observed.phase !== "ready")
+      throw new Error("Ambiguous device");
+    saved = { phase: "registering", fingerprint: hash, generation: observed.generation };
   }
-  await disablePush(user, row.id);
+
+  let removing = saved;
+  if (saved.phase !== "removing" || !saved.revokeToken) {
+    const observed = await lookupDevice(saved.fingerprint);
+    requireAction(user, action);
+    requireSame(user, original);
+    if (
+      observed.status === "ambiguous" ||
+      observed.phase !== "ready" ||
+      observed.generation !== saved.generation ||
+      (saved.id && observed.status === "matched" && observed.id !== saved.id)
+    )
+      throw new Error("Ambiguous or changed device");
+    // This record precedes the durable server fence, including for missing rows.
+    // A failed local write prevents revocation and browser unsubscribe.
+    removing = { ...saved, phase: "removing", revokeToken: crypto.randomUUID() };
+    save(user, removing);
+  } else {
+    requireSame(user, removing);
+  }
+  if (!removing.revokeToken || removing.generation === Number.MAX_SAFE_INTEGER)
+    throw new Error("Invalid revocation");
+  const guard: PushFenceGuard = {
+    fingerprint: removing.fingerprint,
+    generation: removing.generation + 1,
+    token: removing.revokeToken,
+  };
+  const begun = await beginDeviceFence({
+    fingerprint: guard.fingerprint,
+    expected_generation: removing.generation,
+    token: guard.token,
+  });
+  requireAction(user, action);
+  requireSame(user, removing);
+  if (begun.generation !== guard.generation) throw new Error("Revocation generation changed");
+  if (begun.phase === "closing") {
+    // Re-read after closing admission. A formerly missing row might have
+    // committed just before the fence; a later old POST cannot commit.
+    const match = await lookupDevice(guard.fingerprint);
+    requireAction(user, action);
+    requireSame(user, removing);
+    if (
+      match.generation !== guard.generation ||
+      match.phase !== "closing" ||
+      match.status === "ambiguous" ||
+      (removing.id && match.status === "matched" && match.id !== removing.id)
+    )
+      throw new Error("Ambiguous or changed device");
+    // The same endpoint alone can be unsubscribed; preserve a replacement.
+    await unsubscribeMatching(guard.fingerprint, user, action);
+    requireAction(user, action);
+    requireSame(user, removing);
+    if (match.status === "matched") await removeDevice(match.id, guard);
+    requireAction(user, action);
+    requireSame(user, removing);
+    const finished = await finishDeviceFence(guard);
+    if (finished.generation !== guard.generation || finished.phase !== "ready")
+      throw new Error("Revocation incomplete");
+  }
+  // A ready result for this exact token means a previous completion applied.
+  // Do not touch a potentially new registration or browser key in that case.
+  requireAction(user, action);
+  requireSame(user, removing);
+  localStorage.removeItem(storageKey(user));
+}
+
+export async function reconcileAndDisablePush(user: string) {
+  const saved = receipt(user);
+  if (saved?.phase === "registered") throw new Error("Use registered device removal");
+  return cleanup(user, saved, true);
 }
 
 export async function disablePush(user: string, id: string) {
   const saved = receipt(user);
   if (!saved || saved.id !== id || saved.phase === "registering") throw new Error("Device changed");
-  const rows = await subscriptions();
-  const row = rows.find((r) => r.id === id);
-  if (row && row.channel !== "web_push") throw new Error("Device changed");
-  // Persist the removal intent before unsubscribe. A failed DELETE can then
-  // be retried after reload even if the browser subscription no longer exists.
-  const latest = receipt(user);
-  if (
-    latest?.phase !== saved.phase ||
-    latest.id !== saved.id ||
-    latest.fingerprint !== saved.fingerprint
-  )
-    throw new Error("Device changed");
-  if (saved.phase !== "removing") save(user, { ...saved, phase: "removing" });
-  await unsubscribeMatching(saved.fingerprint);
-  // DELETE only the previously verified receipt ID; never delete the current
-  // newer subscription's row. 404 is success in the concrete API adapter.
-  if (row) await removeDevice(id);
-  const final = receipt(user);
-  if (final?.phase !== "removing" || final.id !== id || final.fingerprint !== saved.fingerprint)
-    throw new Error("Device changed");
-  localStorage.removeItem(storageKey(user));
+  return cleanup(user, saved);
 }
