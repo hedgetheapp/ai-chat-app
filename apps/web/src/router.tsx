@@ -30,6 +30,7 @@ import type { PreviewHost } from "./frame/v2/preview-boundary";
 import type { OutboxEngine } from "./lib/outbox";
 import { sanitizeRelativeRedirect } from "./lib/redirect";
 import { LoginScreen } from "./settings/login-screen";
+import { rememberSettingsOrigin } from "./settings/settings-shell";
 import { isDay } from "./tasks/types";
 import { WindowsProvider } from "./windows";
 
@@ -41,6 +42,12 @@ const LazyDetailRoute = lazy(async () => ({
 }));
 const LazyRevisionReviewRoute = lazy(async () => ({
   default: (await import("./documents/revision-review-screen")).RevisionReviewRoute,
+}));
+const LazyNotificationsScreen = lazy(async () => ({
+  default: (await import("./settings/notifications-screen")).NotificationsScreen,
+}));
+const LazyPushBoard = lazy(async () => ({
+  default: (await import("./lib/push/board-landing")).PushBoardLanding,
 }));
 const LazyOutboxScreen = lazy(async () => ({
   default: (await import("./outbox/outbox-screen")).OutboxScreen,
@@ -248,6 +255,36 @@ function buildRouteTree(options?: AppRouterOptions) {
     ),
   });
 
+  const notificationsRoute = createRoute({
+    getParentRoute: () => rootRoute,
+    path: "/settings/notifications",
+    component: () => (
+      <RouteContent>
+        <LazyNotificationsScreen />
+      </RouteContent>
+    ),
+  });
+  const boardRoute = createRoute({
+    getParentRoute: () => rootRoute,
+    path: "/board",
+    validateSearch: (search: Record<string, unknown>): { case?: string } => {
+      // TanStack's default search parser may coerce numeric-looking identifiers.
+      return typeof search.case === "string" || typeof search.case === "number"
+        ? { case: String(search.case) }
+        : {};
+    },
+    component: () => {
+      const id = useRouterState({
+        select: (s) => new URLSearchParams(s.location.searchStr).get("case"),
+      });
+      return (
+        <RouteContent>
+          <LazyPushBoard caseId={id || undefined} />
+        </RouteContent>
+      );
+    },
+  });
+
   const settingsRoute = createRoute({
     getParentRoute: () => rootRoute,
     path: "/settings",
@@ -369,6 +406,8 @@ function buildRouteTree(options?: AppRouterOptions) {
     settingsSetupRoute,
     settingsMembersRoute,
     settingsRolesRoute,
+    notificationsRoute,
+    boardRoute,
     settingsAccountRoute,
     settingsProviderDisableRoute,
     settingsMemberArchiveRoute,
@@ -380,10 +419,14 @@ function buildRouteTree(options?: AppRouterOptions) {
 
 export function createAppRouter(options?: AppRouterOptions) {
   const routeTree = buildRouteTree(options);
-  return createRouter({
+  const app = createRouter({
     routeTree,
     history: options?.history,
   });
+  app.subscribe("onBeforeNavigate", ({ fromLocation, toLocation }) =>
+    rememberSettingsOrigin(app, fromLocation, toLocation),
+  );
+  return app;
 }
 
 export const router = createAppRouter();

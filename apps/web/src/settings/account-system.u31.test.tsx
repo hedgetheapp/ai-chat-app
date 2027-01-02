@@ -123,7 +123,16 @@ describe("U-31 アカウントの稼働情報", () => {
     });
     const nav = within(list).getByRole("navigation", { name: "設定ナビゲーション" });
     const links = within(nav).getAllByRole("link");
-    expect(links).toHaveLength(5);
+    expect(links).toHaveLength(6);
+    expect(links.map((link) => link.getAttribute("href"))).toEqual([
+      "/settings/members",
+      "/settings/roles",
+      "/settings/providers",
+      "/settings/notifications",
+      "/outbox",
+      "/settings/account",
+    ]);
+    expect(within(nav).getByRole("link", { name: "通知" })).not.toHaveAttribute("aria-current");
     expect(within(nav).queryByRole("link", { name: "稼働情報" })).toBeNull();
     const accountLink = within(nav).getByRole("link", { name: "アカウント" });
     expect(emphasized(links)).toEqual([accountLink]);
@@ -139,7 +148,19 @@ describe("U-31 アカウントの稼働情報", () => {
     // 現在地の担い手の検証が目的なので、隠れた側も対象に含めて引く。
     const nav = within(list).getByRole("navigation", { name: "設定ナビゲーション", hidden: true });
     const links = within(nav).getAllByRole("link", { hidden: true });
-    expect(links).toHaveLength(6);
+    expect(links).toHaveLength(7);
+    expect(links.map((link) => link.getAttribute("href"))).toEqual([
+      "/settings/members",
+      "/settings/roles",
+      "/settings/providers",
+      "/settings/notifications",
+      "/outbox",
+      "/settings/account",
+      "/settings/account#account-system",
+    ]);
+    expect(within(nav).getByRole("link", { name: "通知", hidden: true })).not.toHaveAttribute(
+      "aria-current",
+    );
     const systemLink = within(nav).getByRole("link", { name: "稼働情報", hidden: true });
     expect(emphasized(links)).toEqual([systemLink]);
   });

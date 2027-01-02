@@ -19,6 +19,45 @@ export const NotificationPreferencesResponseSchema = NotificationPreferencesSche
   updated_at: timestamp,
 });
 
+// Endpoint fingerprints are SHA-256 of exact UTF-8 endpoint bytes.
+// Generations are monotonically increasing server-side revocation epochs.
+export const PushFingerprintSchema = z.string().regex(/^[0-9a-f]{64}$/);
+export const PushGenerationSchema = z.number().int().min(0).max(Number.MAX_SAFE_INTEGER);
+export const PushFingerprintLookupInputSchema = z.strictObject({
+  fingerprint: PushFingerprintSchema,
+});
+const fenceObservation = {
+  generation: PushGenerationSchema,
+  phase: z.enum(["ready", "closing"]),
+};
+export const PushFingerprintLookupResponseSchema = z.discriminatedUnion("status", [
+  z.strictObject({ status: z.literal("matched"), id: nonblank, ...fenceObservation }),
+  z.strictObject({ status: z.literal("missing"), ...fenceObservation }),
+  z.strictObject({ status: z.literal("ambiguous"), ...fenceObservation }),
+]);
+export const PushFenceBeginSchema = z.strictObject({
+  fingerprint: PushFingerprintSchema,
+  expected_generation: PushGenerationSchema,
+  token: z.uuid(),
+});
+export const PushFenceGuardSchema = z.strictObject({
+  fingerprint: PushFingerprintSchema,
+  generation: PushGenerationSchema,
+  token: z.uuid(),
+});
+// Explicit recovery of an already-closing, uniquely identified Web Push row.
+// The response uses PushFenceGuardSchema, never the ordinary lookup contract.
+export const PushFenceResumeSchema = z.strictObject({
+  fingerprint: PushFingerprintSchema,
+  generation: PushGenerationSchema.min(1),
+  id: z.string().min(1),
+});
+export const PushFenceResponseSchema = z.strictObject(fenceObservation);
+export type PushFingerprintLookupResponse = z.infer<typeof PushFingerprintLookupResponseSchema>;
+export type PushFenceBegin = z.infer<typeof PushFenceBeginSchema>;
+export type PushFenceGuard = z.infer<typeof PushFenceGuardSchema>;
+export type PushFenceResume = z.infer<typeof PushFenceResumeSchema>;
+
 // A Web Push endpoint is an HTTPS URL; an FCM registration token is opaque.
 export const PushSubscriptionInputSchema = z.discriminatedUnion("channel", [
   z.object({
@@ -26,6 +65,7 @@ export const PushSubscriptionInputSchema = z.discriminatedUnion("channel", [
     endpoint: z.url({ protocol: /^https$/ }),
     p256dh: nonblank,
     auth: nonblank,
+    fence_generation: PushGenerationSchema.optional(),
     device_label: nonblank.nullish(),
   }),
   z.object({
