@@ -39,8 +39,8 @@ jobs:
       - name: Typecheck
         run: pnpm typecheck
 
-  test-worker:
-    name: test-worker
+  test-worker-unit-seatpush:
+    name: test-worker-unit-seatpush
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -58,8 +58,53 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Test worker
-        run: pnpm --filter @ai-chat-app/worker test
+      - name: Test worker unit and seat-push integration
+        run: |
+          pnpm --filter @ai-chat-app/worker exec vitest run --exclude 'test/**'
+          pnpm --filter @ai-chat-app/worker exec vitest run test/seat-push.integration.test.ts
+
+  test-worker-integration-shard:
+    name: test-worker-integration-shard (${{ matrix.shard }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "pnpm"
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Test worker integration shard
+        run: pnpm --filter @ai-chat-app/worker exec vitest run test/ --exclude 'test/seat-push.integration.test.ts' --shard=${{ matrix.shard }}/3
+
+  test-worker:
+    name: test-worker
+    runs-on: ubuntu-latest
+    needs: [test-worker-unit-seatpush, test-worker-integration-shard]
+    if: always() && !cancelled()
+    steps:
+      - name: Require both worker test results to succeed
+        env:
+          UNIT_SEATPUSH_RESULT: ${{ needs.test-worker-unit-seatpush.result }}
+          INTEGRATION_SHARD_RESULT: ${{ needs.test-worker-integration-shard.result }}
+        shell: bash
+        run: |
+          if [[ "$UNIT_SEATPUSH_RESULT" != success || "$INTEGRATION_SHARD_RESULT" != success ]]; then
+            printf 'Worker tests did not succeed: unit-seatpush=%s integration-shards=%s\n' "$UNIT_SEATPUSH_RESULT" "$INTEGRATION_SHARD_RESULT" >&2
+            exit 1
+          fi
 
   test-web:
     name: test-web
