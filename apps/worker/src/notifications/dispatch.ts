@@ -121,10 +121,14 @@ export async function deliverDueNotifications(
     return result.meta.changes === rows.length;
   }
 
-  // Only the live owner knows that beforeSend aborted before POST, or that
-  // the batch was explicitly rejected. A lost beforeSend reply can leave
-  // either the lease or its generation-checked sending token in storage.
-  async function recordRecovery(rows: DueRow[], sending: string, outcome: "unsent" | "rejected") {
+  // Only a beforeSend abort can recover immediately from either claim.
+  // Once a POST started, even a different device's preparation failure
+  // must keep the sending token and the original retry deadline.
+  async function recordRecovery(
+    rows: DueRow[],
+    sending: string,
+    outcome: "unsent" | "rejected" | "preparation_failed",
+  ) {
     const due = outcome === "unsent" ? stamp : deadline;
     const ids = JSON.stringify(rows.map((row) => row.id));
     const owned = outcome === "unsent" ? [lease, sending] : [sending];
@@ -152,7 +156,7 @@ export async function deliverDueNotifications(
       if (results.length !== rows.length) return "claim_lost";
       for (const row of results) {
         // A retry move may itself have succeeded before its reply was lost.
-        if (outcome === "rejected" && row.deliver_after === `retry:${due}`) continue;
+        if (outcome !== "unsent" && row.deliver_after === `retry:${due}`) continue;
         if (!owned.includes(row.deliver_after)) return "claim_lost";
         if (!row.recorded) return "record_failed";
       }
@@ -190,7 +194,7 @@ export async function deliverDueNotifications(
              OR deliver_after BETWEEN 'retry:' AND ?
              OR deliver_after BETWEEN 'lease:' AND ?
              OR ((deliver_after GLOB 'sending:*' OR deliver_after GLOB 'lease:*')
-               AND ${ownsRecovery} AND ${recoveryOutcome} IN ('unsent', 'rejected')
+               AND ${ownsRecovery} AND ${recoveryOutcome} IN ('unsent', 'rejected', 'preparation_failed')
                AND ${recoveryDue} <= ?)
            ) AND ${currentPreferences}
            RETURNING id, kind, title, body, target_path`,
@@ -298,28 +302,28 @@ export async function deliverDueNotifications(
       }
       return { status: "sent", notifications: active.length, ...counts } as const;
     }
-    // A mixed rejection can retry only after each expired generation was
-    // deleted, replaced or marked for DELETE. Keep an unproven batch closed.
-    const hold = unknown > 0 || (delivery.rejected > 0 && delivery.retirementUnconfirmed);
+    // Neither a rejection nor a preparation failure permits replay until
+    // each expired generation was deleted, replaced or marked for DELETE.
+    const retryOutcome =
+      delivery.rejected > 0 ? "rejected" : delivery.unsent > 0 ? "preparation_failed" : null;
+    const hold = unknown > 0 || (retryOutcome !== null && delivery.retirementUnconfirmed);
     const status = hold ? "unknown" : failed ? "failed" : "noop";
     let next = expired ? "expired" : "noop";
     if (hold) next = "unknown";
     else if (failed) next = `${claim === lease ? "unsent" : "retry"}:${deadline}`;
-    // failed also includes preparation and retirement work. Only a provider
-    // rejection can supply the queue owner's proof for a lost retry move.
-    const rejected = claim === sending && delivery.rejected > 0 && !hold;
+    const recovery = claim === sending && !hold ? retryOutcome : null;
     try {
       if (await move(active, next)) return { status, ...counts } as const;
     } catch (error) {
       // If both retirement and queue storage fail, the pre-POST guards
       // remain authoritative. Do not infer an empty destination list.
-      if (!rejected) {
+      if (!recovery) {
         if (!retirementPending) throw error;
         return { status: "record_failed", ...counts } as const;
       }
     }
-    if (rejected) {
-      return { status: await recordRecovery(active, sending, "rejected"), ...counts } as const;
+    if (recovery) {
+      return { status: await recordRecovery(active, sending, recovery), ...counts } as const;
     }
     if (claim === lease && (await refresh())) continue;
     return { status: "claim_lost", ...counts } as const;

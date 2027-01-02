@@ -269,6 +269,46 @@ describe("notification routes", () => {
     },
   );
 
+  it("lists only the caller's subscription receipts in creation order without secrets", async () => {
+    const browser = (await (await subscribe(web)).json()) as { id: string };
+    const mobile = (await (await subscribe(fcm)).json()) as { id: string };
+    // The test clock is fixed. Make the second registration older and guarded.
+    const earlier = new Date(now - 1000).toISOString();
+    sqlite
+      .prepare("UPDATE push_subscriptions SET created_at = ?, last_used_at = ? WHERE id = ?")
+      .run(`${earlier}#posting:private`, stamp, mobile.id);
+    owner = "other";
+    expect((await subscribe({ ...fcm, endpoint: "other-token" })).status).toBe(201);
+    owner = "owner";
+
+    const response = await request("subscriptions");
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual([
+      {
+        id: mobile.id,
+        channel: "fcm",
+        device_label: fcm.device_label,
+        created_at: earlier,
+        last_used_at: stamp,
+      },
+      {
+        id: browser.id,
+        channel: "web_push",
+        device_label: null,
+        created_at: stamp,
+        last_used_at: null,
+      },
+    ]);
+  });
+
+  it("returns an empty list when the caller has no subscriptions", async () => {
+    await subscribe(web);
+    owner = "other";
+    const response = await request("subscriptions");
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual([]);
+  });
+
   it("records missing credentials as a safe no-op for tests and real dispatch", async () => {
     const info = vi.spyOn(console, "info").mockImplementation(() => {});
     await subscribe(web);
@@ -1227,11 +1267,7 @@ describe("pending subscription retirement", () => {
       .run(second);
   }
 
-  function mixedRetryFailure(mode: "exception" | "ignored" | "committed") {
-    addSecond();
-    fetchMock.mockImplementation(
-      async (url) => new Response(null, { status: url === second ? 503 : 410 }),
-    );
+  function failRetryMove(mode: "exception" | "ignored" | "committed") {
     if (mode === "committed") {
       afterQueueWrite
         .mockImplementationOnce(async () => {})
@@ -1241,6 +1277,14 @@ describe("pending subscription retirement", () => {
         WHEN NEW.deliver_after GLOB 'retry:*'
         BEGIN SELECT RAISE(${mode === "ignored" ? "IGNORE" : "ABORT, 'retry unavailable'"}); END`);
     }
+  }
+
+  function mixedRetryFailure(mode: "exception" | "ignored" | "committed") {
+    addSecond();
+    fetchMock.mockImplementation(
+      async (url) => new Response(null, { status: url === second ? 503 : 410 }),
+    );
+    failRetryMove(mode);
   }
 
   beforeEach(async () => {
@@ -1372,6 +1416,97 @@ describe("pending subscription retirement", () => {
           due,
         });
       }
+    },
+  );
+
+  async function expireWebPushAndFailFirstAuthorization() {
+    configureFcm();
+    await subscribe(fcm);
+    let authorizations = 0;
+    fetchMock.mockImplementation(async (url) => {
+      if (url === web.endpoint) return new Response(null, { status: 410 });
+      if (url === env.FCM_TOKEN_URI) {
+        return ++authorizations === 1
+          ? new Response(null, { status: 503 })
+          : Response.json({ access_token: "dummy-access" });
+      }
+      return Response.json({ name: "dummy" });
+    });
+  }
+
+  it("holds an unsent FCM device when the 410 retirement is unconfirmed", async () => {
+    await expireWebPushAndFailFirstAuthorization();
+    afterSubscriptionDelete.mockRejectedValueOnce(new Error("lost DELETE response"));
+    afterRetirementRead.mockRejectedValueOnce(new Error("read unavailable"));
+    expect(await dispatchOwnerNotification(env, owner, event, now)).toMatchObject({
+      status: "unknown",
+      expiryObserved: 1,
+      retirementPending: 1,
+    });
+    expect(queue()).toMatchObject([{ deliver_after: "unknown", created_at: stamp, sent_at: null }]);
+    expect((await deliverDueNotifications(env, owner, end)).status).toBe("empty");
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(["exception", "ignored", "committed"] as const)(
+    "recovers only the unsent FCM device after a deleted 410 and a lost retry move (%s)",
+    async (mode) => {
+      await expireWebPushAndFailFirstAuthorization();
+      failRetryMove(mode);
+
+      const first = await dispatchOwnerNotification(env, owner, event, now);
+      expect(first).toEqual({
+        status: "failed",
+        sent: 0,
+        skipped: 0,
+        failed: 1,
+        expiryObserved: 1,
+        expired: 1,
+      });
+      expect(sqlite.prepare("SELECT endpoint FROM push_subscriptions").all()).toEqual([
+        { endpoint: fcm.endpoint },
+      ]);
+      expect(fetchMock.mock.calls.map(([url]) => url).sort()).toEqual([
+        env.FCM_TOKEN_URI,
+        web.endpoint,
+      ]);
+      const [row] = queue();
+      const due = new Date(later).toISOString();
+      expect(row?.sent_at).toBeNull();
+      if (mode === "committed") {
+        expect(afterQueueWrite).toHaveBeenCalledTimes(2);
+        expect(row).toMatchObject({ deliver_after: `retry:${due}`, created_at: stamp });
+      } else {
+        expect(row?.deliver_after).toMatch(/^sending:/);
+        expect(JSON.parse(String(row?.created_at).slice(stamp.length + 1)).recovery).toEqual({
+          owner: [row?.id, row?.deliver_after],
+          outcome: "preparation_failed",
+          due,
+        });
+      }
+
+      sqlite.exec("DROP TRIGGER IF EXISTS fail_retry");
+      expect((await deliverDueNotifications(env, owner, later - 1)).status).toBe("empty");
+      await request("preferences", "PUT", prefs);
+      expect((await deliverDueNotifications(env, owner, later)).status).toBe("quiet");
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      await request("preferences", "PUT", { ...prefs, quiet_hours_enabled: false });
+      expect(await deliverDueNotifications(env, owner, later + 1)).toMatchObject({
+        status: "sent",
+        notifications: 1,
+        sent: 1,
+      });
+      expect((await deliverDueNotifications(env, owner, end)).status).toBe("empty");
+      expect(fetchMock.mock.calls.slice(2).map(([url]) => url)).toEqual([
+        env.FCM_TOKEN_URI,
+        "https://fcm.example.invalid/v1/projects/test-project/messages:send",
+      ]);
+      expect(JSON.parse(String(fetchMock.mock.calls[3]?.[1].body)).message.token).toBe(
+        fcm.endpoint,
+      );
+      expect(queue()).toMatchObject([
+        { id: row?.id, dedupe_key: event.dedupe_key, sent_at: new Date(later + 1).toISOString() },
+      ]);
     },
   );
 

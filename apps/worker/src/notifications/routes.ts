@@ -9,6 +9,8 @@ import { getPreferences, savePreferences, validTimezone } from "./preferences";
 import { sendPush } from "./providers";
 
 const base = "/api/v1/notifications";
+const subscriptionColumns = `id, channel, device_label,
+  substr(created_at, 1, instr(created_at || '#', '#') - 1) AS created_at, last_used_at`;
 
 export function registerNotificationRoutes(app: Hono<AppEnv>, { now = Date.now } = {}): void {
   app.get(`${base}/preferences`, async (c) => {
@@ -24,6 +26,16 @@ export function registerNotificationRoutes(app: Hono<AppEnv>, { now = Date.now }
     return c.json(await savePreferences(c.env.APP_DB, c.get("appUserId"), parsed.data, now()));
   });
 
+  app.get(`${base}/subscriptions`, async (c) => {
+    const { results } = await c.env.APP_DB.prepare(
+      `SELECT ${subscriptionColumns} FROM push_subscriptions
+       WHERE user_id = ? ORDER BY created_at ASC, id ASC`,
+    )
+      .bind(c.get("appUserId"))
+      .all();
+    return c.json(results.map((row) => PushSubscriptionResponseSchema.parse(row)));
+  });
+
   app.post(`${base}/subscriptions`, async (c) => {
     const parsed = PushSubscriptionInputSchema.safeParse(await c.req.json().catch(() => null));
     if (!parsed.success) return c.json({ error: "validation_error" }, 400);
@@ -37,8 +49,7 @@ export function registerNotificationRoutes(app: Hono<AppEnv>, { now = Date.now }
          p256dh = excluded.p256dh, auth = excluded.auth, device_label = excluded.device_label
        WHERE push_subscriptions.user_id = excluded.user_id
          AND push_subscriptions.channel = excluded.channel
-       RETURNING id, channel, device_label,
-         substr(created_at, 1, instr(created_at || '#', '#') - 1) AS created_at, last_used_at`,
+       RETURNING ${subscriptionColumns}`,
     )
       .bind(
         id,

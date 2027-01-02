@@ -240,6 +240,7 @@ export async function sendPush(
   const sent: string[] = [];
   let skipped = 0;
   let failed = 0;
+  let unsent = 0;
   let rejected = 0;
   let unknown = 0;
   let expired = 0;
@@ -287,6 +288,7 @@ export async function sendPush(
       }
     } catch {
       // Preparation (including OAuth) failed before any push to this device.
+      unsent++;
       failed++;
       continue;
     }
@@ -351,6 +353,7 @@ export async function sendPush(
     sent: sent.length,
     skipped,
     failed,
+    unsent,
     rejected,
     retirementUnconfirmed,
     unknown,
