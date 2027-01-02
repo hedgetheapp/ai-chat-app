@@ -360,7 +360,7 @@ describe("S3 ProvidersScreen key branches", () => {
     vi.unstubAllGlobals();
   });
 
-  it("defaults provider details to closed and offers six settings destinations", async () => {
+  it("defaults provider details to closed and offers seven settings destinations", async () => {
     stubViewportWidth(390);
     mockSettingsApis({
       getProviders: async () => jsonResponse({ providers: [makeProvider({ id: "prov-1" })] }),
@@ -382,9 +382,19 @@ describe("S3 ProvidersScreen key branches", () => {
       "メンバー›",
       "役割›",
       "AI接続›",
+      "通知›",
       "送信箱›",
       "アカウント›",
       "稼働情報›",
+    ]);
+    expect(nav.getAllByRole("link").map((link) => link.getAttribute("href"))).toEqual([
+      "/settings/members",
+      "/settings/roles",
+      "/settings/providers",
+      "/settings/notifications",
+      "/outbox",
+      "/settings/account",
+      "/settings/account#account-system",
     ]);
     expect(nav.getByRole("link", { name: "送信箱" })).toHaveAttribute("href", "/outbox");
     expect(nav.getByRole("link", { name: "稼働情報" })).toHaveAttribute(
@@ -393,7 +403,7 @@ describe("S3 ProvidersScreen key branches", () => {
     );
   });
 
-  it("offers five settings destinations on a wide viewport (no 稼働情報 row in PC nav)", async () => {
+  it("offers six settings destinations on a wide viewport (no 稼働情報 row in PC nav)", async () => {
     stubViewportWidth(1440);
     mockSettingsApis({
       getProviders: async () => jsonResponse({ providers: [makeProvider({ id: "prov-1" })] }),
@@ -405,8 +415,17 @@ describe("S3 ProvidersScreen key branches", () => {
       "メンバー›",
       "役割›",
       "AI接続›",
+      "通知›",
       "送信箱›",
       "アカウント›",
+    ]);
+    expect(nav.getAllByRole("link").map((link) => link.getAttribute("href"))).toEqual([
+      "/settings/members",
+      "/settings/roles",
+      "/settings/providers",
+      "/settings/notifications",
+      "/outbox",
+      "/settings/account",
     ]);
     expect(nav.queryByRole("link", { name: "稼働情報" })).toBeNull();
   });
@@ -456,7 +475,7 @@ describe("S3 ProvidersScreen key branches", () => {
     },
   );
 
-  it("separates all six category routes from /settings so narrow view shows AI接続 detail", async () => {
+  it("separates all seven category routes from /settings so narrow view shows AI接続 detail", async () => {
     stubViewportWidth(390);
     mockSettingsApis({
       getProviders: async () => jsonResponse({ providers: [makeProvider({ id: "prov-1" })] }),
@@ -466,7 +485,20 @@ describe("S3 ProvidersScreen key branches", () => {
 
     const nav = within(screen.getByTestId("settings-tabs"));
     const links = nav.getAllByRole("link");
-    expect(links).toHaveLength(6);
+    expect(links).toHaveLength(7);
+    expect(links.map((link) => link.getAttribute("href"))).toEqual([
+      "/settings/members",
+      "/settings/roles",
+      "/settings/providers",
+      "/settings/notifications",
+      "/outbox",
+      "/settings/account",
+      "/settings/account#account-system",
+    ]);
+    expect(nav.getByRole("link", { name: "通知" })).toHaveAttribute(
+      "href",
+      "/settings/notifications",
+    );
     for (const link of links) {
       expect(link.getAttribute("href")).not.toBe("/settings");
     }

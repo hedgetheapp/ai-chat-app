@@ -1,6 +1,7 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { afterEach, expect, it, vi } from "vitest";
+import * as push from "../lib/push/device";
 import { NotificationsScreen } from "./notifications-screen";
 
 vi.mock("./settings-shell", () => ({
@@ -111,4 +112,43 @@ it("retries only the failed device list and keeps the edited time", async () => 
   expect(preferenceReads).toBe(1);
   expect(screen.getByLabelText("開始")).toHaveValue("21:30");
   expect(screen.queryByRole("alert")).toBeNull();
+});
+
+it("shows the pending OFF cleanup on re-entry and retries it instead of creating a subscription", async () => {
+  const list = [
+    {
+      id: "old-device",
+      channel: "web_push",
+      device_label: "端末",
+      created_at: initial.updated_at,
+      last_used_at: null,
+    },
+  ];
+  api(list);
+  const read = vi
+    .spyOn(push, "currentDevice")
+    .mockResolvedValue({ kind: "cleanup", id: "old-device" });
+  const remove = vi.spyOn(push, "disablePush").mockImplementation(async () => {
+    read.mockResolvedValue({ kind: "off" });
+  });
+  const enable = vi.spyOn(push, "enablePush");
+  render(<NotificationsScreen />);
+  const button = await screen.findByRole("button", { name: "解除を再試行" });
+  expect(screen.getByText("解除未完")).toBeVisible();
+  expect(screen.getByRole("switch", { name: "この端末" })).toBeDisabled();
+  fireEvent.click(button);
+  await waitFor(() => expect(screen.queryByText("解除未完")).toBeNull());
+  expect(remove).toHaveBeenCalledWith("user", "old-device");
+  expect(enable).not.toHaveBeenCalled();
+});
+
+it("exposes explicit recovery choices instead of treating an unknown registration as OFF", async () => {
+  api([]);
+  vi.spyOn(push, "currentDevice").mockResolvedValue({ kind: "unknown", recoverable: true });
+  const recover = vi.spyOn(push, "reconcileAndDisablePush").mockResolvedValue(undefined);
+  render(<NotificationsScreen />);
+  expect(await screen.findByRole("button", { name: "照合・登録" })).toBeEnabled();
+  expect(screen.getByRole("switch", { name: "この端末" })).toBeDisabled();
+  fireEvent.click(screen.getByRole("button", { name: "照合・解除" }));
+  await waitFor(() => expect(recover).toHaveBeenCalledWith("user"));
 });

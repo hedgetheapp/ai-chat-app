@@ -167,6 +167,31 @@
   pointer-events: none;
   overflow: clip;
   max-height: 100%;
+  min-height: 60vh;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px;
+  background: #f6f8fc;
+  border-radius: 12px;
+}
+.settings-backdrop-chat header {
+  font-weight: 600;
+  border-bottom: 1px solid #dde2ec;
+  padding-bottom: 12px;
+}
+.settings-backdrop-chat p {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-width: 70%;
+  margin: 0;
+  padding: 10px 14px;
+  border-radius: 12px;
+  background: white;
+}
+.settings-backdrop-chat p[data-own="true"] {
+  align-self: flex-end;
+  background: #d7e5ff;
 }
 .notification-form {
   display: grid;
@@ -281,6 +306,12 @@
   }
   .settings-window::backdrop {
     background: rgb(35 48 69 / 22%);
+  }
+  /* S13 owns its existing viewport layer (45) and focus while our native
+     top layer is released. The settings DOM is still visible but inert. */
+  .settings-window[data-suspended="true"] {
+    z-index: 30;
+    pointer-events: none;
   }
   .settings-window header:first-child {
     padding-right: 40px;

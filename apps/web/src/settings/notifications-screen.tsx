@@ -4,7 +4,15 @@ import type {
   PushSubscriptionResponse,
 } from "@ai-chat-app/shared";
 import { useEffect, useRef, useState } from "react";
-import { canEnablePush, currentDevice, disablePush, enablePush } from "../lib/push/device";
+import {
+  canEnablePush,
+  currentDevice,
+  type DeviceState,
+  disablePush,
+  enablePush,
+  reconcileAndDisablePush,
+  reconcilePush,
+} from "../lib/push/device";
 import { preferences, savePreferences, subscriptions, testNotification } from "./notifications-api";
 import { SettingsShell } from "./settings-shell";
 
@@ -98,17 +106,17 @@ export function NotificationsScreen() {
   const [device, setDevice] = useState<{
     rows: PushSubscriptionResponse[];
     user: string;
-    row: PushSubscriptionResponse | null;
+    state: DeviceState;
   } | null>(null);
   useEffect(() => {
     if (!user || !rows) return;
     let valid = true;
     void currentDevice(user, rows).then(
-      (row) => {
-        if (valid) setDevice({ rows, user, row });
+      (state) => {
+        if (valid) setDevice({ rows, user, state });
       },
       () => {
-        if (valid) setDevice({ rows, user, row: null });
+        if (valid) setDevice({ rows, user, state: { kind: "unknown", recoverable: false } });
       },
     );
     return () => {
@@ -116,7 +124,21 @@ export function NotificationsScreen() {
     };
   }, [rows, user]);
   const verified = device !== null && device.rows === rows && device.user === user;
-  const own = verified ? device.row : null;
+  const state = verified ? device.state : null;
+  const registered = state?.kind === "registered";
+  const changeDevice = (action: () => Promise<unknown>) => {
+    void act(async () => {
+      try {
+        await action();
+        return "";
+      } finally {
+        // Success or loss of response: GET and browser identity are authoritative.
+        // No optimistic OFF or new registration after a partial removal.
+        setRows(null);
+        retryList((n) => n + 1);
+      }
+    }, "この端末の通知設定を変更できませんでした");
+  };
   return (
     <SettingsShell>
       <form
@@ -135,24 +157,67 @@ export function NotificationsScreen() {
           <div className="notification-card">
             <Switch
               name="この端末"
-              checked={Boolean(own)}
+              checked={registered}
               disabled={
-                busy || !verified || !form || !rows || listError || (!own && !canEnablePush())
+                busy ||
+                !state ||
+                !user ||
+                listError ||
+                (state.kind !== "registered" && (state.kind !== "off" || !canEnablePush()))
               }
               change={(on) => {
-                if (!form || !rows) return;
-                void act(async () => {
-                  if (on) {
-                    const row = await enablePush(form.user_id);
-                    setRows((all) => [...(all ?? []).filter((r) => r.id !== row.id), row]);
-                  } else if (own) {
-                    await disablePush(form.user_id, own);
-                    setRows((all) => (all ?? []).filter((r) => r.id !== own.id));
-                  }
-                  return "";
-                }, "この端末の通知設定を変更できませんでした");
+                if (!user) return;
+                if (on && state?.kind === "off") changeDevice(() => enablePush(user));
+                else if (!on && state?.kind === "registered")
+                  changeDevice(() => disablePush(user, state.row.id));
               }}
             />
+            {state?.kind === "unknown" && (
+              <div className="notification-row" role="status">
+                <span>この端末の登録状態を照合できません</span>
+                {state.recoverable && user ? (
+                  <div className="notification-times">
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => changeDevice(() => reconcilePush(user))}
+                    >
+                      照合・登録
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => changeDevice(() => reconcileAndDisablePush(user))}
+                    >
+                      照合・解除
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => {
+                      setRows(null);
+                      retryList((n) => n + 1);
+                    }}
+                  >
+                    再取得
+                  </button>
+                )}
+              </div>
+            )}
+            {state?.kind === "cleanup" && user && (
+              <div className="notification-row" role="status">
+                <span>解除未完</span>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => changeDevice(() => disablePush(user, state.id))}
+                >
+                  解除を再試行
+                </button>
+              </div>
+            )}
             <div className="notification-row">
               <span>登録端末</span>
               <span>

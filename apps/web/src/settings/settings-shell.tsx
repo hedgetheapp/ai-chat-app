@@ -15,9 +15,20 @@ import {
   Users,
   X,
 } from "lucide-react";
-import { type ReactNode, useLayoutEffect, useRef, useSyncExternalStore } from "react";
+import {
+  type ReactNode,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
+import { fetchConversations } from "../conversation/api";
 import { useOutboxPendingCount } from "../frame";
+import { fetchJson, isRecord } from "../lib/api-client";
+import { sanitizeRelativeRedirect } from "../lib/redirect";
 import { cn } from "../lib/utils";
+import { useWindows } from "../windows";
 import "./settings.css";
 
 /** 設定のトップ（カテゴリ一覧）を表すパス。狭い画面ではこのパスのときだけ一覧を出す。 */
@@ -265,23 +276,10 @@ function isSecretField(source: HTMLInputElement | HTMLTextAreaElement) {
   );
 }
 
-function copyPaneVisual(
-  source: Node,
-  doc: Document,
-  scroll: PaneSnapshot["scroll"],
-  chatBackdrop = false,
-): Node | null {
+function copyPaneVisual(source: Node, doc: Document, scroll: PaneSnapshot["scroll"]): Node | null {
   if (source.nodeType === 3) return doc.createTextNode(source.textContent ?? "");
   if (!(source instanceof Element)) return null;
   const tag = source.localName;
-  if (chatBackdrop) {
-    // Exclude draft/secret controls and unpainted conversation history.
-    if (source.matches("form, input, textarea, select, [contenteditable], img, canvas, dialog"))
-      return null;
-    const box = source.getBoundingClientRect();
-    if (box.height && (box.bottom < 0 || box.top > (doc.defaultView?.innerHeight ?? 0)))
-      return null;
-  }
   // コピー元がすでに隠しているサブツリーや、別レイヤーを開く中身は複製しない。
   if (
     source.hasAttribute("hidden") ||
@@ -362,7 +360,7 @@ function copyPaneVisual(
     copy.value = isSecretField(source) ? (source.value ? "••••••••" : "") : source.value;
   } else {
     for (const child of Array.from(source.childNodes)) {
-      const visual = copyPaneVisual(child, doc, scroll, chatBackdrop);
+      const visual = copyPaneVisual(child, doc, scroll);
       if (visual) copy.appendChild(visual);
     }
   }
@@ -560,10 +558,26 @@ const activePane = "visible opacity-100";
 const inactivePane =
   "pointer-events-none invisible absolute inset-0 overflow-clip opacity-0 min-[960px]:pointer-events-auto min-[960px]:visible min-[960px]:static min-[960px]:overflow-visible min-[960px]:opacity-100";
 
-// A presentation-only copy lives for one visit. No handlers, active forms,
-// durable storage or additional chat fetches are attached to the backdrop.
-const origins = new WeakMap<object, { href: string; visual: Node | null }>();
+// Only the same-tab, exact history entry can restore an origin across reload.
+// No conversation contents are persisted. Direct entry defaults to main chat.
+const origins = new WeakMap<object, string>();
+const originKey = "settings:origin";
 const inSettings = (path: string) => /^\/settings(?:\/|$)/.test(path);
+function validOrigin(href: unknown) {
+  const safe = sanitizeRelativeRedirect(href);
+  if (!safe) return undefined;
+  const path = safe.split(/[?#]/, 1)[0] ?? "";
+  return path === "/" || /^\/projects\/[^/]+$/.test(path) ? safe : undefined;
+}
+function storedOrigin(location: ParsedLocation): string | undefined {
+  try {
+    const key = location.state.__TSR_key;
+    const saved: unknown = JSON.parse(sessionStorage.getItem(originKey) ?? "null");
+    if (key && isRecord(saved) && saved.key === key) return validOrigin(saved.href);
+  } catch {
+    // Storage may be disabled. The in-memory visit still has its origin.
+  }
+}
 export function rememberSettingsOrigin(
   router: object,
   from: ParsedLocation | undefined,
@@ -571,17 +585,133 @@ export function rememberSettingsOrigin(
 ) {
   if (!inSettings(to.pathname)) {
     origins.delete(router);
+    try {
+      sessionStorage.removeItem(originKey);
+    } catch {
+      /* no persistent state needed */
+    }
     return;
   }
-  if (!from || inSettings(from.pathname)) return;
-  origins.delete(router);
-  if (from.pathname !== "/" && !/^\/projects\/[^/]+$/.test(from.pathname)) return;
-  let visual: Node | null = null;
-  if (typeof document !== "undefined" && desktopQuery()?.matches) {
-    const main = document.querySelector("main");
-    if (main) visual = copyPaneVisual(main, document, [], true);
+  const href =
+    (from && inSettings(from.pathname)
+      ? (origins.get(router) ?? storedOrigin(from))
+      : from && validOrigin(from.href)) ??
+    storedOrigin(to) ??
+    "/";
+  origins.set(router, href);
+  try {
+    const key = to.state.__TSR_key;
+    if (key) sessionStorage.setItem(originKey, JSON.stringify({ key, href }));
+  } catch {
+    // No stored origin is required for the default main return.
   }
-  origins.set(router, { href: from.href, visual });
+}
+
+type ChatBackdrop = { title: string; messages: { id: string; text: string; own: boolean }[] };
+async function readBackdrop(href: string, signal: AbortSignal): Promise<ChatBackdrop | null> {
+  const match = /^\/projects\/([^/?#]+)/.exec(href);
+  const projectId = match?.[1] ? decodeURIComponent(match[1]) : null;
+  // A backdrop is a bounded read, never the live chat/composer or main-init POST.
+  let raw: unknown;
+  if (projectId) {
+    const list = await fetchConversations({ projectId }, signal);
+    raw = list.find((c) => c.scope_type === "project_stream" && c.project_id === projectId);
+  } else {
+    const response = await fetchJson("/api/v1/conversations/main", { cache: "no-store", signal });
+    if (!response.ok || response.redirected || response.parseFailed) return null;
+    raw = response.raw;
+  }
+  if (
+    !isRecord(raw) ||
+    raw.project_id !== projectId ||
+    raw.scope_type !== (projectId ? "project_stream" : "main") ||
+    typeof raw.id !== "string" ||
+    !raw.id ||
+    typeof raw.title !== "string" ||
+    typeof raw.last_server_seq !== "number" ||
+    !Number.isSafeInteger(raw.last_server_seq) ||
+    raw.last_server_seq < 0
+  )
+    return null;
+  const title = raw.title || (projectId ? "プロジェクト会話" : "メイン会話");
+  if (!raw.last_server_seq) return { title, messages: [] };
+  const id = raw.id;
+  const query = new URLSearchParams({ before_seq: String(raw.last_server_seq + 1), limit: "8" });
+  const result = await fetchJson(
+    `/api/v1/conversations/${encodeURIComponent(id)}/messages?${query}`,
+    { cache: "no-store", signal },
+  );
+  if (
+    !result.ok ||
+    result.redirected ||
+    result.parseFailed ||
+    !isRecord(result.raw) ||
+    result.raw.conversation_id !== id ||
+    !Array.isArray(result.raw.messages)
+  )
+    return null;
+  const messages: ChatBackdrop["messages"] = [];
+  for (const item of result.raw.messages.slice(-8)) {
+    if (
+      !isRecord(item) ||
+      item.conversation_id !== id ||
+      item.project_id !== projectId ||
+      typeof item.id !== "string" ||
+      typeof item.content_md !== "string"
+    )
+      return null;
+    if (item.sender_type === "user" || item.sender_type === "ai_member")
+      messages.push({
+        id: item.id,
+        text: item.content_md.slice(0, 600),
+        own: item.sender_type === "user",
+      });
+  }
+  return { title, messages };
+}
+function SettingsChatBackdrop({ href }: { href: string }) {
+  const [chat, setChat] = useState<ChatBackdrop | null>(null);
+  const [settled, settle] = useState(false);
+  useEffect(() => {
+    const ctrl = new AbortController();
+    void readBackdrop(href, ctrl.signal).then(
+      (value) => {
+        if (!ctrl.signal.aborted) {
+          setChat(value);
+          settle(true);
+        }
+      },
+      () => {
+        if (!ctrl.signal.aborted) settle(true);
+      },
+    );
+    return () => ctrl.abort();
+  }, [href]);
+  return (
+    <div
+      aria-hidden="true"
+      inert
+      className="settings-backdrop-chat"
+      data-testid="settings-chat-backdrop"
+    >
+      <header>
+        {chat?.title ?? (href.startsWith("/projects/") ? "プロジェクト会話" : "メイン会話")}
+      </header>
+      {chat ? (
+        chat.messages.length ? (
+          chat.messages.map((m) => (
+            <p key={m.id} data-own={m.own}>
+              {m.text}
+            </p>
+          ))
+        ) : (
+          <p>会話はありません</p>
+        )
+      ) : (
+        <p>{settled ? "会話を取得できませんでした" : "会話を取得中"}</p>
+      )}
+    </div>
+  );
 }
 
 export function SettingsShell({
@@ -599,23 +729,31 @@ export function SettingsShell({
   const { groupRef, exitHostRef } = usePaneGroup(isDetailActive, standalone);
   const router = useRouter();
   const dialog = useRef<HTMLDialogElement>(null);
-  const backdrop = useRef<HTMLDivElement>(null);
-  const origin = origins.get(router);
+  const location = useRouterState({ select: (s) => s.location });
+  const origin = origins.get(router) ?? storedOrigin(location) ?? "/";
+  const { windows, pendingClose } = useWindows();
+  // WindowHost's S13 drawer is a sibling portal, not a child native dialog.
+  // Suspend this top layer while that detail owns focus, keeping this same
+  // settings DOM and all its state. Restore modal ownership on detail close.
+  const suspended =
+    desktop &&
+    (windows.some(
+      (w) => w.presentation === "single-job-detail" && w.displayState !== "minimized",
+    ) ||
+      pendingClose?.key.startsWith("job:") === true);
+  const modal = desktop && !suspended;
   useLayoutEffect(() => {
     const el = dialog.current;
     if (!el) return;
-    if (desktop && el.showModal) el.showModal();
+    if (modal && typeof el.showModal === "function") el.showModal();
     else el.setAttribute("open", "");
-    const parent = backdrop.current;
-    if (desktop && origin?.visual && parent) parent.replaceChildren(origin.visual);
     return () => {
       if (el.open && typeof el.close === "function") el.close();
       else el.removeAttribute("open");
-      parent?.replaceChildren();
     };
-  }, [desktop, origin]);
+  }, [modal]);
   function closeSettings() {
-    void router.navigate({ href: origin?.href ?? "/", replace: true });
+    if (!suspended) void router.navigate({ href: origin, replace: true });
   }
   const listInert = !desktop && isDetailActive;
   const detailInert = !desktop && !isDetailActive;
@@ -623,19 +761,21 @@ export function SettingsShell({
 
   return (
     <>
-      {desktop && (
-        <div aria-hidden="true" inert ref={backdrop} className="settings-backdrop-chat" />
-      )}
+      {desktop && <SettingsChatBackdrop key={origin} href={origin} />}
       <dialog
         ref={dialog}
         aria-label={desktop ? "設定" : undefined}
         role={desktop ? undefined : "presentation"}
+        aria-modal={modal || undefined}
+        aria-hidden={suspended || undefined}
+        inert={suspended || undefined}
+        data-suspended={suspended || undefined}
         className="settings-window"
         onCancel={(event) => {
           if (event.target !== event.currentTarget) return;
           event.preventDefault();
           if (
-            desktop &&
+            modal &&
             !dialog.current?.querySelector('[role="dialog"][aria-modal="true"], dialog[open]')
           )
             closeSettings();
