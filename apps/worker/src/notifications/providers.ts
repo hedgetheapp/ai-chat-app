@@ -250,7 +250,11 @@ export async function sendPush(
   let blocked = 0;
   let started = false;
 
-  function recordRetirement(outcome: "deleted" | "refreshed" | "pending" | "unconfirmed") {
+  function recordRetirement(
+    outcome: "deleted" | "absent" | "refreshed" | "pending" | "unconfirmed",
+  ) {
+    // Absence prevents reselection but does not prove who deleted the row.
+    if (outcome === "absent") return;
     if (outcome === "unconfirmed") retirementUnconfirmed = true;
     if (outcome === "deleted") expired++;
     else {

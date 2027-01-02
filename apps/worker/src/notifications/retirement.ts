@@ -163,13 +163,19 @@ export async function subscriptionGuard(
       console.warn("notification_expiry_record_failed");
     }
     try {
+      // Only an empty lookup across both identifiers proves absence. If they
+      // point to different rows, the first row alone cannot prove a refresh.
       const current = await db
-        .prepare(`SELECT (${matches}) AS same_generation, created_at FROM push_subscriptions
+        .prepare(`SELECT (${matches}) AS same_generation, created_at, COUNT(*) OVER () AS candidates
+          FROM push_subscriptions
           WHERE user_id = ? AND (id = ? OR endpoint = ?)`)
         .bind(...identity, userId, sub.id, sub.endpoint)
-        .first<{ same_generation: number; created_at: string }>();
-      if (current && !current.same_generation) return "refreshed";
-      if (current?.created_at === retiring) return "pending";
+        .first<{ same_generation: number; created_at: string; candidates: number }>();
+      if (current === null) return "absent";
+      if (current.candidates === 1) {
+        if (current.same_generation === 0) return "refreshed";
+        if (current.same_generation === 1 && current.created_at === retiring) return "pending";
+      }
     } catch {
       // Even if all writes fail after POST, the durable posting guard stays
       // closed. An unclassified in-flight request must not age into a resend.

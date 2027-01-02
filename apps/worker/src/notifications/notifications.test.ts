@@ -68,11 +68,15 @@ const fetchMock = vi.fn(
 const afterPreferenceRead = vi.fn(async () => {});
 const afterReservation = vi.fn(async () => {});
 const afterQueueWrite = vi.fn(async () => {});
+const afterSubscriptionDelete = vi.fn(async () => {});
+const afterRetirementRead = vi.fn(async (_row: unknown) => {});
 
 beforeEach(() => {
   afterPreferenceRead.mockReset();
   afterReservation.mockReset();
   afterQueueWrite.mockReset();
+  afterSubscriptionDelete.mockReset();
+  afterRetirementRead.mockReset();
   sqlite = new DatabaseSync(":memory:");
   sqlite.exec(migration);
   const db = {
@@ -97,10 +101,14 @@ beforeEach(() => {
               if (sql.startsWith("SELECT * FROM notification_preferences")) {
                 await afterPreferenceRead();
               }
+              if (sql.includes("AS same_generation")) await afterRetirementRead(row);
               return row;
             },
             async run() {
               const meta = stmt.run(...args);
+              if (meta.changes && sql.startsWith("DELETE FROM push_subscriptions")) {
+                await afterSubscriptionDelete();
+              }
               if (
                 meta.changes &&
                 sql.startsWith("UPDATE push_subscriptions SET created_at") &&
@@ -1240,6 +1248,94 @@ describe("pending subscription retirement", () => {
     vi.spyOn(console, "info").mockImplementation(() => {});
     await configureWebPush();
   });
+
+  const third = "https://push.example.invalid/third";
+
+  function loseDeleteResponse(thirdOutcome?: "unknown" | "accepted") {
+    addSecond();
+    afterSubscriptionDelete.mockRejectedValue(new Error("lost DELETE response"));
+    fetchMock.mockImplementation(async (url) => {
+      if (url === third && thirdOutcome) {
+        if (thirdOutcome === "unknown") throw new Error("lost POST response");
+        return new Response(null, { status: 201 });
+      }
+      return new Response(null, { status: url === second ? 503 : 410 });
+    });
+  }
+
+  function copySecond(id: string, endpoint: string) {
+    sqlite
+      .prepare(`INSERT INTO push_subscriptions (id,user_id,channel,endpoint,p256dh,auth,created_at)
+        SELECT ?,user_id,channel,?,p256dh,auth,created_at FROM push_subscriptions WHERE id = 'second'`)
+      .run(id, endpoint);
+  }
+
+  it("retries only the 503 device after a lost DELETE response and confirmed absence", async () => {
+    loseDeleteResponse();
+    const first = await dispatchOwnerNotification(env, owner, event, now);
+    const [row] = queue();
+    expect(afterSubscriptionDelete).toHaveBeenCalledTimes(1);
+    expect(afterRetirementRead).toHaveBeenCalledExactlyOnceWith(null);
+    expect(sqlite.prepare("SELECT endpoint FROM push_subscriptions").all()).toEqual([
+      { endpoint: second },
+    ]);
+    expect(fetchMock.mock.calls.map(([url]) => url).sort()).toEqual([web.endpoint, second]);
+    fetchMock.mockResolvedValue(new Response(null, { status: 201 }));
+    expect((await deliverDueNotifications(env, owner, later - 1)).status).toBe("empty");
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(await deliverDueNotifications(env, owner, later + 1)).toMatchObject({
+      status: "sent",
+      sent: 1,
+    });
+    expect((await deliverDueNotifications(env, owner, end)).status).toBe("empty");
+    expect(fetchMock.mock.calls.slice(2).map(([url]) => url)).toEqual([second]);
+    expect(row?.deliver_after).toBe(`retry:${new Date(later).toISOString()}`);
+    expect(first).toEqual({ status: "failed", sent: 0, skipped: 0, failed: 1, expiryObserved: 1 });
+  });
+
+  it("holds a 503 when one lost DELETE response cannot be verified despite another absence", async () => {
+    loseDeleteResponse();
+    copySecond("third", third);
+    afterRetirementRead.mockRejectedValueOnce(new Error("read unavailable"));
+    const first = await dispatchOwnerNotification(env, owner, event, now);
+    expect(afterSubscriptionDelete).toHaveBeenCalledTimes(2);
+    expect(afterRetirementRead).toHaveBeenCalledTimes(2);
+    expect(console.warn).toHaveBeenCalledWith("notification_expiry_record_failed");
+    expect(queue()).toMatchObject([{ deliver_after: "unknown", sent_at: null }]);
+    expect((await deliverDueNotifications(env, owner, end)).status).toBe("empty");
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(first).toMatchObject({ status: "unknown", expiryObserved: 2, retirementPending: 1 });
+  });
+
+  it("holds a 503 when the old id and endpoint match different rows after DELETE", async () => {
+    sqlite.exec("UPDATE push_subscriptions SET id = 'first'");
+    loseDeleteResponse();
+    afterSubscriptionDelete.mockImplementationOnce(async () => {
+      copySecond("first", third);
+      copySecond("replacement", web.endpoint);
+      throw new Error("lost DELETE response");
+    });
+    const first = await dispatchOwnerNotification(env, owner, event, now);
+    expect((await deliverDueNotifications(env, owner, end)).status).toBe("empty");
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(first).toMatchObject({ status: "unknown", expiryObserved: 1, retirementPending: 1 });
+  });
+
+  it.each(["unknown", "accepted"] as const)(
+    "does not replay a 503 after confirmed absence when another POST is %s",
+    async (outcome) => {
+      loseDeleteResponse(outcome);
+      copySecond("third", third);
+      const first = await dispatchOwnerNotification(env, owner, event, now);
+      expect(afterRetirementRead).toHaveBeenCalledExactlyOnceWith(null);
+      expect(first.status).toBe(outcome === "accepted" ? "sent" : "unknown");
+      expect((await deliverDueNotifications(env, owner, end)).status).toBe("empty");
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+      expect(first).toMatchObject({ expiryObserved: 1, failed: 1 });
+      expect(first).not.toHaveProperty("retirementPending");
+      expect(first).not.toHaveProperty("expired");
+    },
+  );
 
   it.each(["exception", "ignored", "committed"] as const)(
     "recovers only the 503 device after a deleted 410 and a lost retry move (%s)",
