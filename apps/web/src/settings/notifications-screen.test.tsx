@@ -239,6 +239,7 @@ function fencedHttp() {
       expected_generation?: number;
       generation?: number;
       token?: string;
+      id?: string;
     };
     if (path === base && init?.method === "POST" && body.endpoint) {
       const target = body.endpoint;
@@ -272,11 +273,23 @@ function fencedHttp() {
         phase: f.phase,
       });
     if (path === `${base}/fence`) {
+      if (body.token === f.token && body.expected_generation === f.generation - 1)
+        return Response.json({ generation: f.generation, phase: f.phase });
       if (!body.token || body.expected_generation !== f.generation || f.phase !== "ready")
         return conflict();
       const next = { generation: f.generation + 1, phase: "closing" as const, token: body.token };
       fences.set(fp, next);
       return Response.json({ generation: next.generation, phase: next.phase });
+    }
+    if (path === `${base}/fence/resume`) {
+      if (
+        f.phase !== "closing" ||
+        body.generation !== f.generation ||
+        !record ||
+        record[1].id !== body.id
+      )
+        return conflict();
+      return Response.json({ fingerprint: fp, generation: f.generation, token: f.token });
     }
     if (f.phase !== "closing" || body.generation !== f.generation || body.token !== f.token)
       return conflict();
@@ -306,6 +319,28 @@ function fencedHttp() {
       current = newer;
       rows.set(replacement, responseRow("new"));
     },
+    vanish: () => {
+      current = null;
+    },
+    deletedByExactId: () => {
+      const fp = fpOf(endpoint);
+      rows.delete(endpoint);
+      fences.set(fp, {
+        generation: epoch(fp).generation + 1,
+        phase: "ready",
+        token: crypto.randomUUID(),
+      });
+    },
+    closingByExactId: () => {
+      const fp = fpOf(endpoint);
+      fences.set(fp, {
+        generation: epoch(fp).generation + 1,
+        phase: "closing",
+        token: crypto.randomUUID(),
+      });
+    },
+    registerNewEpoch: () => rows.set(endpoint, responseRow("new-epoch")),
+    oldEpoch: () => epoch(fpOf(endpoint)),
     delayNext: () => {
       let release!: () => void;
       gate = new Promise<void>((r) => {
@@ -379,4 +414,107 @@ it("A-b UI: unmounts while POST is outstanding, completes missing-row cleanup on
   expect(f.rows.has(f.endpoint)).toBe(false);
   expect(f.rows.has(f.unrelated)).toBe(true);
   expect(localStorage.getItem("push:receipt:user")).toBeNull();
+});
+
+it.each([
+  { lost: true, replaced: false },
+  { lost: false, replaced: true },
+])(
+  "G2 UI: an exact external ID removal permits only explicit old-ticket cleanup ($lost/$replaced)",
+  async ({ lost, replaced }) => {
+    const f = fencedHttp();
+    if (lost) f.loseNext();
+    const first = render(<NotificationsScreen />);
+    const toggle = screen.getByRole("switch", { name: "この端末" });
+    await waitFor(() => expect(toggle).toBeEnabled());
+    fireEvent.click(toggle);
+    if (lost) expect(await screen.findByText("指紋に一致する登録あり")).toBeVisible();
+    else await waitFor(() => expect(toggle).toBeChecked());
+    first.unmount();
+    f.deletedByExactId();
+    if (replaced) f.replace();
+    else f.vanish();
+    render(<NotificationsScreen />);
+    const discard = await screen.findByRole("button", { name: "旧記録を整理" });
+    expect(screen.getByRole("switch", { name: "この端末" })).toBeDisabled();
+    expect(localStorage.getItem("push:receipt:user")).not.toBeNull();
+    const before = f.oldEpoch();
+    fireEvent.click(discard);
+    await waitFor(() => expect(localStorage.getItem("push:receipt:user")).toBeNull());
+    expect(f.oldEpoch()).toEqual(before);
+    expect(f.rows.has(f.unrelated)).toBe(true);
+    expect(f.old.unsubscribe).not.toHaveBeenCalled();
+    expect(f.newer.unsubscribe).not.toHaveBeenCalled();
+    expect(f.fetch.mock.calls.some(([, init]) => init?.method === "DELETE")).toBe(false);
+    if (replaced) {
+      expect(f.rows.has(f.replacement)).toBe(true);
+      fireEvent.click(await screen.findByRole("button", { name: "照合・登録" }));
+    } else {
+      const current = screen.getByRole("switch", { name: "この端末" });
+      await waitFor(() => expect(current).toBeEnabled());
+      fireEvent.click(current);
+    }
+    await waitFor(() => expect(screen.getByRole("switch", { name: "この端末" })).toBeChecked());
+    expect(f.rows.has(f.unrelated)).toBe(true);
+  },
+);
+
+it("G2 UI: rechecks the old fingerprint before discarding and preserves a newly matched generation", async () => {
+  const f = fencedHttp();
+  f.loseNext();
+  const first = render(<NotificationsScreen />);
+  const toggle = screen.getByRole("switch", { name: "この端末" });
+  await waitFor(() => expect(toggle).toBeEnabled());
+  fireEvent.click(toggle);
+  expect(await screen.findByText("指紋に一致する登録あり")).toBeVisible();
+  first.unmount();
+  f.deletedByExactId();
+  f.vanish();
+  render(<NotificationsScreen />);
+  const stale = await screen.findByRole("button", { name: "旧記録を整理" });
+  const saved = localStorage.getItem("push:receipt:user");
+  f.registerNewEpoch();
+  fireEvent.click(stale);
+  expect(await screen.findByText("この端末の通知設定を変更できませんでした")).toBeVisible();
+  expect(localStorage.getItem("push:receipt:user")).toBe(saved);
+  expect(f.rows.get(f.endpoint)?.id).toBe("new-epoch");
+  expect(f.rows.has(f.unrelated)).toBe(true);
+  expect(f.fetch.mock.calls.some(([, init]) => init?.method === "DELETE")).toBe(false);
+  expect(f.old.unsubscribe).not.toHaveBeenCalled();
+  expect(await screen.findByRole("button", { name: "再取得" })).toBeEnabled();
+});
+
+it("G2 UI: after losing a local closing ticket, reacquires the same guard and completes removal", async () => {
+  const f = fencedHttp();
+  const first = render(<NotificationsScreen />);
+  const toggle = screen.getByRole("switch", { name: "この端末" });
+  await waitFor(() => expect(toggle).toBeEnabled());
+  fireEvent.click(toggle);
+  await waitFor(() => expect(toggle).toBeChecked());
+  first.unmount();
+  f.closingByExactId();
+  const closing = f.oldEpoch();
+  localStorage.removeItem("push:receipt:user");
+  render(<NotificationsScreen />);
+  const resume = await screen.findByRole("button", { name: "解除を再開" });
+  expect(screen.getByRole("switch", { name: "この端末" })).toBeDisabled();
+  expect(f.rows.has(f.endpoint)).toBe(true);
+  expect(f.old.unsubscribe).not.toHaveBeenCalled();
+  fireEvent.click(resume);
+  const current = screen.getByRole("switch", { name: "この端末" });
+  await waitFor(() => expect(current).toBeEnabled());
+  expect(current).not.toBeChecked();
+  expect(localStorage.getItem("push:receipt:user")).toBeNull();
+  expect(f.oldEpoch()).toEqual({ ...closing, phase: "ready" });
+  expect(f.rows.has(f.endpoint)).toBe(false);
+  expect(f.rows.has(f.unrelated)).toBe(true);
+  expect(f.old.unsubscribe).toHaveBeenCalledOnce();
+  expect(
+    f.fetch.mock.calls.filter(
+      ([path, init]) => String(path).endsWith("/fence/resume") && init?.method === "POST",
+    ),
+  ).toHaveLength(1);
+  fireEvent.click(current);
+  await waitFor(() => expect(current).toBeChecked());
+  expect(f.rows.has(f.unrelated)).toBe(true);
 });

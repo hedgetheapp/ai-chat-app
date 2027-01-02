@@ -1,5 +1,6 @@
 import type {
   PushFenceGuard,
+  PushFenceResume,
   PushFingerprintLookupResponse,
   PushSubscriptionResponse,
 } from "@ai-chat-app/shared";
@@ -7,8 +8,10 @@ import {
   beginDeviceFence,
   finishDeviceFence,
   lookupDevice,
+  preferences,
   registerDevice,
   removeDevice,
+  resumeDeviceFence,
   subscriptions,
 } from "../../settings/notifications-api";
 
@@ -45,10 +48,19 @@ type Receipt = {
   revokeToken?: string;
 };
 type LookupStatus = PushFingerprintLookupResponse["status"] | "unavailable";
+type StaleProof = {
+  phase: "registering" | "registered";
+  fingerprint: string;
+  generation: number;
+  id?: string;
+  readyGeneration: number;
+};
 export type DeviceState =
   | { kind: "off" }
   | { kind: "registered"; row: PushSubscriptionResponse }
   | { kind: "unknown"; recoverable: boolean; cleanup?: boolean; lookup?: LookupStatus }
+  | { kind: "stale"; proof: StaleProof }
+  | { kind: "closing"; proof: PushFenceResume }
   | { kind: "cleanup"; id?: string };
 
 const storageKey = (user: string) => `push:receipt:${encodeURIComponent(user)}`;
@@ -124,9 +136,51 @@ async function browserSubscription() {
   return reg.pushManager.getSubscription();
 }
 
-async function uncertain(user: string, saved: Receipt | null, hash: string): Promise<DeviceState> {
+function closedReceipt(
+  saved: Receipt,
+  observed: PushFingerprintLookupResponse,
+  rows: PushSubscriptionResponse[],
+): StaleProof | null {
+  if (
+    saved.phase === "removing" ||
+    observed.status !== "missing" ||
+    observed.phase !== "ready" ||
+    observed.generation <= saved.generation ||
+    (saved.id && rows.some((row) => row.id === saved.id))
+  )
+    return null;
+  return {
+    phase: saved.phase,
+    fingerprint: saved.fingerprint,
+    generation: saved.generation,
+    id: saved.id,
+    readyGeneration: observed.generation,
+  };
+}
+
+async function uncertain(
+  user: string,
+  saved: Receipt | null,
+  hash: string,
+  rows: PushSubscriptionResponse[],
+): Promise<DeviceState> {
   const observed = await lookupDevice(saved?.fingerprint ?? hash);
   requireSame(user, saved);
+  if (saved) {
+    const proof = closedReceipt(saved, observed, rows);
+    if (proof) return { kind: "stale", proof };
+  } else if (
+    hash &&
+    observed.status === "matched" &&
+    observed.phase === "closing" &&
+    observed.generation > 0 &&
+    rows.some((row) => row.channel === "web_push" && row.id === observed.id)
+  ) {
+    return {
+      kind: "closing",
+      proof: { fingerprint: hash, generation: observed.generation, id: observed.id },
+    };
+  }
   const usable =
     observed.status !== "ambiguous" &&
     observed.phase === "ready" &&
@@ -154,7 +208,7 @@ export async function currentDevice(
     if (saved?.phase === "removing") return { kind: "cleanup", id: saved.id };
     const sub = await browserSubscription();
     const hash = sub ? await fingerprint(sub.endpoint) : "";
-    if (saved?.phase === "registering") return await uncertain(user, saved, hash);
+    if (saved?.phase === "registering") return await uncertain(user, saved, hash, rows);
     if (saved?.id) {
       const row = rows.find((r) => r.channel === "web_push" && r.id === saved.id);
       if (
@@ -164,10 +218,22 @@ export async function currentDevice(
         Notification.permission === "granted"
       )
         return { kind: "registered", row };
+      if (!row) {
+        const observed = await lookupDevice(saved.fingerprint);
+        requireSame(user, saved);
+        const proof = closedReceipt(saved, observed, rows);
+        if (proof) return { kind: "stale", proof };
+        if (
+          observed.generation !== saved.generation ||
+          observed.phase !== "ready" ||
+          observed.status === "ambiguous"
+        )
+          return { kind: "unknown", recoverable: false, cleanup: false, lookup: observed.status };
+      }
       // A known generation is closed explicitly even if both copies appear absent.
       return { kind: "cleanup", id: saved.id };
     }
-    if (sub) return await uncertain(user, null, hash);
+    if (sub) return await uncertain(user, null, hash, rows);
     return { kind: "off" };
   } catch {
     return { kind: "unknown", recoverable: false, cleanup: false, lookup: "unavailable" };
@@ -286,6 +352,70 @@ export async function reconcilePush(user: string) {
   const sub = await browserSubscription();
   if (!sub) throw new Error("Device changed");
   return postSubscription(user, sub, action);
+}
+
+// The stale proof only authorizes discarding ONE local ticket, not a browser
+// subscription or server row. Check the owner and the exact displayed ticket
+// again, then re-read the old fingerprint and (if known) the old ID.
+export async function discardClosedReceipt(user: string, proof: StaleProof) {
+  const action = startAction(user);
+  const expected: Receipt = {
+    phase: proof.phase,
+    fingerprint: proof.fingerprint,
+    generation: proof.generation,
+    id: proof.id,
+  };
+  requireSame(user, expected);
+  if ((await preferences()).user_id !== user) throw new Error("User changed");
+  const rows = await subscriptions();
+  const observed = await lookupDevice(proof.fingerprint);
+  requireAction(user, action);
+  requireSame(user, expected);
+  const confirmed = closedReceipt(expected, observed, rows);
+  if (!confirmed || confirmed.readyGeneration !== proof.readyGeneration)
+    throw new Error("Closed-device proof changed");
+  localStorage.removeItem(storageKey(user));
+}
+
+// Recovery of a lost local removal ticket is explicit and is possible only
+// while the browser endpoint and the owner's exact closing ID still agree.
+// Obtain the existing guard (no mutation), persist it, then use the very
+// same guarded removal path. If the response/write fails, the browser/row
+// have not been touched and the proof can be fetched again.
+export async function resumeClosingPush(user: string, proof: PushFenceResume) {
+  const action = startAction(user);
+  requireSame(user, null);
+  if ((await preferences()).user_id !== user) throw new Error("User changed");
+  const current = await browserSubscription();
+  if (!current || (await fingerprint(current.endpoint)) !== proof.fingerprint)
+    throw new Error("Device changed");
+  const rows = await subscriptions();
+  const observed = await lookupDevice(proof.fingerprint);
+  requireAction(user, action);
+  requireSame(user, null);
+  if (
+    observed.phase !== "closing" ||
+    observed.generation !== proof.generation ||
+    observed.generation < 1 ||
+    observed.status !== "matched" ||
+    observed.id !== proof.id ||
+    !rows.some((row) => row.channel === "web_push" && row.id === proof.id)
+  )
+    throw new Error("Closing-device proof changed");
+  const guard = await resumeDeviceFence(proof);
+  requireAction(user, action);
+  requireSame(user, null);
+  if (guard.fingerprint !== proof.fingerprint || guard.generation !== proof.generation)
+    throw new Error("Closing-device proof changed");
+  const saved: Receipt = {
+    phase: "removing",
+    fingerprint: proof.fingerprint,
+    generation: proof.generation - 1,
+    id: proof.id,
+    revokeToken: guard.token,
+  };
+  save(user, saved);
+  return cleanup(user, saved);
 }
 
 async function unsubscribeMatching(hash: string, user: string, action: string) {

@@ -1,4 +1,4 @@
-import type { PushFenceBegin, PushFenceGuard } from "@ai-chat-app/shared";
+import type { PushFenceBegin, PushFenceGuard, PushFenceResume } from "@ai-chat-app/shared";
 
 export async function sha256Hex(value: string) {
   const bytes = new Uint8Array(
@@ -194,6 +194,34 @@ function sameRevocation(fence: Fence, guard: PushFenceGuard) {
 }
 export function ownsClosing(fence: Fence, guard: PushFenceGuard) {
   return fence.phase === "closing" && sameRevocation(fence, guard);
+}
+
+// G2 only: re-acquire the existing closing guard in a dedicated explicit
+// recovery operation. Neither the epoch nor its token is changed, and the
+// normal lookup never returns the token. A lost response has no side effect.
+export async function resumeFence(
+  db: D1Database,
+  userId: string,
+  input: PushFenceResume,
+  hash: EndpointHash,
+): Promise<PushFenceGuard | null> {
+  const current = await readFence(db, userId, input.fingerprint);
+  if (current.phase !== "closing" || current.generation !== input.generation) return null;
+  const match = await findEndpoint(db, userId, input.fingerprint, hash);
+  if (match.status !== "matched" || match.row.id !== input.id) return null;
+  // Recheck the marker after the asynchronous fingerprint identification.
+  // An already-completed or superseded epoch must not grant a closing guard.
+  const latest = await readFence(db, userId, input.fingerprint);
+  if (
+    latest.exact !== current.exact ||
+    !ownsClosing(latest, {
+      fingerprint: input.fingerprint,
+      generation: current.generation,
+      token: current.token,
+    })
+  )
+    return null;
+  return { fingerprint: input.fingerprint, generation: current.generation, token: current.token };
 }
 
 export async function beginFence(

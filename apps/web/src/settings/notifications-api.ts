@@ -4,7 +4,9 @@ import {
   NotificationPreferencesSchema,
   type PushFenceBegin,
   type PushFenceGuard,
+  PushFenceGuardSchema,
   PushFenceResponseSchema,
+  type PushFenceResume,
   PushFingerprintLookupResponseSchema,
   type PushSubscriptionInput,
   PushSubscriptionResponseSchema,
@@ -54,6 +56,10 @@ export async function lookupDevice(fingerprint: string) {
 
 export async function beginDeviceFence(input: PushFenceBegin) {
   return PushFenceResponseSchema.parse(await request("/subscriptions/fence", "POST", input));
+}
+
+export async function resumeDeviceFence(input: PushFenceResume) {
+  return PushFenceGuardSchema.parse(await request("/subscriptions/fence/resume", "POST", input));
 }
 
 export async function finishDeviceFence(guard: PushFenceGuard) {

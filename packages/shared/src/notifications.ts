@@ -45,10 +45,18 @@ export const PushFenceGuardSchema = z.strictObject({
   generation: PushGenerationSchema,
   token: z.uuid(),
 });
+// Explicit recovery of an already-closing, uniquely identified Web Push row.
+// The response uses PushFenceGuardSchema, never the ordinary lookup contract.
+export const PushFenceResumeSchema = z.strictObject({
+  fingerprint: PushFingerprintSchema,
+  generation: PushGenerationSchema.min(1),
+  id: z.string().min(1),
+});
 export const PushFenceResponseSchema = z.strictObject(fenceObservation);
 export type PushFingerprintLookupResponse = z.infer<typeof PushFingerprintLookupResponseSchema>;
 export type PushFenceBegin = z.infer<typeof PushFenceBeginSchema>;
 export type PushFenceGuard = z.infer<typeof PushFenceGuardSchema>;
+export type PushFenceResume = z.infer<typeof PushFenceResumeSchema>;
 
 // A Web Push endpoint is an HTTPS URL; an FCM registration token is opaque.
 export const PushSubscriptionInputSchema = z.discriminatedUnion("channel", [

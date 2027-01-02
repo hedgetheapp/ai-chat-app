@@ -9,9 +9,11 @@ import {
   currentDevice,
   type DeviceState,
   disablePush,
+  discardClosedReceipt,
   enablePush,
   reconcileAndDisablePush,
   reconcilePush,
+  resumeClosingPush,
 } from "../lib/push/device";
 import { preferences, savePreferences, subscriptions, testNotification } from "./notifications-api";
 import { SettingsShell } from "./settings-shell";
@@ -230,6 +232,30 @@ export function NotificationsScreen() {
                   }
                 >
                   解除を再試行
+                </button>
+              </div>
+            )}
+            {state?.kind === "stale" && user && (
+              <div className="notification-row" role="status">
+                <span>旧登録は解除済み</span>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => changeDevice(() => discardClosedReceipt(user, state.proof))}
+                >
+                  旧記録を整理
+                </button>
+              </div>
+            )}
+            {state?.kind === "closing" && user && (
+              <div className="notification-row" role="status">
+                <span>解除未完</span>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => changeDevice(() => resumeClosingPush(user, state.proof))}
+                >
+                  解除を再開
                 </button>
               </div>
             )}

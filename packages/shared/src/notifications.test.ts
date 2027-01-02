@@ -3,6 +3,7 @@ import {
   NotificationPreferencesSchema,
   PushFenceBeginSchema,
   PushFenceGuardSchema,
+  PushFenceResumeSchema,
   PushFingerprintLookupResponseSchema,
   PushSubscriptionInputSchema,
   PushSubscriptionResponseSchema,
@@ -59,6 +60,7 @@ describe("push subscriptions", () => {
       { ...matched, endpoint: web.endpoint },
       { ...matched, auth: web.auth },
       { ...matched, p256dh: web.p256dh },
+      { ...matched, token: "01234567-89ab-4def-8123-456789abcdef" },
       { ...matched, status: "ambiguous" },
       { ...matched, status: "missing" },
       { ...matched, id: undefined },
@@ -81,6 +83,22 @@ describe("push subscriptions", () => {
     expect(receipt).not.toHaveProperty("endpoint");
     expect(receipt).not.toHaveProperty("auth");
     expect(receipt).not.toHaveProperty("p256dh");
+  });
+
+  it("requires exact identity and a positive closing epoch for explicit resume", () => {
+    const input = { fingerprint: "a".repeat(64), generation: 1, id: "exact-id" };
+    expect(PushFenceResumeSchema.parse(input)).toEqual(input);
+    for (const change of [
+      { id: "" },
+      { id: undefined },
+      { generation: 0 },
+      { generation: 1.5 },
+      { fingerprint: "bad" },
+      { token: "01234567-89ab-4def-8123-456789abcdef" },
+      { user_id: "other" },
+    ]) {
+      expect(PushFenceResumeSchema.safeParse({ ...input, ...change }).success).toBe(false);
+    }
   });
 });
 

@@ -2,6 +2,7 @@ import {
   NotificationPreferencesSchema,
   PushFenceBeginSchema,
   PushFenceGuardSchema,
+  PushFenceResumeSchema,
   PushFingerprintLookupInputSchema,
   PushSubscriptionInputSchema,
   PushSubscriptionResponseSchema,
@@ -20,6 +21,7 @@ import {
   observation,
   ownsClosing,
   readFence,
+  resumeFence,
   sha256Hex,
 } from "./subscription-fence";
 
@@ -85,6 +87,20 @@ export function registerNotificationRoutes(
       hashEndpoint,
     );
     return result ? c.json(result) : c.json({ error: "subscription_fence_conflict" }, 409);
+  });
+
+  // An explicit recovery POST, not an ordinary lookup. Only the exact
+  // authenticated owner's unique closing ID can recover its existing guard.
+  app.post(`${base}/subscriptions/fence/resume`, async (c) => {
+    c.header("Cache-Control", "private, no-store");
+    const parsed = PushFenceResumeSchema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.json({ error: "validation_error" }, 400);
+    const guard = PushFenceGuardSchema.safeParse(
+      await resumeFence(c.env.APP_DB, c.get("appUserId"), parsed.data, hashEndpoint),
+    );
+    return guard.success
+      ? c.json(guard.data)
+      : c.json({ error: "subscription_fence_conflict" }, 409);
   });
 
   app.post(`${base}/subscriptions/fence/complete`, async (c) => {

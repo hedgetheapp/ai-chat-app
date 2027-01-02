@@ -11,17 +11,21 @@ import {
   beginDeviceFence,
   finishDeviceFence,
   lookupDevice,
+  preferences,
   registerDevice,
   removeDevice,
+  resumeDeviceFence,
   subscriptions,
 } from "../../settings/notifications-api";
 import {
   canEnablePush,
   currentDevice,
   disablePush,
+  discardClosedReceipt,
   enablePush,
   reconcileAndDisablePush,
   reconcilePush,
+  resumeClosingPush,
 } from "./device";
 
 vi.mock("../../settings/notifications-api", () => ({
@@ -29,7 +33,9 @@ vi.mock("../../settings/notifications-api", () => ({
   removeDevice: vi.fn(),
   subscriptions: vi.fn(),
   lookupDevice: vi.fn(),
+  preferences: vi.fn(),
   beginDeviceFence: vi.fn(),
+  resumeDeviceFence: vi.fn(),
   finishDeviceFence: vi.fn(),
 }));
 
@@ -138,6 +144,16 @@ function install() {
       if (candidate.id === id && fpOf(ep) === guard.fingerprint) rows.delete(ep);
   };
   vi.mocked(subscriptions).mockImplementation(async () => [...rows.values()]);
+  vi.mocked(preferences).mockResolvedValue({
+    user_id: "user",
+    updated_at: row.created_at,
+    timezone: "Asia/Tokyo",
+    quiet_hours_enabled: false,
+    quiet_start_hhmm: "23:00",
+    quiet_end_hhmm: "07:00",
+    notify_approval_waiting: true,
+    notify_critical_error: true,
+  });
   vi.mocked(lookupDevice).mockImplementation(async (fp) => match(fp));
   vi.mocked(beginDeviceFence).mockImplementation(async (input: PushFenceBegin) => {
     const old = epoch(input.fingerprint);
@@ -163,6 +179,18 @@ function install() {
     fences.set(guard.fingerprint, { ...old, phase: "ready" });
     return { generation: guard.generation, phase: "ready" };
   });
+  vi.mocked(resumeDeviceFence).mockImplementation(async (input) => {
+    const current = epoch(input.fingerprint);
+    const matched = match(input.fingerprint);
+    if (
+      current.phase !== "closing" ||
+      current.generation !== input.generation ||
+      matched.status !== "matched" ||
+      matched.id !== input.id
+    )
+      throw new Error("wrong identity");
+    return { fingerprint: input.fingerprint, generation: input.generation, token: current.token };
+  });
   vi.mocked(registerDevice).mockImplementation(async (input) => applyPost(input));
   vi.mocked(removeDevice).mockImplementation(async (id, guard) => {
     applyDelete(id, guard);
@@ -181,6 +209,15 @@ function install() {
     },
     vanish: () => {
       current = null;
+    },
+    externalDelete: () => {
+      const fp = fpOf(sub.endpoint);
+      rows.delete(sub.endpoint);
+      fences.set(fp, {
+        generation: epoch(fp).generation + 1,
+        phase: "ready",
+        token: crypto.randomUUID(),
+      });
     },
     observe: async () => currentDevice("user", await subscriptions()),
   };
@@ -449,4 +486,108 @@ it("does not let an old action still awaiting its initial lookup adopt the new p
   expect(registerDevice).not.toHaveBeenCalled();
   expect(await subscriptions()).toEqual([other]);
   expect(localStorage.getItem("push:receipt:user")).toBeNull();
+});
+
+it.each([
+  { status: "missing", generation: 0, phase: "ready" },
+  { status: "missing", generation: 1, phase: "closing" },
+  { status: "ambiguous", generation: 1, phase: "ready" },
+  { status: "matched", id: "new-generation", generation: 1, phase: "ready" },
+  "unavailable",
+] satisfies (PushFingerprintLookupResponse | string)[])(
+  "G2 rejects discard after the displayed proof becomes insufficient (%j)",
+  async (observed) => {
+    const f = install();
+    vi.mocked(registerDevice).mockImplementationOnce(async (input) => {
+      f.applyPost(input);
+      throw new Error("lost");
+    });
+    await expect(enablePush("user")).rejects.toThrow("lost");
+    f.externalDelete();
+    f.newSubscription();
+    const state = await f.observe();
+    if (state.kind !== "stale") throw new Error("Expected closed old receipt");
+    const saved = localStorage.getItem("push:receipt:user");
+    if (typeof observed === "string")
+      vi.mocked(lookupDevice).mockRejectedValueOnce(new Error("unavailable"));
+    else vi.mocked(lookupDevice).mockResolvedValueOnce(observed);
+    await expect(discardClosedReceipt("user", state.proof)).rejects.toThrow();
+    expect(localStorage.getItem("push:receipt:user")).toBe(saved);
+    expect(f.newSub.unsubscribe).not.toHaveBeenCalled();
+    expect(removeDevice).not.toHaveBeenCalled();
+    expect(beginDeviceFence).not.toHaveBeenCalled();
+    expect(await subscriptions()).toEqual([other, newer]);
+  },
+);
+
+it("G2 does not discard a ticket with an unverified owner or an ID still in the fresh list", async () => {
+  const f = install();
+  await enablePush("user");
+  f.externalDelete();
+  f.vanish();
+  const state = await f.observe();
+  if (state.kind !== "stale") throw new Error("Expected old registered receipt");
+  const saved = localStorage.getItem("push:receipt:user");
+  const prefs = await preferences();
+  vi.mocked(preferences).mockResolvedValueOnce({ ...prefs, user_id: "different-owner" });
+  await expect(discardClosedReceipt("user", state.proof)).rejects.toThrow("User changed");
+  vi.mocked(subscriptions).mockResolvedValueOnce([other, row]);
+  await expect(discardClosedReceipt("user", state.proof)).rejects.toThrow();
+  expect(localStorage.getItem("push:receipt:user")).toBe(saved);
+  expect(removeDevice).not.toHaveBeenCalled();
+  expect(f.sub.unsubscribe).not.toHaveBeenCalled();
+});
+
+it("G2 resumes after a lost recovery response and preserves a browser replacement during recovery", async () => {
+  const f = install();
+  await enablePush("user");
+  const fingerprint = fpOf(f.sub.endpoint);
+  const token = crypto.randomUUID();
+  await beginDeviceFence({ fingerprint, expected_generation: 0, token });
+  localStorage.removeItem("push:receipt:user");
+  const state = await f.observe();
+  if (state.kind !== "closing") throw new Error("Expected closing identity");
+  vi.mocked(resumeDeviceFence).mockRejectedValueOnce(new Error("response lost"));
+  await expect(resumeClosingPush("user", state.proof)).rejects.toThrow("response lost");
+  expect(localStorage.getItem("push:receipt:user")).toBeNull();
+  expect(f.epoch(fingerprint)).toEqual({ generation: 1, phase: "closing", token });
+  expect(await subscriptions()).toEqual([other, row]);
+  expect(f.sub.unsubscribe).not.toHaveBeenCalled();
+  expect(removeDevice).not.toHaveBeenCalled();
+  vi.mocked(resumeDeviceFence).mockImplementationOnce(async () => {
+    f.newSubscription();
+    return { fingerprint, generation: 1, token };
+  });
+  await resumeClosingPush("user", state.proof);
+  expect(f.sub.unsubscribe).not.toHaveBeenCalled();
+  expect(f.newSub.unsubscribe).not.toHaveBeenCalled();
+  expect(removeDevice).toHaveBeenCalledWith(row.id, { fingerprint, generation: 1, token });
+  expect(await subscriptions()).toEqual([other, newer]);
+  expect(f.epoch(fingerprint)).toEqual({ generation: 1, phase: "ready", token });
+  expect(await f.observe()).toMatchObject({ kind: "unknown", recoverable: true });
+  await reconcilePush("user");
+  expect(await f.observe()).toEqual({ kind: "registered", row: newer });
+});
+
+it("G2 requires the same current browser fingerprint and closing ID again before recovery", async () => {
+  const f = install();
+  await enablePush("user");
+  const fingerprint = fpOf(f.sub.endpoint);
+  await beginDeviceFence({ fingerprint, expected_generation: 0, token: crypto.randomUUID() });
+  localStorage.removeItem("push:receipt:user");
+  const state = await f.observe();
+  if (state.kind !== "closing") throw new Error("Expected closing identity");
+  vi.mocked(lookupDevice).mockResolvedValueOnce({
+    status: "ambiguous",
+    generation: 1,
+    phase: "closing",
+  });
+  await expect(resumeClosingPush("user", state.proof)).rejects.toThrow();
+  f.newSubscription();
+  await expect(resumeClosingPush("user", state.proof)).rejects.toThrow("Device changed");
+  expect(resumeDeviceFence).not.toHaveBeenCalled();
+  expect(removeDevice).not.toHaveBeenCalled();
+  expect(f.sub.unsubscribe).not.toHaveBeenCalled();
+  expect(f.newSub.unsubscribe).not.toHaveBeenCalled();
+  expect(await subscriptions()).toEqual([other, row, newer]);
 });

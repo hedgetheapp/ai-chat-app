@@ -182,6 +182,8 @@ const begin = (fingerprint: string, token: string, expected_generation = 0) =>
   request("subscriptions/fence", "POST", { fingerprint, token, expected_generation });
 const finish = (guard: ReturnType<typeof guardFor>) =>
   request("subscriptions/fence/complete", "POST", guard);
+const resume = (fingerprint: string, generation: number, id: string) =>
+  request("subscriptions/fence/resume", "POST", { fingerprint, generation, id });
 
 describe("Web Push fingerprint recovery and persistent registration fence", () => {
   it("matches only the owner's Web Push row, exposes only the ID, and cleans it with guarded DELETE", async () => {
@@ -341,6 +343,110 @@ describe("Web Push fingerprint recovery and persistent registration fence", () =
         now,
       ),
     ).rejects.toThrow("Reserved notification key");
+  });
+
+  it("G2: resumes only the exact owner's unique closing ID without changing the marker", async () => {
+    const target = (await (await subscribe(web)).json()) as { id: string };
+    const other = (await (
+      await subscribe({ ...web, endpoint: "https://push.example.invalid/new" })
+    ).json()) as { id: string };
+    const mobile = (await (await subscribe(fcm)).json()) as { id: string };
+    owner = "stranger";
+    const stranger = (await (
+      await subscribe({ ...web, endpoint: "https://push.example.invalid/stranger" })
+    ).json()) as { id: string };
+    owner = "owner";
+    const fingerprint = fpOf(web.endpoint);
+    const token = crypto.randomUUID();
+    expect((await resume(fingerprint, 1, target.id)).status).toBe(409);
+    await begin(fingerprint, token);
+    const queueBefore = queue();
+    const rowsBefore = sqlite.prepare("SELECT * FROM push_subscriptions ORDER BY id").all();
+    expect(await (await lookup(fingerprint)).json()).toEqual({
+      status: "matched",
+      id: target.id,
+      generation: 1,
+      phase: "closing",
+    });
+    const list = await (await request("subscriptions")).json();
+    expect(JSON.stringify(list)).not.toContain(token);
+    expect((await request(`subscriptions/${target.id}`, "DELETE")).status).toBe(409);
+    for (const id of [other.id, mobile.id, stranger.id, "unknown-id"]) {
+      expect((await resume(fingerprint, 1, id)).status).toBe(409);
+    }
+    expect((await resume(fingerprint, 2, target.id)).status).toBe(409);
+    expect((await resume(fpOf("https://push.example.invalid/missing"), 1, target.id)).status).toBe(
+      409,
+    );
+    expect((await resume(fingerprint, 0, target.id)).status).toBe(400);
+    owner = "stranger";
+    expect((await resume(fingerprint, 1, target.id)).status).toBe(409);
+    owner = "owner";
+    testHash = async () => fingerprint;
+    expect((await resume(fingerprint, 1, target.id)).status).toBe(409);
+    testHash = undefined;
+    const recovered = await resume(fingerprint, 1, target.id);
+    expect(recovered.status).toBe(200);
+    expect(recovered.headers.get("Cache-Control")).toBe("private, no-store");
+    const guard = await recovered.json();
+    expect(guard).toEqual(guardFor(fingerprint, token));
+    expect(await (await resume(fingerprint, 1, target.id)).json()).toEqual(guard);
+    expect(queue()).toEqual(queueBefore);
+    expect(sqlite.prepare("SELECT * FROM push_subscriptions ORDER BY id").all()).toEqual(
+      rowsBefore,
+    );
+    // Existing G3 paths and guard, not a new unguarded delete/reopen path.
+    expect((await subscribe(web)).status).toBe(409);
+    expect((await subscribe({ ...web, fence_generation: 1 })).status).toBe(409);
+    expect((await request(`subscriptions/${target.id}`, "DELETE", guard)).status).toBe(204);
+    expect((await resume(fingerprint, 1, target.id)).status).toBe(409);
+    expect((await finish(guardFor(fingerprint, token))).status).toBe(200);
+    expect((await subscribe(web)).status).toBe(409);
+    const newRow = (await (await subscribe({ ...web, fence_generation: 1 })).json()) as {
+      id: string;
+    };
+    expect((await resume(fingerprint, 1, newRow.id)).status).toBe(409);
+    expect((await request(`subscriptions/${newRow.id}`, "DELETE", guard)).status).toBe(409);
+    expect(sqlite.prepare("SELECT id FROM push_subscriptions ORDER BY id").all()).toEqual(
+      [newRow.id, other.id, mobile.id, stranger.id].sort().map((id) => ({ id })),
+    );
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("G2: does not return a closing guard if that epoch finished during the fingerprint read", async () => {
+    const target = (await (await subscribe(web)).json()) as { id: string };
+    const fingerprint = fpOf(web.endpoint);
+    const token = crypto.randomUUID();
+    const guard = guardFor(fingerprint, token);
+    await begin(fingerprint, token);
+    let enter!: () => void;
+    let release!: () => void;
+    const entered = new Promise<void>((resolve) => {
+      enter = resolve;
+    });
+    const delayed = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    testHash = async (endpoint) => {
+      testHash = undefined;
+      enter();
+      await delayed;
+      return sha256Hex(endpoint);
+    };
+    const pending = resume(fingerprint, 1, target.id);
+    await entered;
+    try {
+      expect((await request(`subscriptions/${target.id}`, "DELETE", guard)).status).toBe(204);
+      expect((await finish(guard)).status).toBe(200);
+    } finally {
+      release();
+    }
+    expect((await pending).status).toBe(409);
+    expect(await (await lookup(fingerprint)).json()).toEqual({
+      status: "missing",
+      generation: 1,
+      phase: "ready",
+    });
   });
 
   it("cannot rewind a completed epoch by replaying a prior fence request", async () => {
