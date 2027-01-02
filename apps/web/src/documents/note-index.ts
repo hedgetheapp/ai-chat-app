@@ -15,7 +15,7 @@ export async function readNoteIndex(
   signal: AbortSignal,
 ): Promise<NoteIndex | null> {
   if (signal.aborted || !current(scope, conversation)) return null;
-  const rows = await listing(scope.projectId, false, signal);
+  const rows = await listing(scope.projectId, false, signal, { includeBody: false });
   if (signal.aborted || !current(scope, conversation)) return null;
   return { [checked]: true, scope, notes: safeMeta(rows, scope.projectId) };
 }

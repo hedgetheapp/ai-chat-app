@@ -121,7 +121,9 @@ function DocumentListContents({
       namedReload.current = false;
       let docs: Doc[];
       try {
-        docs = await updates.read(() => listing(project, filters.archived || target !== null, s));
+        docs = await updates.read(() =>
+          listing(project, filters.archived || target !== null, s, { includeBody: false }),
+        );
       } finally {
         // No carry-forward on failure, malformed proof, or an unscoped refresh.
         if (!s.aborted && serial.current === generation) retained.current = null;

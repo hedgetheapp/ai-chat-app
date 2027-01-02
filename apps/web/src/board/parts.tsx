@@ -1,5 +1,5 @@
 import { Link } from "@tanstack/react-router";
-import { type ReactNode, useEffect, useState, useSyncExternalStore } from "react";
+import { type ReactNode, useState, useSyncExternalStore } from "react";
 import {
   ActualDuration,
   EstimatedDuration,
@@ -12,6 +12,7 @@ import { StateBadge } from "../components/ui/state-badge";
 import { getJobStatusPresentation } from "../conversation/labels";
 import { LinkDialog } from "../documents/link-dialog";
 import { useOpenNote } from "../documents/use-open-note";
+import { useSharedClock } from "../lib/shared-clock";
 import { elapsed, isMoving, type Operations, standalone } from "./store";
 import type { Baton, Card, Detail, Job, Timing } from "./types";
 
@@ -201,12 +202,7 @@ export function CompactClock({
   received: number;
   ticking: boolean;
 }) {
-  const [now, setNow] = useState(Date.now);
-  useEffect(() => {
-    if (!ticking) return;
-    const handle = window.setInterval(() => setNow(Date.now()), 1000);
-    return () => window.clearInterval(handle);
-  }, [ticking]);
+  const now = useSharedClock(ticking);
   return <OngoingElapsed seconds={elapsed(base, received, now, !ticking)} />;
 }
 

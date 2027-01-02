@@ -175,6 +175,11 @@
   margin-inline-start: 8px;
   text-decoration: underline;
 }
+[data-row-kind][data-message-id] {
+  content-visibility: auto;
+  contain-intrinsic-size: 0 96px;
+}
+
 /* B2：行全体は透明。発言の背景・余白は本文バブル側だけに置く。 */
 [data-cv-row] {
   --cv-bubble-max-width: 82%;
