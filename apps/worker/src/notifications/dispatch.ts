@@ -127,7 +127,7 @@ export async function deliverDueNotifications(
   async function recordRecovery(
     rows: DueRow[],
     sending: string,
-    outcome: "unsent" | "rejected" | "preparation_failed" | "reservation_failed",
+    outcome: "unsent" | "rejected" | "preparation_failed" | "reservation_failed" | "deferred",
   ) {
     const due = outcome === "unsent" ? stamp : deadline;
     const ids = JSON.stringify(rows.map((row) => row.id));
@@ -195,7 +195,7 @@ export async function deliverDueNotifications(
              OR deliver_after BETWEEN 'lease:' AND ?
              OR ((deliver_after GLOB 'sending:*' OR deliver_after GLOB 'lease:*')
                AND ${ownsRecovery}
-               AND ${recoveryOutcome} IN ('unsent', 'rejected', 'preparation_failed', 'reservation_failed')
+               AND ${recoveryOutcome} IN ('unsent', 'rejected', 'preparation_failed', 'reservation_failed', 'deferred')
                AND ${recoveryDue} <= ?)
            ) AND ${currentPreferences}
            RETURNING id, kind, title, body, target_path`,
@@ -303,8 +303,8 @@ export async function deliverDueNotifications(
       }
       return { status: "sent", notifications: active.length, ...counts } as const;
     }
-    // Retry a rejection or known pre-POST failure only once each expired
-    // generation is confirmed absent, replaced or marked for DELETE.
+    // Refreshed and blocked generations received no POST in this batch.
+    // Retry only once each expired generation is absent, replaced or marked for DELETE.
     const retryOutcome =
       delivery.rejected > 0
         ? "rejected"
@@ -312,7 +312,9 @@ export async function deliverDueNotifications(
           ? "preparation_failed"
           : delivery.unreserved > 0
             ? "reservation_failed"
-            : null;
+            : delivery.refreshed > 0 || delivery.blocked > 0
+              ? "deferred"
+              : null;
     const hold = unknown > 0 || (retryOutcome !== null && delivery.retirementUnconfirmed);
     const status = hold ? "unknown" : failed ? "failed" : "noop";
     let next = expired ? "expired" : "noop";

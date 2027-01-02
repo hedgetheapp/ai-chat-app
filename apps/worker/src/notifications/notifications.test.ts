@@ -1,6 +1,7 @@
 import {
   createDecipheriv,
   createECDH,
+  createHash,
   generateKeyPairSync,
   hkdfSync,
   randomBytes,
@@ -1614,6 +1615,160 @@ describe("pending subscription retirement", () => {
       env.FCM_TOKEN_URI,
       web.endpoint,
     ]);
+  });
+
+  function expectDeferredRetry(
+    mode: "exception" | "ignored" | "committed",
+    original: ReturnType<typeof queue>[number] | undefined,
+  ) {
+    const due = new Date(later).toISOString();
+    const [row] = queue();
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([web.endpoint]);
+    expect(original?.deliver_after).toMatch(/^sending:/);
+    expect(row).toMatchObject({ id: original?.id, sent_at: null });
+    if (mode === "committed") {
+      expect(afterQueueWrite).toHaveBeenCalledTimes(2);
+      expect(row).toMatchObject({ deliver_after: `retry:${due}`, created_at: stamp });
+    } else {
+      expect(row?.deliver_after).toBe(original?.deliver_after);
+      expect(JSON.parse(String(row?.created_at).slice(stamp.length + 1)).recovery).toEqual({
+        owner: [original?.id, original?.deliver_after],
+        outcome: "deferred",
+        due,
+      });
+    }
+  }
+
+  async function expectDeferredDelivery(endpoint: string) {
+    const [row] = queue();
+    sqlite.exec("DROP TRIGGER IF EXISTS fail_retry");
+    expect((await deliverDueNotifications(env, owner, later - 1)).status).toBe("empty");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(await deliverDueNotifications(env, owner, later + 1)).toMatchObject({
+      status: "sent",
+      notifications: 1,
+      sent: 1,
+    });
+    expect((await deliverDueNotifications(env, owner, end)).status).toBe("empty");
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([web.endpoint, endpoint]);
+    expect(queue()).toMatchObject([
+      { id: row?.id, dedupe_key: event.dedupe_key, sent_at: new Date(later + 1).toISOString() },
+    ]);
+  }
+
+  it.each(["exception", "ignored", "committed"] as const)(
+    "recovers only the refreshed web push registration after a 410 and a lost retry move (%s)",
+    async (mode) => {
+      const auth = randomBytes(16).toString("base64url");
+      const p256dh = createECDH("prime256v1").generateKeys().toString("base64url");
+      let receipt: unknown;
+      fetchMock.mockImplementationOnce(async () => {
+        receipt = await (await subscribe({ ...web, p256dh, auth })).json();
+        return new Response(null, { status: 410 });
+      });
+      failRetryMove(mode);
+      let original: ReturnType<typeof queue>[number] | undefined;
+      afterRetirementRead.mockImplementationOnce(async () => {
+        [original] = queue();
+      });
+
+      const first = await dispatchOwnerNotification(env, owner, event, now);
+      expect(first).toEqual({
+        status: "failed",
+        sent: 0,
+        skipped: 0,
+        failed: 1,
+        expiryObserved: 1,
+        refreshed: 1,
+      });
+      expect(receipt).toMatchObject({ created_at: stamp, last_used_at: null });
+      expect(sqlite.prepare("SELECT p256dh, auth FROM push_subscriptions").all()).toEqual([
+        { p256dh, auth },
+      ]);
+      expectDeferredRetry(mode, original);
+      await expectDeferredDelivery(web.endpoint);
+    },
+  );
+
+  function expireWebPushWithBlockedSecond() {
+    addSecond();
+    const sub = sqlite.prepare("SELECT * FROM push_subscriptions WHERE id = 'second'").get();
+    if (typeof sub?.created_at !== "string") throw new Error("Missing second subscription");
+    const created = sub.created_at;
+    const generation = createHash("sha256")
+      .update(JSON.stringify([sub.user_id, sub.id, sub.endpoint, sub.p256dh, sub.auth]))
+      .digest("base64");
+    const posting = `${created}#posting:${generation}:${crypto.randomUUID()}:${crypto.randomUUID()}`;
+    const change = sqlite.prepare(
+      "UPDATE push_subscriptions SET created_at = ? WHERE id = 'second' AND created_at = ?",
+    );
+    expect(change.run(posting, created).changes).toBe(1);
+    fetchMock.mockImplementation(
+      async (url) => new Response(null, { status: url === web.endpoint ? 410 : 201 }),
+    );
+    // Only the other owner can release its exact reservation.
+    return () => expect(change.run(created, posting).changes).toBe(1);
+  }
+
+  it.each(["exception", "ignored", "committed"] as const)(
+    "recovers only the blocked device after a deleted 410 and a lost retry move (%s)",
+    async (mode) => {
+      const releaseSecond = expireWebPushWithBlockedSecond();
+      failRetryMove(mode);
+      let original: ReturnType<typeof queue>[number] | undefined;
+      afterSubscriptionDelete.mockImplementationOnce(async () => {
+        [original] = queue();
+      });
+
+      const first = await dispatchOwnerNotification(env, owner, event, now);
+      expect(first).toEqual({
+        status: "failed",
+        sent: 0,
+        skipped: 0,
+        failed: 1,
+        expiryObserved: 1,
+        expired: 1,
+        blocked: 1,
+      });
+      expectDeferredRetry(mode, original);
+      releaseSecond();
+      await expectDeferredDelivery(second);
+    },
+  );
+
+  it("keeps another owner's reservation intact when deferred recovery becomes due", async () => {
+    const releaseSecond = expireWebPushWithBlockedSecond();
+    failRetryMove("ignored");
+    await dispatchOwnerNotification(env, owner, event, now);
+    sqlite.exec("DROP TRIGGER fail_retry");
+    expect(await deliverDueNotifications(env, owner, later)).toMatchObject({
+      status: "failed",
+      blocked: 1,
+    });
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([web.endpoint]);
+    releaseSecond();
+    expect((await deliverDueNotifications(env, owner, end)).status).toBe("sent");
+    expect((await deliverDueNotifications(env, owner, end)).status).toBe("empty");
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([web.endpoint, second]);
+  });
+
+  it("holds a blocked device when the 410 retirement is unconfirmed", async () => {
+    const releaseSecond = expireWebPushWithBlockedSecond();
+    afterSubscriptionDelete.mockRejectedValueOnce(new Error("lost DELETE response"));
+    afterRetirementRead.mockRejectedValueOnce(new Error("read unavailable"));
+    expect(await dispatchOwnerNotification(env, owner, event, now)).toEqual({
+      status: "unknown",
+      sent: 0,
+      skipped: 0,
+      failed: 2,
+      expiryObserved: 1,
+      retirementPending: 1,
+      blocked: 1,
+    });
+    expect(queue()).toMatchObject([{ deliver_after: "unknown", created_at: stamp, sent_at: null }]);
+    releaseSecond();
+    expect((await deliverDueNotifications(env, owner, end)).status).toBe("empty");
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([web.endpoint]);
   });
 
   it("recovers a thrown reservation update after a deleted 410 and an ignored retry move", async () => {
