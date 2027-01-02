@@ -83,6 +83,8 @@ beforeEach(async () => {
   const migrations = readdirSync(dir).filter((f) => /^0028_.*\.sql$/.test(f));
   if (migrations.length !== 1) throw new Error("matching Unit M migration required");
   sql.exec(readFileSync(new URL(migrations[0]!, dir), "utf8"));
+  // The real PATCH now records its snapshot in the same batch as the cache update.
+  sql.exec(readFileSync(new URL("0040_document_revisions.sql", dir), "utf8"));
   const hash = await defaultWebCryptoSha256Hex("old");
   sql
     .prepare(
@@ -101,6 +103,28 @@ describe("S5 read/repair and document update", () => {
     expect((await docs())[0]).not.toHaveProperty("summary");
     const legacy = await assemble(false);
     expect(Array.isArray(legacy) && legacy[0]?.documents[0]?.summary).toBe("old");
+  });
+  it("no-op PATCH leaves revision, physical history and cache untouched", async () => {
+    // Create a real nonempty history for the fixture before exercising just PATCH.
+    sql.exec("UPDATE documents SET revision=2 WHERE id='d'");
+    const document = () => sql.prepare("SELECT * FROM documents WHERE id='d'").get();
+    const history = () => sql.prepare("SELECT * FROM document_revisions ORDER BY revision").all();
+    const before = { document: document(), history: history() };
+    expect(before.history).toHaveLength(2);
+    const app = new Hono<AppEnv>();
+    registerDocumentRoutes(app);
+    const response = await app.request(
+      "http://local/api/v1/documents/d",
+      {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ title: "T", content_md: "old", expected_revision: 2 }),
+      },
+      { APP_DB: db },
+    );
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ document: { revision: 2 } });
+    expect({ document: document(), history: history() }).toEqual(before);
   });
   it("PATCH replaces the body and cache atomically, read sees the new result", async () => {
     const app = new Hono<AppEnv>();

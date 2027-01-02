@@ -486,11 +486,15 @@ describe("BT-A2: approval target through the real runner and board routes", () =
                   expect(injected).toBe(1);
                   const changed = await db
                     .prepare(
-                      "UPDATE documents SET revision = revision + 1 WHERE id = ? AND revision = ?",
+                      "UPDATE documents SET revision = revision + 1 WHERE id = ? AND revision = ? RETURNING revision",
                     )
                     .bind(f.proposalId, f.target.revision)
-                    .run();
-                  expect(changed.meta.changes).toBe(1);
+                    .all<{ revision: number }>();
+                  // Prove the competing write itself changed exactly one document.
+                  // D1 meta.changes now includes the AFTER UPDATE history row;
+                  // a stale expectation here would throw inside preflight (500)
+                  // before the production batch can reject the race (400).
+                  expect(changed.results).toEqual([{ revision: f.target.revision + 1 }]);
                 }
                 return result;
               };
@@ -522,6 +526,19 @@ describe("BT-A2: approval target through the real runner and board routes", () =
           .bind(f.proposalId)
           .first<{ revision: number }>(),
       ).toEqual({ revision: 4 });
+      expect(
+        (
+          await db
+            .prepare(
+              "SELECT revision, title, content_md FROM document_revisions WHERE document_id = ? ORDER BY revision",
+            )
+            .bind(f.proposalId)
+            .all()
+        ).results,
+      ).toEqual([
+        { revision: 3, title: "Proposal", content_md: "# After" },
+        { revision: 4, title: "Proposal", content_md: "# After" },
+      ]);
     },
     testTimeout,
   );

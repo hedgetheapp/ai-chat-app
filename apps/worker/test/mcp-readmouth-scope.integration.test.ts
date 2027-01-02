@@ -128,7 +128,23 @@ async function seed(table: Table, tag: string, required: Row, labels: Row = {}) 
     .prepare(query)
     .bind(...keys.map((key) => vals[key]))
     .run();
-  expect(inserted.meta.changes, `seed ${table} ${tag}`).toBe(1);
+  // D1 counts the document's AFTER INSERT history row as well as the
+  // document itself. Keep the exact expectation for all other seed tables.
+  expect(inserted.meta.changes, `seed ${table} ${tag}`).toBe(table === "documents" ? 2 : 1);
+  if (table === "documents") {
+    const current = await db
+      .prepare("SELECT revision, title, content_md, author_type FROM documents WHERE id = ?")
+      .bind(vals.id)
+      .first<Row>();
+    expect(current).not.toBeNull();
+    const { results } = await db
+      .prepare(
+        "SELECT revision, title, content_md, author_type FROM document_revisions WHERE document_id = ?",
+      )
+      .bind(vals.id)
+      .all<Row>();
+    expect(results).toEqual([current]);
+  }
 }
 
 const userLabels = {
