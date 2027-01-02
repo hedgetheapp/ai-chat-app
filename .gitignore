@@ -21,3 +21,6 @@ coverage/
 # Logs & OS files
 *.log
 .DS_Store
+
+# Git bundles (work artifacts, not for the public repo)
+*.bundle
